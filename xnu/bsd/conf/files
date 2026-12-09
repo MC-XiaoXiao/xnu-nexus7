@@ -77,6 +77,9 @@ OPTIONS/no_bsd_inlines		optional no_bsd_inlines
 OPTIONS/networking			optional networking
 OPTIONS/inet				optional inet
 OPTIONS/inet6				optional inet6
+OPTIONS/flow_divert			optional flow_divert
+OPTIONS/multipath			optional multipath
+OPTIONS/mptcp				optional mptcp
 OPTIONS/ether				optional ether
 OPTIONS/multicast			optional multicast
 OPTIONS/mrouting			optional mrouting
@@ -309,6 +312,14 @@ bsd/netinet/in_gif.c      		optional gif inet
 bsd/netinet/ip_ecn.c          		optional inet
 bsd/netinet/ip_encap.c         		optional inet 
 bsd/netinet/kpi_ipfilter.c		optional inet
+bsd/netinet/flow_divert.c		optional flow_divert
+bsd/netinet/mp_proto.c		optional multipath
+bsd/netinet/mp_pcb.c		optional multipath
+bsd/netinet/mptcp.c		optional mptcp
+bsd/netinet/mptcp_subr.c		optional mptcp
+bsd/netinet/mptcp_usrreq.c		optional mptcp
+bsd/netinet/mptcp_opt.c		optional mptcp
+bsd/netinet/mptcp_timer.c		optional mptcp
 bsd/netinet6/ah_core.c      		optional ipsec
 bsd/netinet6/ah_input.c     		optional ipsec
 bsd/netinet6/ah_output.c   		optional ipsec
@@ -531,6 +542,7 @@ bsd/kern/kern_mman.c			standard
 bsd/kern/kern_physio.c			standard
 bsd/kern/kern_priv.c			standard
 bsd/kern/kern_proc.c			standard
+bsd/kern/kern_cs.c			standard
 bsd/kern/kern_prot.c			standard
 bsd/kern/kern_resource.c		standard
 bsd/kern/kern_shutdown.c		standard
@@ -589,6 +601,8 @@ bsd/kern/pthread_support.c		optional psynch
 bsd/kern/pthread_synch.c		standard
 bsd/kern/proc_info.c			standard
 bsd/kern/process_policy.c		standard
+bsd/kern/proc_uuid_policy.c		standard
+bsd/kern/kern_overrides.c			standard
 bsd/kern/vm_pressure.c			optional vm_pressure_events
 bsd/kern/socket_info.c			optional sockets
 
@@ -624,3 +638,5 @@ bsd/kern/imageboot.c                  optional config_imageboot
 
 osfmk/kperf/kperfbsd.c			optional kperf
 
+
+bsd/kern/kern_guarded.c	standard

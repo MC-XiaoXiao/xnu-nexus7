@@ -119,3 +119,15 @@ pseudo-device	vol						# <vol>
 # Nexus7: consistent embedded policy across components.
 options CONFIG_EMBEDDED
 options CONFIG_MEMORYSTATUS
+options CONFIG_JETSAM
+options VM_PRESSURE_EVENTS
+
+# The embedded bsmall profile permits only 52 processes. Native firmware
+# service startup needs room for launchd's children and on-demand jobs.
+maxusers 32
+
+options ARM_USER_ABI
+options FLOW_DIVERT
+
+options MULTIPATH
+options MPTCP

@@ -6,6 +6,7 @@ iokit/Kernel/WKdmDecompress.c                         optional iokitcpp
 # Power Domains
 iokit/Kernel/IOPMrootDomain.cpp                       optional iokitcpp
 iokit/Kernel/IOHibernateIO.cpp                        optional iokitcpp
+iokit/Kernel/IOHibernateARM.c                         optional iokitcpp
 
 # ARM Platform Expert
 iokit/Drivers//KernelBuiltIn/ARM/AppleARMPlatform/AppleARMCPU.cpp       optional iokitcpp
@@ -48,15 +49,98 @@ iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/leo_sdcc.c standard
 iokit/Drivers/KernelBuiltIn/ARM/AppleARMPlatform/fat_locator.c standard
 
 # Tegra30 SoC drivers
-iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30USB.cpp optional iokitcpp tegra30_usb
-iokit/Drivers/KernelBuiltIn/ARM/Tegra30/USBDeviceFamily.cpp optional iokitcpp tegra30_usb
-iokit/Drivers/KernelBuiltIn/ARM/Tegra30/USBDeviceUserClient.cpp optional iokitcpp tegra30_usb
-iokit/Drivers/KernelBuiltIn/ARM/Tegra30/USBDeviceMux.cpp optional iokitcpp tegra30_usb
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30PowerManagement.cpp optional iokitcpp tegra30_power
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30PMIC.cpp optional iokitcpp tegra30_pmic tegra30_i2c5 tegra30_gpio
+iokit/Drivers/KernelBuiltIn/IOAudio2Family/IOAudio2Device.cpp optional iokitcpp ioaudio2_family
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30I2C5.cpp optional iokitcpp tegra30_i2c5
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GPIO.cpp optional iokitcpp tegra30_gpio
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Audio.cpp optional iokitcpp ioaudio2_family tegra30_i2c5 tegra30_gpio tegra30_audio
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Battery.cpp optional iokitcpp tegra30_battery tegra30_i2c5 tegra30_gpio
 iokit/Drivers/KernelBuiltIn/ARM/AppleHIDTouch/IOHIDEvent.cpp optional iokitcpp apple_hid_touch
 iokit/Drivers/KernelBuiltIn/ARM/AppleHIDTouch/IOHIDEventService.cpp optional iokitcpp apple_hid_touch
 iokit/Drivers/KernelBuiltIn/ARM/AppleHIDTouch/IOHIDEventServiceQueue.cpp optional iokitcpp apple_hid_touch
 iokit/Drivers/KernelBuiltIn/ARM/AppleHIDTouch/IOHIDEventServiceUserClient.cpp optional iokitcpp apple_hid_touch
 iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Touch.cpp optional iokitcpp apple_hid_touch tegra30_touch
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30TouchGPIO.cpp optional iokitcpp tegra30_touch tegra30_touch_fast_gpio
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Buttons.cpp optional iokitcpp apple_hid_touch tegra30_gpio tegra30_buttons
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Gyro.cpp optional iokitcpp apple_hid_touch tegra30_gpio tegra30_gyro
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30USB.cpp optional iokitcpp tegra30_usb
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/USBDeviceFamily.cpp optional iokitcpp tegra30_usb
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/USBDeviceUserClient.cpp optional iokitcpp tegra30_usb
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/USBDeviceMux.cpp optional iokitcpp tegra30_usb
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/USBDeviceTrace.cpp optional iokitcpp tegra30_usb tegra30_usb_trace
+iokit/Drivers/KernelBuiltIn/ARM/LCD/IOLCDController.cpp optional iokitcpp mobile_lcd
+iokit/Drivers/KernelBuiltIn/ARM/LCD/LCDSnapshot.s optional lcd_snapshot_simd
+iokit/Drivers/KernelBuiltIn/ARM/LCD/LCDSnapshotARM.s optional lcd_snapshot_arm
+iokit/Drivers/KernelBuiltIn/ARM/LCD/LCDComposite.s optional lcd_composite_simd
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30FrameCapture.cpp optional iokitcpp tegra30_frame_capture
+iokit/Drivers/KernelBuiltIn/ARM/LCD/LCDPowerSequence.cpp optional iokitcpp mobile_lcd
+iokit/Drivers/KernelBuiltIn/ARM/LCD/LCDDiagnostics.cpp optional iokitcpp mobile_lcd
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30LCD.cpp optional iokitcpp tegra30_lcd
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30LCDIRQWait.cpp optional iokitcpp tegra30_lcd tegra30_lcd_irq_wait
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30InterruptController.cpp optional iokitcpp tegra30_interrupts
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Userland.cpp optional iokitcpp tegra30_userland
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Nexus7KeyStore.cpp optional iokitcpp tegra30_userland
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/KeyStoreCrypto/aes_ct.c optional iokitcpp tegra30_userland
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/KeyStoreCrypto/aes_ct_enc.c optional iokitcpp tegra30_userland
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/KeyStoreCrypto/aes_ct_dec.c optional iokitcpp tegra30_userland
 iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Watchdog.cpp optional iokitcpp tegra30_watchdog
 iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30CPU.cpp optional iokitcpp tegra30_cpu
 iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30EMMC.cpp optional iokitcpp tegra30_emmc
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Display.cpp optional iokitcpp tegra30_legacy_display
+iokit/Drivers/KernelBuiltIn/ARM/LCD/IOMobileFramebuffer.cpp optional iokitcpp mobile_framebuffer
+iokit/Drivers/KernelBuiltIn/ARM/LCD/MobileFramebufferWaitCache.cpp optional iokitcpp mobile_framebuffer tegra30_lcd_wait_cache
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30MobileFramebuffer.cpp optional iokitcpp mobile_framebuffer tegra30_lcd
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Surface.cpp optional iokitcpp tegra30_display
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceReclaim.cpp optional iokitcpp tegra30_display tegra30_surface_reclaim
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceRowCopy.cpp optional iokitcpp tegra30_display tegra30_surface_row_copy
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceProfile.cpp optional iokitcpp tegra30_display tegra30_profile tegra30_surface_profile
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceValues.cpp optional iokitcpp tegra30_display
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfacePurge.cpp optional iokitcpp tegra30_display
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Graphics.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GraphicsProvider.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GraphicsClocks.cpp optional iokitcpp tegra30_graphics tegra30_pmic tegra30_graphics_clocks
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceAccelerator.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceBlit.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30DMA.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SMMUDomain.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30MC.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceDMA.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30Host1x.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GR3D.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GR3DProgram.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramChannel.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramBatch.cpp optional iokitcpp tegra30_graphics tegra30_program_batch
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramBatchImports.cpp optional iokitcpp tegra30_graphics tegra30_program_batch
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramBatchQueue.cpp optional iokitcpp tegra30_graphics tegra30_program_batch
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30BatchVertexPacking.cpp optional iokitcpp tegra30_graphics tegra30_program_batch tegra30_compact_vertex_windows
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramBatchInput.cpp optional iokitcpp tegra30_graphics tegra30_program_batch
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramMergeProfile.cpp optional iokitcpp tegra30_graphics tegra30_program_batch tegra30_profile tegra30_program_merge_profile
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramCatalog.cpp optional iokitcpp tegra30_graphics tegra30_program_batch tegra30_program_catalog
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramPending.cpp optional iokitcpp tegra30_graphics tegra30_program_batch
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GraphicsInterrupt.cpp optional iokitcpp tegra30_graphics tegra30_gpu_interrupt
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30RenderProgram.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramQueue.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramInput.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30ProgramImports.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GPUProgram.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30VPE.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GraphicsResources.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GraphicsImports.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30DisplaySnapshot.cpp optional iokitcpp tegra30_graphics tegra30_lcd_gpu_snapshot
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30DisplayLease.cpp optional iokitcpp tegra30_display tegra30_lcd_direct_scanout
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30DisplayHandoff.cpp optional iokitcpp tegra30_display tegra30_lcd_direct_scanout tegra30_lcd_gpu_handoff
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30DisplayCopyRelease.cpp optional iokitcpp tegra30_display tegra30_lcd_copy_release
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30IOVA.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GraphicsRequest.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30DataBuffers.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30RenderQueue.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SurfaceResources.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30AttachmentResources.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GPUControl.cpp optional iokitcpp tegra30_graphics
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GPUCommandMemory.cpp optional iokitcpp tegra30_graphics tegra30_gpu_command_wc
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30GPUBufferBenchmark.cpp optional iokitcpp tegra30_graphics tegra30_gpu_buffer_bench
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30MCSharedOwnership.cpp optional iokitcpp tegra30_graphics tegra30_mc_shared_ownership
+
+# SDIO host, generic wireless family, and SoC transport
+iokit/Drivers/KernelBuiltIn/ARM/Tegra30/Tegra30SDIO.cpp optional iokitcpp sdio_family tegra30_sdio

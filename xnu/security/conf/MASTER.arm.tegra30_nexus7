@@ -1,6 +1,6 @@
 ######################################################################
 #
-#  RELEASE	= [ arm mach libkerncpp audit vm_pressure_events ]
+#  RELEASE	= [ arm mach libkerncpp audit vm_pressure_events config_triggers config_vfs_funnel config_ext_resolver ]
 #  PROFILE	= [ RELEASE profile ]
 #  DEBUG	= [ RELEASE debug ]
 #
@@ -19,9 +19,11 @@ cpu		"arm"					# <arm>
 options		CONFIG_MACF			# Mandatory Access Control Framework
 options		CONFIG_MACF_SOCKET_SUBSET	# MACF subset of socket support
 options		CONFIG_FSE
-options		CONFIG_TRIGGERS
-options		CONFIG_VFS_FUNNEL
-options		CONFIG_EXT_RESOLVER
+# Match bsd's FILESYS versus EMBEDDED_FILESYS selection. These affect shared
+# mount/vnode layouts; enabling them only in security corrupts BSD objects.
+options		CONFIG_TRIGGERS		# <config_triggers>
+options		CONFIG_VFS_FUNNEL	# <config_vfs_funnel>
+options		CONFIG_EXT_RESOLVER	# <config_ext_resolver>
 #options	CONFIG_MACF_SOCKET
 #options	CONFIG_MACF_NET
 #options	CONFIG_MACF_ALWAYS_LABEL_MBUF

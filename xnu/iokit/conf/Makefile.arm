@@ -11,6 +11,49 @@ endif
 # Make does not otherwise track per-object flag changes.
 Tegra30EMMC.cpo: $(SOURCE_DIR)/iokit/conf/Makefile.arm
 
+# files.arm still selects these units. Optimize only the copying display
+# backend: its per-pixel helpers are prohibitively expensive at ARM's -O0.
+# Keep kernel SIMD/VFP state untouched, including at vectorizable row copies.
+ifneq ($(KERNEL_CONFIG),DEBUG)
+Tegra30MobileFramebuffer.cpo_CFLAGS_RM += -O0 -O1 -O3 -Os
+Tegra30MobileFramebuffer.cpo_CFLAGS_ADD += -O2 -fno-vectorize -fno-slp-vectorize
+Tegra30LCD.cpo_CFLAGS_RM += -O0 -O1 -O3 -Os
+Tegra30LCD.cpo_CFLAGS_ADD += -O2 -fno-vectorize -fno-slp-vectorize
+endif
+Tegra30MobileFramebuffer.cpo Tegra30LCD.cpo: $(SOURCE_DIR)/iokit/conf/Makefile.arm
+
+# Keep command validation, SMMU imports and per-draw retirement at the same
+# optimization level as the display path. files.arm continues to decide
+# which objects are built; this list does not add any kernel dependency.
+TEGRA30_GPU_HOT_OBJECTS = $(addsuffix .cpo, \
+    Tegra30Graphics Tegra30GraphicsProvider Tegra30SurfaceAccelerator Tegra30SurfaceBlit \
+    Tegra30DMA Tegra30SMMUDomain Tegra30MC Tegra30SurfaceDMA Tegra30Host1x Tegra30GR3D \
+    Tegra30GR3DProgram Tegra30ProgramChannel Tegra30RenderProgram Tegra30ProgramQueue \
+    Tegra30ProgramInput Tegra30ProgramImports Tegra30ProgramBatch Tegra30ProgramBatchImports \
+    Tegra30ProgramBatchQueue Tegra30BatchVertexPacking Tegra30ProgramBatchInput Tegra30ProgramMergeProfile Tegra30ProgramPending Tegra30GPUProgram Tegra30VPE \
+    Tegra30GraphicsResources Tegra30GraphicsImports Tegra30IOVA Tegra30GraphicsRequest \
+    Tegra30DataBuffers Tegra30RenderQueue Tegra30SurfaceResources Tegra30AttachmentResources \
+    Tegra30GPUControl Tegra30GPUCommandMemory Tegra30GPUBufferBenchmark Tegra30MCSharedOwnership Tegra30Surface Tegra30SurfaceRowCopy Tegra30SurfaceProfile Tegra30DisplaySnapshot Tegra30DisplayLease)
+ifneq ($(KERNEL_CONFIG),DEBUG)
+$(foreach object,$(TEGRA30_GPU_HOT_OBJECTS),$(eval $(object)_CFLAGS_RM += -O0 -O1 -O3 -Os))
+$(foreach object,$(TEGRA30_GPU_HOT_OBJECTS),$(eval $(object)_CFLAGS_ADD += -O2 -fno-vectorize -fno-slp-vectorize))
+endif
+$(TEGRA30_GPU_HOT_OBJECTS): $(SOURCE_DIR)/iokit/conf/Makefile.arm
+
+# These selected I/O and HID units also run on the UI's submission/input
+# paths. Limit common IOKit optimization to Nexus7, and preserve kernel
+# software floating point, null checks and the existing source selections.
+ifeq ($(MACHINE_CONFIG),TEGRA30_NEXUS7)
+TEGRA30_UI_IO_OBJECTS = $(addsuffix .cpo, \
+    IOMemoryDescriptor IOBufferMemoryDescriptor Tegra30Touch \
+    IOHIDEvent IOHIDEventService IOHIDEventServiceQueue IOHIDEventServiceUserClient)
+ifneq ($(KERNEL_CONFIG),DEBUG)
+$(foreach object,$(TEGRA30_UI_IO_OBJECTS),$(eval $(object)_CFLAGS_RM += -O0 -O1 -O3 -Os))
+$(foreach object,$(TEGRA30_UI_IO_OBJECTS),$(eval $(object)_CFLAGS_ADD += -O2 -fno-vectorize -fno-slp-vectorize -fno-delete-null-pointer-checks))
+endif
+$(TEGRA30_UI_IO_OBJECTS): $(SOURCE_DIR)/iokit/conf/Makefile.arm
+endif
+
 ######################################################################
 #END    Machine dependent Makefile fragment for arm
 ######################################################################

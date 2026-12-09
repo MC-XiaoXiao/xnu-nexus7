@@ -66,5 +66,12 @@ options     CONFIG_NESTED_PMAP              # <!no_nested_pmap>
 # Nexus7: consistent embedded policy across components.
 options CONFIG_EMBEDDED
 options CONFIG_MEMORYSTATUS
+options CONFIG_JETSAM
+options VM_PRESSURE_EVENTS
 
 options TEGRA30_SMP
+options TEGRA30_CPU_ERRATA
+options TEGRA30_LP1
+options TEGRA30_L2
+# options TEGRA30_PROFILE
+options ARM_USER_ABI

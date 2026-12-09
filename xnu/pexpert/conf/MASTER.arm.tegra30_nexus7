@@ -1,0 +1,21 @@
+######################################################################
+#  
+#  Standard Apple Mac OS Configurations:
+#  -------- ----- ------ ---------------
+#
+#  RELEASE	= [ arm mach mach_pe panic_info config_embedded ]
+#  PROFILE	= [ RELEASE profile ]
+#  DEBUG	= [ RELEASE debug ]
+#
+#  EMBEDDED	= [ arm mach mach_pe panic_info ]
+#  DEVELOPMENT	= [ EMBEDDED ]
+#
+######################################################################
+
+machine		"arm"					# <arm>
+cpu		"arm"					# <arm>
+
+# LP1 is selected by conf/files; runtime policy is in the DT.
+options TEGRA30_LP1
+# options TEGRA30_PROFILE
+options TEGRA30_CPU_ERRATA

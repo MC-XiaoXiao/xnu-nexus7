@@ -18,7 +18,12 @@ bsd/dev/arm/sysctl.c           standard
 bsd/kern/policy_check.c			optional config_macf
 
 bsd/kern/bsd_stubs.c		standard
+bsd/kern/decmpfs_zlib.c		optional hfs
 bsd/netinet/in_cksum.c		optional inet
 bsd/netinet/cpu_in_cksum.c	optional inet
 
+bsd/dev/arm/sdt_arm.c		optional config_dtrace
+bsd/dev/arm/fbt_arm.c		optional config_dtrace
+bsd/dev/arm/fbt_arm_probe.c	optional config_dtrace
+bsd/dev/arm/fbt_arm_module.c	optional config_dtrace
 bsd/dev/arm/smp_sysctl.c standard

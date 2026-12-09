@@ -55,6 +55,8 @@ PRIVATE_DATAFILES = \
 	ux_exception.h \
 	proc_info.h \
 	process_policy.h \
+	proc_uuid_policy.h \
+	kern_overrides.h \
 	vnioctl.h \
 	priv.h
 
@@ -88,6 +90,7 @@ KERNELFILES = \
 # Installs header file for Apple internal use for kernel extensions - 
 #	  $(DSTROOT)/System/Library/Frameworks/Kernel.framework/PrivateHeaders
 PRIVATE_KERNELFILES = \
+	guarded.h \
 	codesign.h \
 	cprotect.h \
 	content_protection.h \

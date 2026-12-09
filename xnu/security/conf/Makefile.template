@@ -93,7 +93,7 @@ $(COMPONENT).filelist: $(LDOBJS)
 do_all: $(COMPONENT).filelist
 
 do_depend: do_all
-	$(_v)${MD} -u Makedep -f -d `ls *.d`;
+	$(_v)set -- *.d; if [ -f "$$1" ]; then ${MD} -u Makedep -f -d "$$@"; fi
 	
 do_build_all: do_depend
 

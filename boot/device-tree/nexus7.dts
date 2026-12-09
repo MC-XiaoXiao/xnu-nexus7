@@ -8,6 +8,13 @@
 / {
     model = "Nexus 7 (2012)";
     compatible = "nvidia,tegra30";
+    chosen {
+        memory-map {
+            /* Preserve the legacy warm-reset log and secure-firmware tail.
+             * The live boot framebuffer has its own shim-filled reservation. */
+            Reserved = <0xbfdf0000 0x00210000>;
+        };
+    };
     cpus {
         cpu0 {
             compatible = "arm,cortex-a9";
@@ -34,13 +41,42 @@
         };
     };
     arm-io {
-        usb-device {
-            compatible = "nvidia,tegra30-usb-device";
-            reg = <0x7d000000 0x1000 0x60006000 0x1000>;
-            interrupt-parent = <&gic>;
-            /* USB1 SPI 20 + 32, device-capable UTMI controller. */
-            interrupts = <52>;
-            clock-frequency = <12000000>;
+        clock-controller {
+            compatible = "nvidia,tegra30-car";
+            reg = <0x60006000 0x1000>;
+            ClockProfile = "nvidia,tegra30-car-runtime";
+        };
+        gpio {
+            compatible = "nvidia,tegra30-gpio";
+            reg = <0x6000d000 0x1000>;
+        };
+        buttons {
+            compatible = "nvidia,tegra30-grouper-buttons";
+            /* GPIO ownership and input sampling use the shared gpio provider. */
+            reg = <0x70003000 0x400>;
+            ButtonProfile = "asus,grouper-buttons";
+        };
+        audio {
+            compatible = "nvidia,tegra30-grouper-audio";
+            /* I2C5, CAR, GPIO, pinmux, APBIF/XBAR/I2S1, APBDMA, PMC MCLK. */
+            reg = <0x7000d000 0x100 0x60006000 0x1000 0x6000d000 0x1000
+                   0x70003000 0x400 0x70080000 0x1000 0x6000a000 0x2000
+                   0x7000e400 0x400>;
+            AudioProfile = "asus,grouper-rt5640-i2s1";
+        };
+        battery {
+            compatible = "nvidia,tegra30-grouper-battery";
+            /* I2C5 power bus, CAR, GPIO and pinmux. */
+            reg = <0x7000d000 0x100 0x60006000 0x1000
+                   0x6000d000 0x1000 0x70003000 0x400>;
+            BatteryProfile = "asus,grouper-bq27541-smb347";
+        };
+        gyro {
+            compatible = "nvidia,tegra30-grouper-mpu6050";
+            /* I2C3, CAR, pinmux. PBB1/PBB2 use the shared GPIO provider.
+             * MPU6050 0x68, board axes (Y,X,-Z); status is polled, PX1 input. */
+            reg = <0x7000c500 0x100 0x60006000 0x1000 0x70003000 0x400>;
+            GyroProfile = "asus,grouper-mpu6050";
         };
         touch {
             compatible = "nvidia,tegra30-elan-touch";
@@ -49,13 +85,63 @@
                    0x6000d000 0x1000 0x70003000 0x400>;
             TouchPanelProfile = "asus,grouper-elan-ktf3k";
         };
+        usb-device {
+            compatible = "nvidia,tegra30-usb-device";
+            reg = <0x7d000000 0x1000 0x60006000 0x1000>;
+            interrupt-parent = <&gic>;
+            /* USB1 SPI 20 + 32, device-capable UTMI controller. */
+            interrupts = <52>;
+            clock-frequency = <12000000>;
+        };
+        lcd {
+            compatible = "nvidia,tegra30-lcd";
+            reg = <0x54200000 0x40000 0x60006000 0x1000
+                   0x6000d000 0x1000 0x70003000 0x400 0x7000a000 0x1000>;
+            LCDPanelProfile = "asus,grouper-lvds";
+            /* Integer pixels/inch: 1280px / 150mm panel height, rounded.
+             * Panel geometry: upstream grouper CLAA070WP03XG/HV070WX2. */
+            dot-pitch = <217>;
+            /* width height stride depth HS VS HB VB HF VF pixel-Hz */
+            /* NVIDIA grouper_panel_modes: 2-line vertical back porch at 60 Hz. */
+            LCDNativeMode = <800 1280 1600 16 24 1 32 2 24 5 68000000>;
+            interrupt-parent = <&gic>;
+            /* DC1: SPI 73 + 32 = absolute GIC ID 105. */
+            interrupts = <0x69>;
+        };
         pmc {
             compatible = "nvidia,tegra30-pmc";
             reg = <0x7000e400 0x400>;
+            PowerProfile = "asus,grouper-runtime";
+            SuspendProfile = "asus,grouper-lp1";
+            /* Enable only with an explicit board PMIC selection and an owned
+             * wake source. This offline candidate does not guess the SKU. */
+            enable-lp1 = <0>;
+            lp1-wake-seconds = <10>;
+        };
+        power-management {
+            compatible = "nvidia,tegra30-grouper-pmic";
+            reg = <0x7000d000 0x100 0x60006000 0x1000 0x6000d000 0x1000
+                   0x70003000 0x400 0x60007000 0x1000 0x60005000 0x1000>;
+            PMICProfile = "asus,grouper-pmic";
+            /* PK2/PK3 select the documented Grouper PMIC profile. Invalid
+             * input configuration refuses DVFS before any rail write. */
+            PMICModel = "grouper-straps";
         };
         watchdog {
             compatible = "nvidia,tegra30-watchdog";
             reg = <0x60005000 0x1000>;
+        };
+        wlan-sdio {
+            compatible = "nvidia,tegra30-sdio";
+            reg = <0x78000400 0x200 0x60006000 0x1000
+                   0x6000d000 0x1000 0x70003000 0x400 0x7000e400 0x400>;
+            wlan-power-gpio = <28>;
+            wlan-reset-gpio = <27>;
+            wlan-power-pad = <237>;
+            wlan-reset-pad = <236>;
+            sdio-voltage-mv = <1800>;
+            bus-width = <4>;
+            non-removable;
         };
         emmc {
             compatible = "nvidia,tegra30-sdmmc4-emmc";

@@ -349,7 +349,7 @@ audit_kevents.c: $(SRCROOT)/bsd/kern/syscalls.master $(MAKESYSCALLS)
 	$(_v)$(MAKESYSCALLS) $< audit > /dev/null
 
 do_depend: do_all
-	$(_v)${MD} -u Makedep -f -d `ls *.d`;
+	$(_v)set -- *.d; if [ -f "$$1" ]; then ${MD} -u Makedep -f -d "$$@"; fi
 
 do_all: $(COMPONENT).filelist
 

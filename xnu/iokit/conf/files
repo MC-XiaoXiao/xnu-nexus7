@@ -92,3 +92,28 @@ iokit/Kernel/IOPowerConnection.cpp			optional iokitcpp
 
 # System Management
 iokit/Families/IOSystemManagement/IOWatchDogTimer.cpp	optional iokitcpp
+
+# Apple networking family (shared by wired and wireless controllers)
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IOEthernetController.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IOEthernetInterface.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IOKernelDebugger.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IOMbufMemoryCursor.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IONetworkController.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IONetworkData.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IONetworkInterface.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IONetworkMedium.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IONetworkStack.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IONetworkUserClient.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IOOutputQueue.cpp optional iokitcpp ionetworking_family
+iokit/Drivers/KernelBuiltIn/IONetworkingFamily85/IOPacketQueue.cpp optional iokitcpp ionetworking_family
+
+# Source implementation of the iOS 6 Apple80211 socket boundary
+iokit/Drivers/KernelBuiltIn/IO80211Family/IO80211Interface.cpp optional iokitcpp ionetworking_family io80211_family
+
+# Broadcom SDIO FullMAC transport and controller
+iokit/Drivers/KernelBuiltIn/BrcmWLAN/BrcmSDIOBus.cpp optional iokitcpp sdio_family brcm_sdio
+iokit/Drivers/KernelBuiltIn/BrcmWLAN/BrcmSDIOWLAN.cpp optional iokitcpp sdio_family ionetworking_family io80211_family brcm_sdio
+iokit/Drivers/KernelBuiltIn/BrcmWLAN/BrcmFirmwarePayload.cpp optional iokitcpp brcm_sdio brcm_wlan_firmware
+
+# Platform-independent SDIO host contract
+iokit/Drivers/KernelBuiltIn/SDIO/IOSDIOHostController.cpp optional iokitcpp sdio_family

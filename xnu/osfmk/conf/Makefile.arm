@@ -9,6 +9,7 @@ export CFLAGS_DEBUGARM = -O0
 export CFLAGS_PROFILEARM = -O0
 
 bcopyinout.o_SFLAGS_ADD += -no-integrated-as
+tegra30_l2.o_CFLAGS_ADD += -O2 -fno-vectorize -fno-slp-vectorize
 
 ifeq (-arch armv6,$(ARCH_FLAGS_ARM))
 locore.o_SFLAGS_ADD  += -no-integrated-as
@@ -27,3 +28,12 @@ rtclock.o_CFLAGS_ADD += -O0
 sched_prim.o_CFLAGS_ADD += -O0
 thread_call.o_CFLAGS_ADD += -O0
 device_server.o_CFLAGS_ADD += -O0
+
+# Keep ARM page-table queries off the unoptimized graphics/DMA path.
+ifeq ($(MACHINE_CONFIG),TEGRA30_NEXUS7)
+ifneq ($(KERNEL_CONFIG),DEBUG)
+pmap.o_CFLAGS_RM += -O0 -O1 -O3 -Os
+pmap.o_CFLAGS_ADD += -O2 -fno-inline-functions -fno-vectorize -fno-slp-vectorize -fno-delete-null-pointer-checks
+endif
+pmap.o: $(SRCROOT)/osfmk/conf/Makefile.arm
+endif

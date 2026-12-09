@@ -15,14 +15,20 @@ osfmk/console/arm/serial_console.c	optional vc
 
 osfmk/arm/arm_init.c		standard
 osfmk/arm/arm_vm_init.c		standard
+osfmk/arm/boot_memory.c		standard
 osfmk/arm/conf.c		standard
+osfmk/arm/debug_state.c			standard
+osfmk/arm/debug_asm.s		standard
 osfmk/arm/cpu.c			standard
 osfmk/arm/etimer.c		standard
+osfmk/arm/hibernate_arm.c		standard
 osfmk/arm/locks_arm.c		standard
+osfmk/arm/lockstat_data.c		standard
 osfmk/arm/machine_routines.c	standard
 osfmk/arm/model_dep.c		standard
 osfmk/arm/mp.c			standard
 osfmk/arm/pal.c			standard
+osfmk/arm/machine_task.c		standard
 osfmk/arm/pcb.c			standard
 osfmk/arm/pmap.c		standard
 osfmk/arm/pmap_asid.c 	standard
@@ -32,6 +38,7 @@ osfmk/arm/rtclock.c		standard
 osfmk/arm/trap.c		standard
 osfmk/arm/loose_ends.c	standard
 osfmk/arm/commpage/commpage.c	standard
+osfmk/arm/user_abi.c optional arm_user_abi
 osfmk/arm/atomic.s		standard
 osfmk/arm/bcopy.s		standard
 osfmk/arm/bcopyinout.s		standard
@@ -69,5 +76,12 @@ osfmk/kdp/ml/arm/kdp_machdep.c         optional        mach_kdp
 osfmk/kdp/ml/arm/kdp_vm.c              optional        mach_kdp
 
 
+# Architecture-neutral CHUD AST dispatch used by the generic AST path.
+osfmk/chud/chud_ast.c		standard
+
+# Mach multiprocessor startup and per-CPU registration.
 osfmk/arm/smp.c standard
 osfmk/arm/secondary.s optional tegra30_smp
+osfmk/arm/tegra30_cpu_early.s optional tegra30_cpu_errata
+osfmk/arm/tegra30_lp1.c optional tegra30_lp1
+osfmk/arm/tegra30_l2.c optional tegra30_l2

@@ -13,6 +13,7 @@ OPTIONS/config_fse			optional config_fse
 security/mac_alloc.c					optional config_macf
 security/mac_audit.c					optional config_macf
 security/mac_base.c					standard
+security/mac_sandbox.c					optional config_macf
 security/mac_data.c					optional config_macf
 security/mac_label.c					optional config_macf
 security/mac_task.c					optional config_macf_mach

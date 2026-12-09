@@ -92,9 +92,49 @@ const char * gIOKernelConfigTables =
 "  	   'IOProviderClass'   = AppleARMIODevice;"
 "  	   'IONameMatch'       = 'programmer-switch';"
 "  	}"
+#if defined(TEGRA30_USERLAND)
+",{ 'IOClass' = Nexus7PowerProfile; 'IOProviderClass' = IOPMrootDomain; }"
+",{ 'IOClass' = AppleKeyStore; 'IOProviderClass' = IOResources;"
+"   'IOResourceMatch' = IOBSD; 'IOMatchCategory' = AppleKeyStore; }"
+",{ 'IOClass' = AppleMobileFileIntegrity; 'IOProviderClass' = IOResources;"
+"   'IOResourceMatch' = IOBSD; 'IOMatchCategory' = AppleMobileFileIntegrity; }"
+#endif
 #if defined(TEGRA30_WATCHDOG)
 ",{ 'IOClass' = Tegra30Watchdog; 'IOProviderClass' = AppleARMIODevice;"
 "   'IONameMatch' = 'nvidia,tegra30-watchdog'; }"
+#endif
+#if defined(TEGRA30_POWER)
+",{ 'IOClass' = Tegra30Clock; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-car'; }"
+",{ 'IOClass' = Tegra30PowerManagement; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-pmc'; }"
+#endif
+#if defined(TEGRA30_GPIO)
+",{ 'IOClass' = Tegra30GPIO; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-gpio'; }"
+#endif
+#if defined(TEGRA30_PMIC) && defined(TEGRA30_I2C5) && defined(TEGRA30_GPIO)
+",{ 'IOClass' = Tegra30PMIC; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-grouper-pmic'; }"
+#endif
+#if defined(TEGRA30_AUDIO) && defined(IOAUDIO2_FAMILY) && defined(TEGRA30_I2C5) && defined(TEGRA30_GPIO)
+",{ 'IOClass' = Tegra30Audio; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-grouper-audio'; }"
+#endif
+#if defined(TEGRA30_BATTERY) && defined(TEGRA30_I2C5) && defined(TEGRA30_GPIO)
+",{ 'IOClass' = Tegra30Battery; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-grouper-battery'; }"
+#endif
+#if defined(TEGRA30_INTERRUPTS)
+",{ 'IOClass' = Tegra30InterruptController; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'arm,cortex-a9-gic'; }"
+#endif
+#if defined(TEGRA30_LCD)
+#if defined(MOBILE_FRAMEBUFFER)
+",{ 'IOClass' = Tegra30CLCDFramebuffer; 'IOProviderClass' = Tegra30LCD; 'IOProbeScore' = 100:32; }"
+#endif
+",{ 'IOClass' = Tegra30LCD; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-lcd'; }"
 #endif
 #if defined(TEGRA30_USB)
 ",{ 'IOClass' = Tegra30USB; 'IOProviderClass' = AppleARMIODevice;"
@@ -103,6 +143,18 @@ const char * gIOKernelConfigTables =
 #if defined(TEGRA30_TOUCH) && defined(APPLE_HID_TOUCH)
 ",{ 'IOClass' = Tegra30Touch; 'IOProviderClass' = AppleARMIODevice;"
 "   'IONameMatch' = 'nvidia,tegra30-elan-touch'; }"
+#endif
+#if defined(TEGRA30_BUTTONS) && defined(APPLE_HID_TOUCH) && defined(TEGRA30_GPIO)
+",{ 'IOClass' = Tegra30Buttons; 'IOProviderClass' = Tegra30GPIO;"
+"   'IOMatchCategory' = Tegra30Buttons; }"
+#endif
+#if defined(TEGRA30_GYRO) && defined(APPLE_HID_TOUCH) && defined(TEGRA30_GPIO)
+",{ 'IOClass' = Tegra30Gyro; 'IOProviderClass' = Tegra30GPIO;"
+"   'IOMatchCategory' = Tegra30Gyro; }"
+#endif
+#if defined(TEGRA30_SDIO) && defined(SDIO_FAMILY)
+",{ 'IOClass' = Tegra30SDIO; 'IOProviderClass' = AppleARMIODevice;"
+"   'IONameMatch' = 'nvidia,tegra30-sdio'; }"
 #endif
 #if defined(TEGRA30_EMMC)
 ",{ 'IOClass' = Tegra30EMMC; 'IOProviderClass' = AppleARMIODevice;"
@@ -124,6 +176,13 @@ const char * gIOKernelConfigTables =
 "     'IOResourceMatch' = IOBSD;"
 "     'IOMatchCategory' = IONetworkStack;"
 "   }"
+#endif
+#if defined(BRCM_SDIO) && defined(IO80211_FAMILY) && defined(SDIO_FAMILY)
+",{ 'IOClass' = BrcmSDIOWLAN; 'IOProviderClass' = IOSDIOHostController; }"
+#endif
+#if defined(IONETWORKING_FAMILY)
+",{ 'IOClass' = IONetworkStack; 'IOProviderClass' = IOResources;"
+"   'IOResourceMatch' = IOBSD; 'IOMatchCategory' = IONetworkStack; }"
 #endif
 ")"
 ;
