@@ -33,4 +33,10 @@
 
 #include <kern/thread.h>
 
+extern void (*chudxnu_thread_ast_handler)(thread_t);
+void chudxnu_thread_ast(thread_t thread);
+void chudxnu_set_thread_ast(thread_t thread);
+uint32_t chudxnu_get_thread_bits(thread_t thread);
+void chudxnu_set_thread_bits(thread_t thread, uint32_t bits);
+
 #endif /* _CHUD_THREAD_H_ */

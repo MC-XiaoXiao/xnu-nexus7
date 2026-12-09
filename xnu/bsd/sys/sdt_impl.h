@@ -88,6 +88,8 @@ extern int          sdt_probetab_mask;
 
 #if defined(__i386__) || defined(__x86_64__)
 typedef uint8_t sdt_instr_t;
+#elif defined(__arm__)
+typedef uint16_t sdt_instr_t;
 #else
 #error Unknown implementation
 #endif

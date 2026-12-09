@@ -49,7 +49,11 @@
 extern int dtrace_kernel_symbol_mode;
 
 struct savearea_t; /* Used anonymously */
+#if defined(__arm__)
+typedef kern_return_t (*perfCallback)(int, void *, uintptr_t *, int);
+#else
 typedef kern_return_t (*perfCallback)(int, struct savearea_t *, uintptr_t *, int);
+#endif
 
 #if defined(__i386__) || defined(__x86_64__)
 extern perfCallback tempDTraceTrapHook;
@@ -57,6 +61,12 @@ extern kern_return_t fbt_perfCallback(int, struct savearea_t *, int, int);
 
 #define	SDT_PATCHVAL	0xf0
 #define	SDT_AFRAMES		6
+#elif defined(__arm__)
+#include <arm/pmap.h>
+extern perfCallback tempDTraceTrapHook;
+extern kern_return_t fbt_perfCallback(int, void *, uintptr_t *, int);
+#define SDT_PATCHVAL 0xdefc
+#define SDT_AFRAMES 7
 #else
 #error Unknown architecture
 #endif
@@ -259,6 +269,13 @@ sdt_enable(void *arg, dtrace_id_t id, void *parg)
 	while (sdp != NULL) {
 		(void)ml_nofault_copy( (vm_offset_t)&sdp->sdp_patchval, (vm_offset_t)sdp->sdp_patchpoint, 
 		                       (vm_size_t)sizeof(sdp->sdp_patchval));
+#if defined(__arm__)
+        /* ARM instruction fetch does not observe dirty data-cache lines. */
+        flush_dcache((vm_offset_t)sdp->sdp_patchpoint,
+                     sizeof(sdp->sdp_patchval), FALSE);
+        invalidate_icache((vm_offset_t)sdp->sdp_patchpoint,
+                          sizeof(sdp->sdp_patchval), FALSE);
+#endif
 		sdp = sdp->sdp_next;
 	}
 
@@ -282,6 +299,13 @@ sdt_disable(void *arg, dtrace_id_t id, void *parg)
 	while (sdp != NULL) {
 		(void)ml_nofault_copy( (vm_offset_t)&sdp->sdp_savedval, (vm_offset_t)sdp->sdp_patchpoint, 
 		                       (vm_size_t)sizeof(sdp->sdp_savedval));
+#if defined(__arm__)
+        /* ARM instruction fetch does not observe dirty data-cache lines. */
+        flush_dcache((vm_offset_t)sdp->sdp_patchpoint,
+                     sizeof(sdp->sdp_savedval), FALSE);
+        invalidate_icache((vm_offset_t)sdp->sdp_patchpoint,
+                          sizeof(sdp->sdp_savedval), FALSE);
+#endif
 		sdp = sdp->sdp_next;
 	}
 

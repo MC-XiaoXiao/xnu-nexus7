@@ -49,7 +49,7 @@ static unsigned sampling_status = KPERF_SAMPLING_OFF;
 static unsigned kperf_initted = 0;
 
 
-extern void (*chudxnu_thread_ast_handler)(thread_t);
+#include <chud/chud_thread.h>
 
 struct kperf_sample*
 kperf_intr_sample_buffer(void)

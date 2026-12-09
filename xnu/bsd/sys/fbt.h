@@ -32,6 +32,8 @@
 
 #if defined(__i386__) || defined (__x86_64__)
 typedef uint8_t machine_inst_t;
+#elif defined(__arm__)
+typedef uint16_t machine_inst_t;
 #else
 #error Unknown Architecture
 #endif
@@ -63,6 +65,10 @@ typedef struct fbt_probe {
 
 extern int dtrace_invop(uintptr_t, uintptr_t *, uintptr_t);
 extern int fbt_invop(uintptr_t, uintptr_t *, uintptr_t);
+#if defined(__arm__)
+extern void fbt_provide_probe(struct modctl *, const char *, const char *,
+    machine_inst_t *, machine_inst_t *);
+#endif
 extern void fbt_provide_module(void *, struct modctl *);
 extern int fbt_enable (void *arg, dtrace_id_t id, void *parg);
 #endif /* _FBT_H */

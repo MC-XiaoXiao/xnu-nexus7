@@ -2470,6 +2470,12 @@ extern void dtrace_invop_add(int (*)(uintptr_t, uintptr_t *, uintptr_t));
 extern void dtrace_invop_remove(int (*)(uintptr_t, uintptr_t *, uintptr_t));
 extern void *dtrace_invop_callsite_pre;
 extern void *dtrace_invop_callsite_post;
+#elif defined(__arm__)
+extern int dtrace_instr_size(uint32_t, int);
+extern void dtrace_invop_add(int (*)(uintptr_t, uintptr_t *, uintptr_t));
+extern void dtrace_invop_remove(int (*)(uintptr_t, uintptr_t *, uintptr_t));
+extern void *dtrace_invop_callsite_pre;
+extern void *dtrace_invop_callsite_post;
 #endif
 
     
@@ -2508,6 +2514,8 @@ extern void *dtrace_invop_callsite_post;
 #define DTRACE_INVOP_NOP                4
 #define DTRACE_INVOP_RET                5
 
+#elif defined(__arm__)
+#define DTRACE_INVOP_NOP                4
 #endif
 
 

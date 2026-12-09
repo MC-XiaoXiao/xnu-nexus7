@@ -52,10 +52,18 @@
 
 /* #include <machine/trap.h> */
 struct savearea_t; /* Used anonymously */
+#if defined(__arm__)
+typedef kern_return_t (*perfCallback)(int, void *, uintptr_t *, int);
+#else
 typedef kern_return_t (*perfCallback)(int, struct savearea_t *, uintptr_t *, int);
+#endif
 
 extern perfCallback tempDTraceTrapHook;
+#if defined(__arm__)
+extern kern_return_t fbt_perfCallback(int, void *, uintptr_t *, int);
+#else
 extern kern_return_t fbt_perfCallback(int, struct savearea_t *, uintptr_t *);
+#endif
 
 #define	FBT_ADDR2NDX(addr)	((((uintptr_t)(addr)) >> 4) & fbt_probetab_mask)
 #define	FBT_PROBETAB_SIZE	0x8000		/* 32k entries -- 128K total */
