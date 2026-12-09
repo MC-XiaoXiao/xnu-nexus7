@@ -119,6 +119,7 @@ void IOPMPowerSource::free(void)
     if(serialKey) serialKey->release();
     if(locationKey) locationKey->release();
     if(batteryInfoKey) batteryInfoKey->release();
+    super::free();
 }
 
 // *****************************************************************************
