@@ -76,6 +76,8 @@ int	udp6_input(struct mbuf **, int *, int);
 int	udp6_output(struct inpcb *inp, struct mbuf *m,
 			struct sockaddr *addr, struct mbuf *control,
 			struct proc *p);
+extern int udp6_connect(struct socket *, struct sockaddr *, struct proc *);
+
 #endif /* KERNEL_PRIVATE */
 
 #endif /* _NETINET6_UDP6_VAR_H_ */

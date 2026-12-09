@@ -63,6 +63,7 @@
  */
 
 #include <sys/param.h>
+#include <sys/proc_uuid_policy.h>
 #include <sys/systm.h>
 #include <sys/malloc.h>
 #include <sys/mbuf.h>
@@ -111,6 +112,10 @@
 #include <sys/kdebug.h>
 #include <sys/random.h>
 #include <dev/random/randomdev.h>
+#include <flow_divert.h>
+#if FLOW_DIVERT
+#include <netinet/flow_divert.h>
+#endif
 
 #if IPSEC
 extern int ipsec_bypass;
@@ -311,6 +316,24 @@ in_pcballoc(struct socket *so, struct inpcbinfo *pcbinfo, __unused struct proc *
 		panic("insufficient space to align inp_stat");
 	}
 
+	/* make sure inp_cstat is always 64-bit aligned */
+	inp->inp_cstat = (struct inp_stat *)P2ROUNDUP(inp->inp_cstat_store,
+	    sizeof (u_int64_t));
+	if (((uintptr_t)inp->inp_cstat - (uintptr_t)inp->inp_cstat_store) +
+	    sizeof (*inp->inp_cstat) > sizeof (inp->inp_cstat_store)) {
+		panic("%s: insufficient space to align inp_cstat", __func__);
+		/* NOTREACHED */
+	}
+
+	/* make sure inp_wstat is always 64-bit aligned */
+	inp->inp_wstat = (struct inp_stat *)P2ROUNDUP(inp->inp_wstat_store,
+	    sizeof (u_int64_t));
+	if (((uintptr_t)inp->inp_wstat - (uintptr_t)inp->inp_wstat_store) +
+	    sizeof (*inp->inp_wstat) > sizeof (inp->inp_wstat_store)) {
+		panic("%s: insufficient space to align inp_wstat", __func__);
+		/* NOTREACHED */
+	}
+
 	so->so_pcb = (caddr_t)inp;
 
 	if (so->so_proto->pr_flags & PR_PCBLOCK) {
@@ -337,6 +360,7 @@ in_pcballoc(struct socket *so, struct inpcbinfo *pcbinfo, __unused struct proc *
 	if (ip6_auto_flowlabel)
 		inp->inp_flags |= IN6P_AUTOFLOWLABEL;
 #endif
+	(void) inp_update_policy(inp);
 	lck_rw_lock_exclusive(pcbinfo->mtx);
 	inp->inp_gencnt = ++pcbinfo->ipi_gencnt;
 	LIST_INSERT_HEAD(pcbinfo->listhead, inp, inp_list);
@@ -2007,6 +2031,8 @@ int
 inp_nocellular(struct inpcb *inp, unsigned int val)
 {
 	if (val) {
+		if (inp->inp_socket != NULL)
+			inp->inp_socket->so_restrictions |= SO_RESTRICT_DENY_CELLULAR;
 		inp->inp_flags |= INP_NO_IFT_CELLULAR;
 	} else if (inp->inp_flags & INP_NO_IFT_CELLULAR) {
 		/* once set, it cannot be unset */
@@ -2280,3 +2306,135 @@ void inp_clear_INP_INADDR_ANY(struct socket *so)
 	socket_unlock(so, 1);
 }
 
+
+void
+inp_set_nocellular(struct inpcb *inp)
+{
+	inp->inp_flags |= INP_NO_IFT_CELLULAR;
+
+	/* Blow away any cached route in the PCB */
+	if (inp->inp_route.ro_rt != NULL) {
+		rtfree(inp->inp_route.ro_rt);
+		inp->inp_route.ro_rt = NULL;
+	}
+}
+
+/*
+ * Handler for clearing IP_NO_IFT_CELLULAR/IPV6_NO_IFT_CELLULAR socket option,
+ * as well as for clearing PROC_UUID_NO_CELLULAR policy.
+ */
+void
+inp_clear_nocellular(struct inpcb *inp)
+{
+	struct socket *so = inp->inp_socket;
+
+	/*
+	 * SO_RESTRICT_DENY_CELLULAR socket restriction issued on the socket
+	 * has a higher precendence than INP_NO_IFT_CELLULAR.  Clear the flag
+	 * if and only if the socket is unrestricted.
+	 */
+	if (so != NULL && !(so->so_restrictions & SO_RESTRICT_DENY_CELLULAR)) {
+		inp->inp_flags &= ~INP_NO_IFT_CELLULAR;
+
+		/* Blow away any cached route in the PCB */
+		if (inp->inp_route.ro_rt != NULL) {
+		rtfree(inp->inp_route.ro_rt);
+		inp->inp_route.ro_rt = NULL;
+	}
+	}
+}
+
+
+#if FLOW_DIVERT
+static void
+inp_update_flow_divert_policy(struct inpcb *inp, boolean_t set)
+{
+	struct socket *so = inp->inp_socket;
+
+	VERIFY(so != NULL);
+	VERIFY(inp->inp_state != INPCB_STATE_DEAD);
+	if (set && !(inp->inp_flags2 & INP2_WANT_FLOW_DIVERT))
+		set = !flow_divert_is_dns_service(so);
+	if (set)
+		inp->inp_flags2 |= INP2_WANT_FLOW_DIVERT;
+	else
+		inp->inp_flags2 &= ~INP2_WANT_FLOW_DIVERT;
+}
+#endif
+
+int
+inp_update_policy(struct inpcb *inp)
+{
+	struct socket *so;
+	uint32_t pflags = 0;
+	int32_t ogencnt;
+	int err = 0;
+
+	if (inp == NULL)
+		return (0);
+	so = inp->inp_socket;
+	if (so == NULL || inp->inp_state == INPCB_STATE_DEAD)
+		return (0);
+
+	/*
+	 * Kernel-created sockets that aren't delegating other sockets
+	 * are currently exempted from UUID policy checks.
+	 */
+	if (so->last_pid == 0 && !(so->so_flags & SOF_DELEGATED))
+		return (0);
+
+	ogencnt = so->so_policy_gencnt;
+	err = proc_uuid_policy_lookup(((so->so_flags & SOF_DELEGATED) ?
+	    so->e_uuid : so->last_uuid), &pflags, &so->so_policy_gencnt);
+
+	/*
+	 * Discard cached generation count if the entry is gone (ENOENT),
+	 * so that we go thru the checks below.
+	 */
+	if (err == ENOENT && ogencnt != 0)
+		so->so_policy_gencnt = 0;
+
+	/*
+	 * If the generation count has changed, inspect the policy flags
+	 * and act accordingly.  If a policy flag was previously set and
+	 * the UUID is no longer present in the table (ENOENT), treat it
+	 * as if the flag has been cleared.
+	 */
+	if ((err == 0 || err == ENOENT) && ogencnt != so->so_policy_gencnt) {
+		/* update cellular policy for this socket */
+		if (err == 0 && (pflags & PROC_UUID_NO_CELLULAR)) {
+			inp_set_nocellular(inp);
+		} else if (!(pflags & PROC_UUID_NO_CELLULAR)) {
+			inp_clear_nocellular(inp);
+		}
+#if FLOW_DIVERT
+		if (err == 0 && (pflags & PROC_UUID_FLOW_DIVERT))
+			inp_update_flow_divert_policy(inp, TRUE);
+		else if (!(pflags & PROC_UUID_FLOW_DIVERT))
+			inp_update_flow_divert_policy(inp, FALSE);
+#endif
+	}
+
+	return ((err == ENOENT) ? 0 : err);
+}
+
+int
+in_getsockaddr_s(struct socket *so, struct sockaddr_storage *ss)
+{
+	struct sockaddr_in *sin = SIN(ss);
+	struct inpcb *inp;
+
+	VERIFY(ss != NULL);
+	bzero(ss, sizeof (*ss));
+
+	sin->sin_family = AF_INET;
+	sin->sin_len = sizeof (*sin);
+
+	if ((inp = sotoinpcb(so)) == NULL ||
+	    (inp->inp_flags2 & INP2_WANT_FLOW_DIVERT))
+		return (inp == NULL ? EINVAL : EPROTOTYPE);
+
+	sin->sin_port = inp->inp_lport;
+	sin->sin_addr = inp->inp_laddr;
+	return (0);
+}

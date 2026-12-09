@@ -675,6 +675,7 @@ m_tag_init(struct mbuf *m)
 {
 	VERIFY(m != NULL);
 
+	m->m_pkthdr.pkt_flags = 0;
 	SLIST_INIT(&m->m_pkthdr.tags);
 	bzero(&m->m_pkthdr.pf_mtag, sizeof (m->m_pkthdr.pf_mtag));
 	bzero(&m->m_pkthdr.tcp_mtag, sizeof (m->m_pkthdr.tcp_mtag));
@@ -839,4 +840,18 @@ m_service_class_from_val(u_int32_t v)
 	VERIFY(0);
 	/* NOTREACHED */
 	return (sc);
+}
+
+extern int cpu_in_cksum(struct mbuf *, int, int, uint32_t);
+
+uint16_t
+m_sum16(struct mbuf *m, uint32_t off, uint32_t len)
+{
+	int mlen = m_length2(m, NULL);
+
+	if (mlen < 0 || off > (uint32_t)mlen || len > (uint32_t)mlen - off)
+		panic("%s: mbuf len %d < offset %u + length %u", __func__, mlen, off, len);
+	if (len == 0)
+		return (0);
+	return (~cpu_in_cksum(m, len, off, 0) & 0xffff);
 }

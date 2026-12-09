@@ -238,4 +238,20 @@
 #define	SIOCGIFTHROTTLE	_IOWR('i', 149, struct if_throttlereq)
 #endif /* PRIVATE */
 
+#ifdef PRIVATE
+#define	SIOCGASSOCIDS	_IOWR('s', 150, struct so_aidreq) /* get associds */
+#define	SIOCGCONNIDS	_IOWR('s', 151, struct so_cidreq) /* get connids */
+#define	SIOCGCONNINFO	_IOWR('s', 152, struct so_cinforeq) /* get conninfo */
+#define SIOCSCONNORDER _IOWR('s', 153, struct so_cordreq)
+#define SIOCGCONNORDER _IOWR('s', 154, struct so_cordreq)
+#ifdef BSD_KERNEL_PRIVATE
+#define	SIOCGASSOCIDS32	_IOWR('s', 150, struct so_aidreq32)
+#define	SIOCGASSOCIDS64	_IOWR('s', 150, struct so_aidreq64)
+#define	SIOCGCONNIDS32	_IOWR('s', 151, struct so_cidreq32)
+#define	SIOCGCONNIDS64	_IOWR('s', 151, struct so_cidreq64)
+#define	SIOCGCONNINFO32	_IOWR('s', 152, struct so_cinforeq32)
+#define	SIOCGCONNINFO64	_IOWR('s', 152, struct so_cinforeq64)
+#endif /* BSD_KERNEL_PRIVATE */
+#endif /* PRIVATE */
+
 #endif /* !_SYS_SOCKIO_H_ */

@@ -137,6 +137,11 @@ struct tcphdr tcp_savetcp;
 
 #include <sys/kdebug.h>
 #include <netinet/lro_ext.h>
+#if MPTCP
+#include <netinet/mptcp_var.h>
+#include <netinet/mptcp.h>
+#include <netinet/mptcp_opt.h>	
+#endif /* MPTCP */
 
 #define DBG_LAYER_BEG		NETDBG_CODE(DBG_NETTCP, 0)
 #define DBG_LAYER_END		NETDBG_CODE(DBG_NETTCP, 2)
@@ -523,6 +528,9 @@ tcp_reass(tp, th, tlenp, m)
 	struct socket *so = tp->t_inpcb->inp_socket;
 	int flags;
 	int dowakeup = 0;
+	struct ifnet *ifp = (m != NULL) ? m->m_pkthdr.rcvif : NULL;
+	boolean_t cell = (ifp != NULL && IFNET_IS_CELLULAR(ifp));
+	boolean_t wifi = (ifp != NULL && !cell && IFNET_IS_WIFI(ifp));
 
 	/*
 	 * Call with th==0 after become established to
@@ -601,8 +609,8 @@ tcp_reass(tp, th, tlenp, m)
 				tcpstat.tcps_rcvdupbyte += *tlenp;
 				if (nstat_collect) {
 					nstat_route_rx(tp->t_inpcb->inp_route.ro_rt, 1, *tlenp, NSTAT_RX_FLAG_DUPLICATE);
-					locked_add_64(&tp->t_inpcb->inp_stat->rxpackets, 1);
-					locked_add_64(&tp->t_inpcb->inp_stat->rxbytes, *tlenp);
+					INP_ADD_STAT(tp->t_inpcb, cell, wifi, rxpackets, 1);
+					INP_ADD_STAT(tp->t_inpcb, cell, wifi, rxbytes, *tlenp);
 					tp->t_stat.rxduplicatebytes += *tlenp;
 				}
 				m_freem(m);
@@ -625,8 +633,8 @@ tcp_reass(tp, th, tlenp, m)
 	tcpstat.tcps_rcvoobyte += *tlenp;
 	if (nstat_collect) {
 		nstat_route_rx(tp->t_inpcb->inp_route.ro_rt, 1, *tlenp, NSTAT_RX_FLAG_OUT_OF_ORDER);
-		locked_add_64(&tp->t_inpcb->inp_stat->rxpackets, 1);
-		locked_add_64(&tp->t_inpcb->inp_stat->rxbytes, *tlenp);
+		INP_ADD_STAT(tp->t_inpcb, cell, wifi, rxpackets, 1);
+		INP_ADD_STAT(tp->t_inpcb, cell, wifi, rxbytes, *tlenp);
 		tp->t_stat.rxoutoforderbytes += *tlenp;
 	}
 
@@ -691,7 +699,7 @@ present:
 			m_freem(q->tqe_m);
 		else {
 			so_recv_data_stat(so, q->tqe_m, 0); /* XXXX */
-			if (sbappendstream(&so->so_rcv, q->tqe_m))
+			if (sbappendstream_rcv(so, q->tqe_m))
 				dowakeup = 1;
 			if (tp->t_flagsext & TF_LRO_OFFLOADED) {	
 				tcp_update_lro_seq(tp->rcv_nxt, 
@@ -1109,8 +1117,15 @@ tcp_input(m, off0)
 #endif
 	struct m_tag *fwd_tag;
 	u_char ip_ecn = IPTOS_ECN_NOTECT;
+	struct ifnet *rx_ifp = m->m_pkthdr.rcvif;
+	boolean_t cell = (rx_ifp != NULL && IFNET_IS_CELLULAR(rx_ifp));
+	boolean_t wifi = (rx_ifp != NULL && !cell && IFNET_IS_WIFI(rx_ifp));
 	unsigned int ifscope, nocell = 0;
 	uint8_t isconnected, isdisconnected;
+#if MPTCP
+	struct mptcb *mp_tp = NULL;
+	uint16_t mptcp_csum = 0;
+#endif /* MPTCP */
 	struct ifnet *ifp = ((m->m_flags & M_PKTHDR) && m->m_pkthdr.rcvif != NULL) ? m->m_pkthdr.rcvif: NULL;
 	int nlropkts = m->m_pkthdr.lro_npkts;
 	int mauxf_sw_lro_pkt = (m->m_pkthdr.aux_flags & MAUXF_SW_LRO_PKT) ? 1 : 0;
@@ -2122,8 +2137,25 @@ findpcb:
 	 * Process options if not in LISTEN state,
 	 * else do it below (after getting remote address).
 	 */
-	if (tp->t_state != TCPS_LISTEN && optp)
+	if (tp->t_state != TCPS_LISTEN && optp) {
 		tcp_dooptions(tp, optp, optlen, th, &to, ifscope);
+#if MPTCP
+		mptcp_csum = mptcp_input_csum(tp, m, drop_hdrlen);
+		if (mptcp_csum) {
+			tp->t_mpflags |= TMPF_SND_MPFAIL;
+			tp->t_mpflags &= ~TMPF_EMBED_DSN;
+			mptcp_notify_mpfail(so);
+			m_freem(m);
+			tcpstat.tcps_mp_badcsum++;
+			tcp_check_timer_state(tp);
+			tcp_unlock(so, 1, 0);
+			KERNEL_DEBUG(DBG_FNC_TCP_INPUT |
+			    DBG_FUNC_END,0,0,0,0,0);
+			return;	    
+		}
+		mptcp_insert_rmap(tp, m);
+#endif /* MPTCP */
+	}
 
 	if (tp->t_state == TCPS_SYN_SENT && (thflags & TH_SYN)) {
 		if (to.to_flags & TOF_SCALE) {
@@ -2412,12 +2444,12 @@ findpcb:
 			tcpstat.tcps_rcvbyte += tlen;
 			if (nstat_collect) {
 				if (m->m_pkthdr.aux_flags & MAUXF_SW_LRO_PKT) {
-					locked_add_64(&inp->inp_stat->rxpackets, m->m_pkthdr.lro_npkts);
+					INP_ADD_STAT(inp, cell, wifi, rxpackets, m->m_pkthdr.lro_npkts);
 				}
 				else {
-					locked_add_64(&inp->inp_stat->rxpackets, 1);
+					INP_ADD_STAT(inp, cell, wifi, rxpackets, 1);
 				}
-				locked_add_64(&inp->inp_stat->rxbytes, tlen);
+				INP_ADD_STAT(inp, cell, wifi, rxbytes, tlen);
 			}
 			ND6_HINT(tp);	/* some progress has been done */
 
@@ -2428,7 +2460,7 @@ findpcb:
 			 */
 			so_recv_data_stat(so, m, 0);
 			m_adj(m, drop_hdrlen);	/* delayed header drop */
-			if (sbappendstream(&so->so_rcv, m))
+			if (sbappendstream_rcv(so, m))
 				sorwakeup(so);
 #if INET6
 			if (isipv6) {
@@ -2479,6 +2511,21 @@ findpcb:
 			win = min(win, slowlink_wsize);
 	}
 	tp->rcv_wnd = imax(win, (int)(tp->rcv_adv - tp->rcv_nxt));
+#if MPTCP
+	/*
+	 * Ensure that the subflow receive window isn't greater
+	 * than the connection level receive window.
+	 */
+	if ((tp->t_mpflags & TMPF_MPTCP_TRUE) &&
+	    (mp_tp = tptomptp(tp))) {
+		MPT_LOCK(mp_tp);
+		if (tp->rcv_wnd > mp_tp->mpt_rcvwnd) {
+			tp->rcv_wnd = mp_tp->mpt_rcvwnd;
+			tcpstat.tcps_mp_reducedwin++;
+		}
+		MPT_UNLOCK(mp_tp);
+	}
+#endif /* MPTCP */
 	}
 
 	switch (tp->t_state) {
@@ -2715,6 +2762,16 @@ findpcb:
 				if (nstat_collect)
 					nstat_route_connect_success(tp->t_inpcb->inp_route.ro_rt);
 			}
+#if MPTCP
+			/*
+			 * Do not send the connect notification for additional
+			 * subflows until ACK for 3-way handshake arrives.
+			 */
+			if ((!(tp->t_mpflags & TMPF_MPTCP_TRUE)) &&
+			    (tp->t_mpflags & TMPF_SENT_JOIN)) {
+				isconnected = FALSE;
+			} else
+#endif /* MPTCP */
 			isconnected = TRUE;
 		} else {
 			/*
@@ -2928,8 +2985,8 @@ trimthenstep6:
 			tcpstat.tcps_pawsdrop++;
 			if (nstat_collect) {
 				nstat_route_rx(tp->t_inpcb->inp_route.ro_rt, 1, tlen, NSTAT_RX_FLAG_DUPLICATE);
-				locked_add_64(&inp->inp_stat->rxpackets, 1);
-				locked_add_64(&inp->inp_stat->rxbytes, tlen);
+				INP_ADD_STAT(inp, cell, wifi, rxpackets, 1);
+				INP_ADD_STAT(inp, cell, wifi, rxbytes, tlen);
 				tp->t_stat.rxduplicatebytes += tlen;
 			}
 			if (tlen)
@@ -2996,8 +3053,8 @@ trimthenstep6:
 		}
 		if (nstat_collect) {
 			nstat_route_rx(tp->t_inpcb->inp_route.ro_rt, 1, todrop, NSTAT_RX_FLAG_DUPLICATE);
-			locked_add_64(&inp->inp_stat->rxpackets, 1);
-			locked_add_64(&inp->inp_stat->rxbytes, todrop);
+			INP_ADD_STAT(inp, cell, wifi, rxpackets, 1);
+			INP_ADD_STAT(inp, cell, wifi, rxbytes, todrop);
 			tp->t_stat.rxduplicatebytes += todrop;
 		}
 		drop_hdrlen += todrop;	/* drop from the top afterwards */
@@ -3015,7 +3072,8 @@ trimthenstep6:
 	 * If new data are received on a connection after the
 	 * user processes are gone, then RST the other end.
 	 */
-	if ((so->so_state & SS_NOFDREF) &&
+	if (!(so->so_flags & SOF_MP_SUBFLOW) &&
+	    (so->so_state & SS_NOFDREF) &&
 	    tp->t_state > TCPS_CLOSE_WAIT && tlen) {
 		tp = tcp_close(tp);
 		tcpstat.tcps_rcvafterclose++;
@@ -3177,6 +3235,16 @@ trimthenstep6:
 		tp->snd_wl1 = th->th_seq - 1;
 
 		/* FALLTHROUGH */
+#if MPTCP
+		/*
+		 * Do not send the connect notification for additional subflows
+		 * until ACK for 3-way handshake arrives.
+		 */
+		if ((!(tp->t_mpflags & TMPF_MPTCP_TRUE)) &&
+		    (tp->t_mpflags & TMPF_SENT_JOIN)) {
+			isconnected = FALSE;
+		} else
+#endif /* MPTCP */
 
 		isconnected = TRUE;
 
@@ -3202,8 +3270,54 @@ trimthenstep6:
 		if (tp->sack_enable &&
 		    (to.to_nsacks > 0 || !TAILQ_EMPTY(&tp->snd_holes)))
 			tcp_sack_doack(tp, &to, th->th_ack);
+#if MPTCP
+		if ((tp->t_mpuna) && (SEQ_GEQ(th->th_ack, tp->t_mpuna))) {
+#if 0			
+			if ((tp->t_mpflags & TMPF_MPTCP_TRUE) &&
+			    !(tp->t_mpflags & TMPF_MPTCP_READY)) {
+				printf("%s: fallback? %x %x \n", __func__,
+				    th->th_ack, tp->t_mpuna);
+				tp->t_mpuna = 0;    
+			}
+#endif			
+			if (tp->t_mpflags & TMPF_PREESTABLISHED) {
+				/* MP TCP establishment succeeded */
+				tp->t_mpuna = 0;
+				if (tp->t_mpflags & TMPF_JOINED_FLOW) {
+					if (tp->t_mpflags & TMPF_SENT_JOIN) {
+						tp->t_mpflags &=
+						    ~TMPF_PREESTABLISHED;
+						tp->t_mpflags |=
+						    TMPF_MPTCP_TRUE;
+						so->so_flags |= SOF_MPTCP_TRUE;
+						if (mptcp_dbg >= MP_ERR_DEBUG)
+							printf("MPTCP SUCCESS"
+							    "%s \n",__func__);
+						tp->t_timer[TCPT_JACK_RXMT] = 0;
+						tp->t_mprxtshift = 0;
+						isconnected = TRUE;
+					} else {
+						isconnected = FALSE;
+					}
+				} else {
+					isconnected = TRUE;
+					tp->t_mpflags &= ~TMPF_SENT_KEYS;
+					
+				}
+			}
+		}
+#endif /* MPTCP */
 		if (SEQ_LEQ(th->th_ack, tp->snd_una)) {
 			if (tlen == 0 && tiwin == tp->snd_wnd) {
+#if MPTCP
+				/*
+				 * MPTCP options that are ignored must
+				 * not be treated as duplicate ACKs.
+				 */
+				if (to.to_flags & TOF_MPTCP) {
+					goto drop;
+				}
+#endif /* MPTCP */
 				tcpstat.tcps_rcvdupack++;
 				/*
 				 * If we have outstanding data (other than
@@ -3744,17 +3858,17 @@ dodata:
 			tcpstat.tcps_rcvbyte += tlen;
 			if (nstat_collect) {
 				if (m->m_pkthdr.aux_flags & MAUXF_SW_LRO_PKT) {
-					locked_add_64(&inp->inp_stat->rxpackets, m->m_pkthdr.lro_npkts);
+					INP_ADD_STAT(inp, cell, wifi, rxpackets, m->m_pkthdr.lro_npkts);
 				} else { 
-					locked_add_64(&inp->inp_stat->rxpackets, 1);
+					INP_ADD_STAT(inp, cell, wifi, rxpackets, 1);
 				}
-				locked_add_64(&inp->inp_stat->rxbytes, tlen);
+				INP_ADD_STAT(inp, cell, wifi, rxbytes, tlen);
 			}
 			ND6_HINT(tp);
 			
 			tcp_sbrcv_grow(tp, &so->so_rcv, &to, tlen);
 			so_recv_data_stat(so, m, drop_hdrlen);
-			if (sbappendstream(&so->so_rcv, m))
+			if (sbappendstream_rcv(so, m))
 				sorwakeup(so);
 		} else {
 			thflags = tcp_reass(tp, th, &tlen, m);
@@ -4107,6 +4221,11 @@ tcp_dooptions(tp, cp, cnt, th, to, input_ifscope)
 			tcpstat.tcps_sack_rcv_blocks++;
 
 			break;
+#if MPTCP
+		case TCPOPT_MULTIPATH:
+			tcp_do_mptcp_options(tp, cp, th, to, optlen);
+			break;
+#endif /* MPTCP */
 		}
 	}
 	if (th->th_flags & TH_SYN)
@@ -4493,6 +4612,9 @@ tcp_mss(tp, offer, input_ifscope)
 	    (origoffer == -1 ||
 	     (tp->t_flags & TF_RCVD_TSTMP) == TF_RCVD_TSTMP))
 		mss -= TCPOLEN_TSTAMP_APPA;
+#if MPTCP
+	mss -= mptcp_adj_mss(tp, FALSE);
+#endif /* MPTCP */
 	tp->t_maxseg = mss;
 
 	/*

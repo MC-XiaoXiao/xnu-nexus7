@@ -90,6 +90,7 @@ struct name {				\
 #define TCP_RETRANSHZ_TO_USEC 1000
 
 #ifdef KERNEL_PRIVATE
+#include <mptcp.h>
 #define N_TIME_WAIT_SLOTS   128     	/* must be power of 2 */
 
 /* Base RTT is stored for N_MIN_RTT_HISTORY slots. This is used to
@@ -171,6 +172,8 @@ struct tcptemp {
 	struct	tcphdr tt_t;
 };
 
+struct conninfo_tcp;
+
 struct bwmeas {
 	tcp_seq bw_start;		/* start of bw measurement */
 	uint32_t bw_ts;		/* timestamp when bw measurement started */
@@ -182,6 +185,13 @@ struct bwmeas {
 	uint32_t bw_sndbw;		/* Measured send bw */
 };
 
+/* MPTCP Data sequence map entry */
+struct mpt_dsn_map {
+	uint64_t		mpt_dsn;	/* data seq num recvd */
+	uint32_t		mpt_sseq;	/* relative subflow # */
+	uint16_t		mpt_len;	/* length of mapping */
+	uint16_t		mpt_csum;	/* checksum value if on */
+};
 #define tcp6cb		tcpcb  /* for KAME src sync over BSD*'s */
 
 /*
@@ -360,7 +370,9 @@ struct tcpcb {
 		u_int32_t	rxduplicatebytes;
 		u_int32_t	rxoutoforderbytes;
 		u_int32_t	txretransmitbytes;
-		u_int32_t	unused_pad_to_8;
+		u_int8_t	synrxtshift;
+		u_int8_t	unused;
+		u_int16_t	unused_pad_to_8;
 	} t_stat;
 	
 	/* Background congestion related state */
@@ -387,6 +399,40 @@ struct tcpcb {
 	struct bwmeas	*t_bwmeas;		/* State for bandwidth measurement */ 
 	uint32_t	t_lropktlen;		/* Bytes in a LRO frame */
 	tcp_seq		t_idleat;		/* rcv_nxt at idle time */
+#if MPTCP
+	u_int32_t	t_mpflags;		/* flags for multipath TCP */
+
+#define TMPF_PREESTABLISHED 	0x00000001 /* conn in pre-established state */
+#define TMPF_SENT_KEYS		0x00000002 /* indicates that keys were sent */
+#define TMPF_MPTCP_TRUE		0x00000004 /* negotiated MPTCP successfully */
+#define TMPF_MPTCP_RCVD_KEY	0x00000008 /* state for 3-way handshake */	
+#define TMPF_SND_MPPRIO		0x00000010 /* send priority of subflow */
+#define TMPF_SND_REM_ADDR	0x00000020 /* initiate address removal */
+#define TMPF_UNUSED		0x00000040 /* address addition acked by peer */
+#define TMPF_JOINED_FLOW	0x00000080 /* Indicates additional flow */
+#define TMPF_BACKUP_PATH	0x00000100 /* Indicates backup path */
+#define TMPF_MPTCP_ACKNOW	0x00000200 /* Send Data ACK */
+#define TMPF_SEND_DSN		0x00000400 /* Send DSN mapping */
+#define TMPF_SEND_DFIN		0x00000800 /* Send Data FIN */
+#define TMPF_RECV_DFIN		0x00001000 /* Recv Data FIN */
+#define TMPF_SENT_JOIN		0x00002000 /* Sent Join */
+#define TMPF_RECVD_JOIN		0x00004000 /* Received Join */
+#define TMPF_RESET		0x00008000 /* Send RST */
+#define TMPF_TCP_FALLBACK	0x00010000 /* Fallback to TCP */
+#define TMPF_FASTCLOSE		0x00020000 /* Send Fastclose option */
+#define TMPF_EMBED_DSN		0x00040000 /* tp has DSN mapping */
+#define TMPF_MPTCP_READY	0x00080000 /* Can send DSS options on data */
+#define TMPF_INFIN_SENT		0x00100000 /* Sent infinite mapping */
+#define TMPF_SND_MPFAIL		0x00200000 /* Received mapping csum failure */
+	void			*t_mptcb;	/* pointer to MPTCP TCB */
+	tcp_seq			t_mpuna;	/* unacknowledged sequence */
+	struct mpt_dsn_map	t_rcv_map;	/* Receive mapping list */
+	u_int8_t		t_local_aid;	/* Addr Id for authentication */
+	u_int8_t		t_rem_aid;	/* Addr ID of another subflow */
+	u_int8_t		t_mprxtshift;	/* join retransmission */
+#endif /* MPTCP */
+	u_int32_t t_keepintvl;		/* per-connection keepalive interval */
+	u_int32_t t_keepcnt;		/* per-connection probe limit */
 };
 
 #define IN_FASTRECOVERY(tp)	(tp->t_flags & TF_FASTRECOVERY)
@@ -440,6 +486,7 @@ struct tcpopt {
 #define	TOF_SIGNATURE	0x0040	/* signature option present */
 #define	TOF_SIGLEN	0x0080	/* signature length valid (RFC2385) */
 #define	TOF_SACK	0x0100		/* Peer sent SACK option */
+#define TOF_MPTCP	0x0200		/* MPTCP options to be dropped */
 	u_int32_t		to_tsval;
 	u_int32_t		to_tsecr;
 	u_int16_t	to_mss;
@@ -730,6 +777,24 @@ struct	tcpstat {
 	u_int32_t	tcps_lro_twopack;	/* 2 packets coalesced */
 	u_int32_t	tcps_lro_multpack;	/* 3 or 4 pkts coalesced */
 	u_int32_t	tcps_lro_largepack;	/* 5 or more pkts coalesced */
+	/* MPTCP Related stats */
+	u_int32_t	tcps_invalid_mpcap;	/* Invalid MPTCP capable opts */
+	u_int32_t	tcps_invalid_joins;	/* Invalid MPTCP joins */
+	u_int32_t	tcps_mpcap_fallback;	/* TCP fallback in primary */
+	u_int32_t	tcps_join_fallback;	/* No MPTCP in secondary */
+	u_int32_t	tcps_estab_fallback;	/* DSS option dropped */
+	u_int32_t	tcps_invalid_opt;	/* Catchall error stat */
+	u_int32_t	tcps_mp_outofwin;	/* Packet lies outside the
+						   shared recv window */
+	u_int32_t	tcps_mp_reducedwin;	/* Reduced subflow window */
+	u_int32_t	tcps_mp_badcsum;	/* Bad DSS csum */
+	u_int32_t	tcps_mp_oodata;		/* Out of order data */
+	u_int32_t	tcps_mp_switches;	/* number of subflow switch */
+	u_int32_t	tcps_mp_rcvtotal;	/* number of rcvd packets */
+	u_int32_t	tcps_mp_rcvbytes;	/* number of bytes received */
+	u_int32_t	tcps_mp_sndpacks;	/* number of data packs sent */
+	u_int32_t	tcps_mp_sndbytes;	/* number of bytes sent */
+	u_int32_t	tcps_join_rxmts;	/* join ack retransmits */
 };
 
 struct tcpstat_local {
@@ -984,6 +1049,11 @@ struct  xtcpcb_n {
 SYSCTL_DECL(_net_inet_tcp);
 #endif /* SYSCTL_DECL */
 
+#if MPTCP
+#define TCP_CONNREQF_MPTCP 0x1
+extern int tcp_jack_rxmt;
+#endif
+
 extern	struct inpcbhead tcb;		/* head of queue of active tcpcb's */
 extern	struct inpcbinfo tcbinfo;
 extern	struct tcpstat tcpstat;	/* tcp statistics */
@@ -1012,6 +1082,7 @@ struct tcpcb *
 	 tcp_close(struct tcpcb *);
 void	 tcp_ctlinput(int, struct sockaddr *, void *);
 int	 tcp_ctloutput(struct socket *, struct sockopt *);
+void	 tcp_getconninfo(struct socket *, struct conninfo_tcp *);
 struct tcpcb *
 	 tcp_drop(struct tcpcb *, int);
 void	 tcp_drain(void);
@@ -1088,6 +1159,12 @@ extern	u_int32_t tcp_sendspace;
 extern	u_int32_t tcp_recvspace;
 tcp_seq tcp_new_isn(struct tcpcb *);
 
+#if MPTCP
+extern uint16_t mptcp_input_csum(struct tcpcb *, struct mbuf *, int);
+extern void mptcp_output_csum(struct tcpcb *, struct mbuf *, int32_t,
+    unsigned, u_int64_t, u_int32_t *);
+extern int mptcp_adj_mss(struct tcpcb *, boolean_t);
+#endif
 #endif /* KERNEL_RPIVATE */
 
 #endif /* _NETINET_TCP_VAR_H_ */

@@ -69,6 +69,12 @@ struct timeval;
 	@param waitf Indicates whether or not it's safe to block.
 */
 typedef void (*sock_upcall)(socket_t so, void *cookie, int waitf);
+#ifdef KERNEL_PRIVATE
+typedef void (*sock_evupcall)(socket_t, void *, u_int32_t);
+extern errno_t sock_receive_internal(socket_t, struct msghdr *, struct mbuf **, int, size_t *);
+extern errno_t sock_setupcalls(socket_t, sock_upcall, void *, sock_upcall, void *);
+extern errno_t sock_catchevents(socket_t, sock_evupcall, void *, u_int32_t);
+#endif
 
 /*!
 	@function sock_accept

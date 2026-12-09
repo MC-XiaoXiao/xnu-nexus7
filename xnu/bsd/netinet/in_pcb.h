@@ -219,8 +219,24 @@ struct inpcb {
 	struct label *inp_label;	/* MAC label */
 #endif
 	struct inp_stat	*inp_stat;
+	struct inp_stat	*inp_cstat;
+	struct inp_stat	*inp_wstat;
 	u_int8_t inp_stat_store[sizeof(struct inp_stat) + sizeof(u_int64_t)];
+	u_int8_t inp_cstat_store[sizeof(struct inp_stat) + sizeof(u_int64_t)];
+	u_int8_t inp_wstat_store[sizeof(struct inp_stat) + sizeof(u_int64_t)];
+	u_int32_t inp_flags2;		/* extended protocol policy flags */
 };
+
+#define INP2_WANT_FLOW_DIVERT 0x00000004
+
+#define	INP_ADD_STAT(_inp, _cnt_cellular, _cnt_wifi, _a, _n) do {	\
+	locked_add_64(&((_inp)->inp_stat->_a), (_n));			\
+	if (_cnt_cellular)						\
+		locked_add_64(&((_inp)->inp_cstat->_a), (_n));		\
+	if (_cnt_wifi)							\
+		locked_add_64(&((_inp)->inp_wstat->_a), (_n));		\
+} while (0);
+
 
 #endif /* KERNEL_PRIVATE */
 
@@ -563,6 +579,7 @@ struct inpcbinfo {		/* XXX documentation, prefixes */
 #define  INP_RECV_ANYIF		0x400   /* don't restrict inbound interface */
 #endif /* BSD_KERNEL_PRIVATE */
 #define  INP_INADDR_ANY 	0x800   /* local address wasn't specified */
+#define INP_IN6ADDR_ANY		INP_INADDR_ANY
 
 #ifdef BSD_KERNEL_PRIVATE
 #define INP_RECVTTL		0x1000
@@ -681,6 +698,7 @@ extern void	in_pcbnotifyall(struct inpcbinfo *, struct in_addr, int,
 		    void (*)(struct inpcb *, int));
 extern void	in_pcbrehash(struct inpcb *);
 extern int	in_setpeeraddr(struct socket *so, struct sockaddr **nam);
+extern int in_getsockaddr_s(struct socket *, struct sockaddr_storage *);
 extern int	in_setsockaddr(struct socket *so, struct sockaddr **nam);
 extern int	in_pcb_checkstate(struct inpcb *pcb, int mode, int locked);
 
@@ -701,6 +719,9 @@ extern void	inp_route_copyout(struct inpcb *, struct route *);
 extern void	inp_route_copyin(struct inpcb *, struct route *);
 extern int	inp_bindif(struct inpcb *, unsigned int);
 extern int	inp_nocellular(struct inpcb *, unsigned int);
+extern void	inp_set_nocellular(struct inpcb *);
+extern void	inp_clear_nocellular(struct inpcb *);
+extern int	inp_update_policy(struct inpcb *);
 extern u_int32_t inp_calc_flowhash(struct inpcb *);
 extern void	socket_flowadv_init(void);
 extern int	inp_fc_addinp(struct inpcb *);

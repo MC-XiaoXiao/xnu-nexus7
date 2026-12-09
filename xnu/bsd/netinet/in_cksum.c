@@ -306,3 +306,17 @@ skip_start:
 }
 
 #endif
+
+uint16_t
+in_pseudo64(uint64_t a, uint64_t b, uint64_t c)
+{
+	uint64_t sum;
+	union q_util q_util;
+	union l_util l_util;
+
+	sum = (a & UINT32_MAX) + (a >> 32) +
+	    (b & UINT32_MAX) + (b >> 32) +
+	    (c & UINT32_MAX) + (c >> 32);
+	REDUCE16;
+	return (sum);
+}

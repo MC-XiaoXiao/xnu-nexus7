@@ -181,7 +181,13 @@ struct socket {
 		short	sb_flags;	/* flags, see below */
 		struct timeval sb_timeo; /* timeout for read/write */
 		u_int32_t sb_idealsize; /* Ideal size for the sb based on bandwidth and delay */
-		void	*reserved1[4];	/* for future use */
+		union {
+			void *reserved1[4];
+			struct {
+				void (*sb_upcall)(struct socket *, void *, int);
+				void *sb_upcallarg;
+			};
+		};
 	} so_rcv, so_snd;
 #define	SB_MAX		(8192*1024)	/* default for max chars in sockbuf */
 #define LOW_SB_MAX	(2*9*1024)	/* lower limit on max socket buffer size, 2 max datagrams */
@@ -202,6 +208,7 @@ struct socket {
 #define	SB_UNIX		0x800		/* UNIX domain socket buffer */
 #define	SB_AUTOSIZE	0x1000		/* automatically size socket buffer */
 #define	SB_TRIM		0x2000		/* Trim the socket buffer */
+#define SB_NOCOMPRESS	0x4000		/* Preserve per-mbuf protocol metadata */
 #define	SB_RECV		0x8000		/* this is rcv sb */
 
 	caddr_t	so_tpcb;	/* Wisc. protocol control block, used by some kexts */
@@ -254,6 +261,13 @@ struct socket {
 #define	SOF_NOTSENT_LOWAT	0x80000 /* A different lowat on not sent data has been set */
 #define SOF_KNOTE	0x100000 /* socket is on the EV_SOCK klist */
 #define SOF_USELRO	0x200000 /* TCP must use LRO on these sockets */
+#define SOF_FLOW_DIVERT	0x800000 /* Flow Divert is enabled */
+#define SOF_MP_SUBFLOW	0x1000000	/* multipath subflow socket */
+#define SOF_MPTCP_TRUE	0x2000000	/* established MPTCP connection */
+#define SOF_MPTCP_CLIENT	0x4000000	/* client starts additional flows */
+#define SOF_MP_SEC_SUBFLOW	0x8000000	/* secondary subflow */
+#define SOF_MP_TRYFAILOVER	0x10000000	/* failing subflow */
+#define SOF_DELEGATED	0x20000000 /* on behalf of another process */
 	uint32_t	so_upcallusecount;	/* number of upcalls in progress */
 	int	so_usecount;	/* refcounting of socket use */;
 	int	so_retaincnt;
@@ -261,6 +275,7 @@ struct socket {
 	u_int32_t	so_traffic_mgt_flags;	/* traffic_mgt socket config */
 	thread_t	so_send_filt_thread;
 	u_int32_t	so_restrictions;
+	int32_t		so_policy_gencnt;	/* executable UUID policy cache */
 
 /* for debug pruposes */
 #define	SO_LCKDBG_MAX 4	/* number of debug locking Link Registers recorded */
@@ -279,9 +294,24 @@ struct socket {
 	// last process to interact with this socket
 	u_int64_t	last_upid;
 	pid_t		last_pid;
+	uint8_t		last_uuid[16];
+	u_int64_t	e_upid;
+	pid_t		e_pid;
+	uint8_t		e_uuid[16];
 	struct data_stats	so_tc_stats[SO_TC_STATS_MAX];
 	struct klist	so_klist; /* klist for EV_SOCK events */
+	struct flow_divert_pcb *so_fd_pcb;	/* Flow Divert control block */
+	void (*so_event)(struct socket *, void *, uint32_t);
+	void *so_eventarg;
+	uint32_t so_eventmask;
 };
+
+#define SOCK_PROTO(so) ((so)->so_proto->pr_protocol)
+#define SOCK_DOM(so) ((so)->so_proto->pr_domain->dom_family)
+#define SOCK_TYPE(so) ((so)->so_proto->pr_type)
+#define SOCK_CHECK_DOM(so, dom) (SOCK_DOM(so) == (dom))
+#define SOCK_CHECK_TYPE(so, type) (SOCK_TYPE(so) == (type))
+#define SOCK_CHECK_PROTO(so, proto) (SOCK_PROTO(so) == (proto))
 
 /* Control message accessor in mbufs */
 
@@ -515,11 +545,30 @@ struct kextcb {
 #define SO_FILT_HINT_RESUME      0x00000100	/* output queue resumed */
 #define SO_FILT_HINT_KEEPALIVE	 0x00000200	/* TCP Keepalive received */
 
+#define SO_FILT_HINT_ADAPTIVE_WTIMO 0x00000400 /* TCP adaptive write timeout */
+#define SO_FILT_HINT_ADAPTIVE_RTIMO 0x00000800 /* TCP adaptive read timeout */
+#define	SO_FILT_HINT_CONNECTED	  0x00001000	/* socket is connected */
+#define	SO_FILT_HINT_DISCONNECTED 0x00002000	/* socket is disconnected */
+#define	SO_FILT_HINT_CONNINFO_UPDATED 0x00004000 /* updated conninfo avail. */
+#define	SO_FILT_HINT_MPFAILOVER	0x00008000	/* multipath failover */
+#define	SO_FILT_HINT_MPSTATUS	0x00010000	/* multipath status */
+#define SO_FILT_HINT_MUSTRST	0x00020000	/* must send RST and close */
+
+#define	SO_FILT_HINT_BITS \
+	"\020\1LOCKED\2CONNRESET\3CANTRCVMORE\4CANTSENDMORE\5TIMEOUT"	\
+	"\6NOSRCADDR\7IFDENIED\10SUSPEND\11RESUME\12KEEPALIVE\13AWTIMO"	\
+	"\14ARTIMO\15CONNECTED\16DISCONNECTED\17CONNINFO_UPDATED" \
+	"\20MPFAILOVER\21MPSTATUS\22MUSTRST"
+
+
 #define SO_FILT_HINT_EV (SO_FILT_HINT_CONNRESET | \
 	SO_FILT_HINT_CANTRCVMORE | SO_FILT_HINT_CANTSENDMORE | \
 	SO_FILT_HINT_TIMEOUT | SO_FILT_HINT_NOSRCADDR | \
 	SO_FILT_HINT_IFDENIED | SO_FILT_HINT_SUSPEND | \
-	SO_FILT_HINT_RESUME | SO_FILT_HINT_KEEPALIVE)
+	SO_FILT_HINT_RESUME | SO_FILT_HINT_KEEPALIVE | \
+	SO_FILT_HINT_ADAPTIVE_WTIMO | SO_FILT_HINT_ADAPTIVE_RTIMO | \
+	SO_FILT_HINT_CONNECTED | SO_FILT_HINT_DISCONNECTED | \
+	SO_FILT_HINT_CONNINFO_UPDATED)
 
 /*
  * Argument structure for sosetopt et seq.  This is in the KERNEL
@@ -650,7 +699,17 @@ extern int soaccept(struct socket *so, struct sockaddr **nam);
 extern int soacceptlock(struct socket *so, struct sockaddr **nam, int dolock);
 extern int soacceptfilter(struct socket *so);
 extern struct socket *soalloc(int waitok, int dom, int type);
+extern void so_update_last_owner_locked(struct socket *, struct proc *);
+extern int sosendcheck(struct socket *, struct sockaddr *, int32_t, int32_t, int32_t, int, int *);
+extern struct sockaddr_entry *sockaddrentry_dup(const struct sockaddr_entry *, int);
+extern struct sockaddr_list *sockaddrlist_dup(const struct sockaddr_list *, int);
 extern int sobind(struct socket *so, struct sockaddr *nam);
+extern int sobindlock(struct socket *, struct sockaddr *, int);
+extern void so_update_policy(struct socket *);
+extern int so_set_restrictions(struct socket *, uint32_t);
+extern uint32_t so_get_restrictions(struct socket *);
+extern int so_set_effective_pid(struct socket *, int, struct proc *);
+extern int so_set_effective_uuid(struct socket *, unsigned char *, struct proc *);
 extern void socantrcvmore(struct socket *so);
 extern void socantsendmore(struct socket *so);
 extern int soclose(struct socket *so);
@@ -658,6 +717,23 @@ extern int soconnect(struct socket *so, struct sockaddr *nam);
 extern int soconnectlock(struct socket *so, struct sockaddr *nam, int dolock);
 extern int soconnect2(struct socket *so1, struct socket *so2);
 extern int socreate(int dom, struct socket **aso, int type, int proto);
+extern int socreate_delegate(int, struct socket **, int, int, pid_t);
+#define SOCF_ASYNC 0x1
+#define SOCF_MP_SUBFLOW 0x2	/* multipath subflow socket */
+extern int socreate_internal(int, struct socket **, int, int, struct proc *,
+    uint32_t, struct proc *);
+extern int soconnectxlocked(struct socket *, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t, connid_t *,
+    uint32_t, void *, uint32_t);
+extern int sodisconnectx(struct socket *, associd_t, connid_t);
+extern int sodisconnectxlocked(struct socket *, associd_t, connid_t);
+extern int sopeelofflocked(struct socket *, associd_t, struct socket **);
+extern struct sockaddr_entry *sockaddrentry_alloc(int);
+extern void sockaddrentry_free(struct sockaddr_entry *);
+extern struct sockaddr_list *sockaddrlist_alloc(int);
+extern void sockaddrlist_free(struct sockaddr_list *);
+extern void sockaddrlist_insert(struct sockaddr_list *, struct sockaddr_entry *);
+extern void sockaddrlist_remove(struct sockaddr_list *, struct sockaddr_entry *);
 extern void sodealloc(struct socket *so);
 extern int sodisconnect(struct socket *so);
 extern int sodisconnectlocked(struct socket *so);
@@ -668,6 +744,7 @@ extern void somultipages(struct socket *, boolean_t);
 extern int sosetdefunct(struct proc *, struct socket *, int level, boolean_t);
 extern int sodefunct(struct proc *, struct socket *, int level);
 extern int sogetopt(struct socket *so, struct sockopt *sopt);
+extern int sogetoptlock(struct socket *, struct sockopt *, int);
 extern void sohasoutofband(struct socket *so);
 extern void soisconnected(struct socket *so);
 extern void soisconnecting(struct socket *so);
@@ -734,6 +811,7 @@ extern int sosend(struct socket *so, struct sockaddr *addr, struct uio *uio,
     struct mbuf *top, struct mbuf *control, int flags);
 
 extern int sosetopt(struct socket *so, struct sockopt *sopt);
+extern int sosetoptlock(struct socket *, struct sockopt *, int);
 extern int soshutdown(struct socket *so, int how);
 extern int soshutdownlock(struct socket *so, int how);
 extern void sotoxsocket(struct socket *so, struct xsocket *xso);
@@ -741,6 +819,9 @@ extern void sotoxsocket(struct socket *so, struct xsocket *xso);
 extern void sotoxsocket64(struct socket *so, struct xsocket64 *xso);
 #endif
 extern void sbwakeup(struct sockbuf *sb);
+extern void soevupcall(struct socket *, u_int32_t);
+extern int sbappendmptcpstream_rcv(struct sockbuf *, struct mbuf *);
+extern int sbappendstream_rcv(struct socket *, struct mbuf *);
 extern void sowakeup(struct socket *so, struct sockbuf *sb);
 extern int soioctl(struct socket *so, u_long cmd, caddr_t data, struct proc *p);
 

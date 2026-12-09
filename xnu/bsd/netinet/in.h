@@ -787,6 +787,7 @@ extern u_int16_t inet_cksum(struct mbuf *m, unsigned int proto,
     unsigned int offset, unsigned int transport_len);
 extern u_short in_addword(u_short, u_short);
 extern u_short in_pseudo(u_int, u_int, u_int);
+extern uint16_t in_pseudo64(uint64_t, uint64_t, uint64_t);
 
 extern int in_localaddr(struct in_addr);
 extern u_int32_t in_netof(struct in_addr);

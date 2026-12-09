@@ -168,6 +168,7 @@ struct protosw {
 	TAILQ_HEAD(, socket_filter) pr_filter_head;
 	struct protosw *pr_next;	/* Chain for domain */
 	u_int32_t	reserved[1];		/* Padding for future use */
+	struct protosw *pr_protosw;	/* Original protocol for interposers */
 #endif
 };
 
@@ -193,6 +194,8 @@ struct protosw {
 #define	PR_PCBLOCK		0x100	/* protocol supports per pcb finer grain locking */
 #define	PR_DISPOSE		0x200	/* protocol requires late lists disposal */
 #define	PR_AGGDRAIN		0x400	/* protocol requires aggressive draining */
+#define PR_MULTICONN		0x1000	/* supports multiple connect calls */
+#define PR_EVCONNINFO		0x2000	/* generates connection info events */
 
 /*
  * The arguments to usrreq are:
@@ -302,9 +305,24 @@ struct pr_usrreqs {
 				      struct mbuf **controlp, int *flagsp);
 	int	(*pru_sopoll)(struct socket *so, int events, 
 				   struct ucred *cred, void *);
+	/* Retain the layout used by existing positional protocol initializers. */
+	int	(*pru_connectx)(struct socket *, struct sockaddr_list **,
+	    struct sockaddr_list **, struct proc *, uint32_t, associd_t,
+	    connid_t *, uint32_t, void *, uint32_t);
+	int	(*pru_disconnectx)(struct socket *, associd_t, connid_t);
+	int	(*pru_peeloff)(struct socket *, associd_t, struct socket **);
+	int	(*pru_socheckopt)(struct socket *, struct sockopt *);
 };
 
 __BEGIN_DECLS
+
+extern void pru_sanitize(struct pr_usrreqs *);
+extern int pru_socheckopt_null(struct socket *, struct sockopt *);
+extern int pru_connectx_notsupp(struct socket *, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t,
+    connid_t *, uint32_t, void *, uint32_t);
+extern int pru_disconnectx_notsupp(struct socket *, associd_t, connid_t);
+extern int pru_peeloff_notsupp(struct socket *, associd_t, struct socket **);
 
 extern int	pru_abort_notsupp(struct socket *so);
 extern int	pru_accept_notsupp(struct socket *so, struct sockaddr **nam);
@@ -431,6 +449,7 @@ extern int net_add_proto(struct protosw *, struct domain *);
 extern int net_del_proto(int, int, struct domain *);
 
 extern u_int64_t net_uptime(void);
+extern void net_update_uptime(void);
 __END_DECLS
 
 /* Temp hack to link static domains together */

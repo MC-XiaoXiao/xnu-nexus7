@@ -374,6 +374,8 @@ sflt_initsock(
 	struct socket *so)
 {
 	struct protosw *proto = so->so_proto;
+	if (proto->pr_protosw != NULL)
+		proto = proto->pr_protosw;
 	
 	lck_rw_lock_shared(sock_filter_lock);
 	if (TAILQ_FIRST(&proto->pr_filter_head) != NULL) {

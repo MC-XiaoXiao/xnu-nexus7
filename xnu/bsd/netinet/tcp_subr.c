@@ -114,6 +114,8 @@
 #include <netinet/tcp_seq.h>
 #include <netinet/tcp_timer.h>
 #include <netinet/tcp_var.h>
+#include <netinet/mptcp_var.h>
+
 #include <netinet/tcp_cc.h>
 #include <kern/thread_call.h>
 
@@ -644,6 +646,11 @@ tcp_respond(
 			nth = (struct tcphdr *)(void *)(ip + 1);
 		}
 		bcopy((caddr_t)th, (caddr_t)nth, sizeof(struct tcphdr));
+#if MPTCP
+		if ((tp) && (tp->t_mpflags & TMPF_RESET))
+			flags = (TH_RST | TH_ACK);
+		else
+#endif
 		flags = TH_ACK;
 	} else {
 		m_freem(m->m_next);
@@ -1147,6 +1154,10 @@ no_valid_rt:
 	if (tp->t_pktlist_head != NULL)
 		m_freem_list(tp->t_pktlist_head);
 	TCP_PKTLIST_CLEAR(tp);
+#if MPTCP
+	/* Clear MPTCP state */
+	tp->t_mpflags = 0;
+#endif /* MPTCP */
 
 #ifdef __APPLE__
 	if (so->cached_in_sock_layer)
@@ -2091,6 +2102,9 @@ tcp_mtudisc(
 		    (tp->t_flags & TF_RCVD_TSTMP) == TF_RCVD_TSTMP)
 			mss -= TCPOLEN_TSTAMP_APPA;
 
+#if MPTCP
+		mss -= mptcp_adj_mss(tp, TRUE);
+#endif
 		if (so->so_snd.sb_hiwat < mss)
 			mss = so->so_snd.sb_hiwat;
 
@@ -2519,6 +2533,15 @@ tcp_set_tso(tp, ifp)
 	struct tcpcb *tp;
 	struct ifnet *ifp;
 {
+#if MPTCP
+	/*
+	 * We can't use TSO if this tcpcb belongs to an MPTCP session.
+	 */
+	if (tp->t_mpflags & TMPF_MPTCP_TRUE) {
+		tp->t_flags &= ~TF_TSO;
+		return;
+	}
+#endif
 #if INET6
 	struct inpcb *inp = tp->t_inpcb;
 	int isipv6 = (inp->inp_vflag & INP_IPV6) != 0;

@@ -766,7 +766,7 @@ udp6_bind(struct socket *so, struct sockaddr *nam, struct proc *p)
 	return error;
 }
 
-static int
+int
 udp6_connect(struct socket *so, struct sockaddr *nam, struct proc *p)
 {
 	struct inpcb *inp;
@@ -908,10 +908,37 @@ udp6_send(struct socket *so, int flags, struct mbuf *m, struct sockaddr *addr,
 	return(error);
 }
 
+static int udp6_connectx(struct socket *, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t, connid_t *,
+    uint32_t, void *, uint32_t);
+static int udp6_disconnectx(struct socket *, associd_t, connid_t);
+
 struct pr_usrreqs udp6_usrreqs = {
 	udp6_abort, pru_accept_notsupp, udp6_attach, udp6_bind, udp6_connect,
 	pru_connect2_notsupp, in6_control, udp6_detach, udp6_disconnect,
 	pru_listen_notsupp, in6_mapped_peeraddr, pru_rcvd_notsupp,
 	pru_rcvoob_notsupp, udp6_send, pru_sense_null, udp_shutdown,
-	in6_mapped_sockaddr, sosend, soreceive, pru_sopoll_notsupp
+	in6_mapped_sockaddr, sosend, soreceive, pru_sopoll_notsupp,
+	udp6_connectx, udp6_disconnectx, pru_peeloff_notsupp
 };
+
+
+static int
+udp6_connectx(struct socket *so, struct sockaddr_list **src_sl,
+    struct sockaddr_list **dst_sl, struct proc *p, uint32_t ifscope,
+    associd_t aid, connid_t *pcid, uint32_t flags, void *arg,
+    uint32_t arglen)
+{
+	return (udp_connectx_common(so, AF_INET6, src_sl, dst_sl,
+	    p, ifscope, aid, pcid, flags, arg, arglen));
+}
+
+static int
+udp6_disconnectx(struct socket *so, associd_t aid, connid_t cid)
+{
+#pragma unused(cid)
+	if (aid != ASSOCID_ANY && aid != ASSOCID_ALL)
+		return (EINVAL);
+
+	return (udp6_disconnect(so));
+}

@@ -202,6 +202,7 @@ struct ip6protosw {
 	TAILQ_HEAD(pr6_sfilter, NFDescriptor) pr_sfilter;
 	struct ip6protosw *pr_next;	/* Chain for domain */
 	u_int32_t reserved[1];
+	struct protosw *pr_protosw;	/* Original protocol for interposers */
 #endif
 };
 #ifdef __LP64__ // K64todo: might also make sense for the generic case

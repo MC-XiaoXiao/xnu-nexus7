@@ -841,6 +841,15 @@ typedef errno_t (*ifnet_ctl_func)(ifnet_t interface, ifnet_ctl_cmd_t cmd,
 		interface.
 	@field broadcast_len The length of the link-layer broadcast address.
 */
+typedef u_int32_t ifnet_subfamily_t;
+enum {
+	IFNET_SUBFAMILY_ANY = 0,
+	IFNET_SUBFAMILY_USB = 1,
+	IFNET_SUBFAMILY_BLUETOOTH = 2,
+	IFNET_SUBFAMILY_WIFI = 3,
+	IFNET_SUBFAMILY_THUNDERBOLT = 4
+};
+
 struct ifnet_init_eparams {
 	u_int32_t		ver;			/* required */
 	u_int32_t		len;			/* required */
@@ -884,7 +893,14 @@ struct ifnet_init_eparams {
 	ifnet_event_func	event;			/* optional */
 	const void		*broadcast_addr;	/* required for non point-to-point interfaces */
 	u_int32_t		broadcast_len;		/* required for non point-to-point interfaces */
-	u_int64_t		____reserved[4];	/* for future use */
+	void			*reserved_framer_extended;
+	ifnet_subfamily_t	subfamily;
+#if !defined(__LP64__)
+	u_int64_t		____reserved[3];
+#else
+	u_int32_t		reserved_subfamily_pad;
+	u_int64_t		____reserved[2];
+#endif
 };
 #endif /* KERNEL_PRIVATE */
 

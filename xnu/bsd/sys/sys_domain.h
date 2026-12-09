@@ -90,6 +90,7 @@ struct kctl
 
 	TAILQ_HEAD(, ctl_cb)	kcb_head;
 	u_int32_t				lastunit;
+	ctl_rcvd_func			rcvd;		/* extended receive notification */
 };
 
 struct ctl_cb {

@@ -1287,3 +1287,43 @@ in6p_route_copyin(struct inpcb *inp, struct route_in6 *src)
 	route_copyin((struct route *)src, (struct route *)dst, sizeof(*src));
 }
 
+
+void
+in6_sockaddr_s(in_port_t port, struct in6_addr *addr_p,
+    struct sockaddr_in6 *sin6)
+{
+	bzero(sin6, sizeof (*sin6));
+	sin6->sin6_family = AF_INET6;
+	sin6->sin6_len = sizeof (*sin6);
+	sin6->sin6_port = port;
+	sin6->sin6_addr = *addr_p;
+
+	/* would be good to use sa6_recoverscope(), except for locking  */
+	if (IN6_IS_SCOPE_LINKLOCAL(&sin6->sin6_addr))
+		sin6->sin6_scope_id = ntohs(sin6->sin6_addr.s6_addr16[1]);
+	else
+		sin6->sin6_scope_id = 0;	/* XXX */
+	if (IN6_IS_SCOPE_LINKLOCAL(&sin6->sin6_addr))
+		sin6->sin6_addr.s6_addr16[1] = 0;
+}
+
+int
+in6_getsockaddr_s(struct socket *so, struct sockaddr_storage *ss)
+{
+	struct inpcb *inp;
+	struct in6_addr addr;
+	in_port_t port;
+
+	VERIFY(ss != NULL);
+	bzero(ss, sizeof (*ss));
+
+	if ((inp = sotoinpcb(so)) == NULL ||
+	    (inp->inp_flags2 & INP2_WANT_FLOW_DIVERT))
+		return (inp == NULL ? EINVAL : EPROTOTYPE);
+
+	port = inp->inp_lport;
+	addr = inp->in6p_laddr;
+
+	in6_sockaddr_s(port, &addr, SIN6(ss));
+	return (0);
+}

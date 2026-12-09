@@ -492,6 +492,8 @@ extern uint8_t ims_get_mode(const struct in_multi *,
     const struct ip_msource *, uint8_t);
 extern int in_control(struct socket *, u_long, caddr_t, struct ifnet *,
     struct proc *);
+extern int in_selectaddrs(int, struct sockaddr_list **, struct sockaddr_entry **,
+    struct sockaddr_list **, struct sockaddr_entry **);
 extern void in_rtqdrain(void);
 extern struct radix_node *in_validate(struct radix_node *);
 extern void ip_input(struct mbuf *);

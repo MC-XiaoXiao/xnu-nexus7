@@ -396,6 +396,10 @@ struct if_measured_bw {
 #ifdef PRIVATE
 #define	if_mtu		if_data.ifi_mtu
 #define	if_type		if_data.ifi_type
+#ifdef KERNEL_PRIVATE
+#define IFNET_IS_CELLULAR(_ifp) ((_ifp)->if_type == IFT_CELLULAR)
+#define IFNET_IS_WIFI(_ifp) ((_ifp)->if_subfamily == IFNET_SUBFAMILY_WIFI)
+#endif
 #define if_typelen	if_data.ifi_typelen
 #define if_physical	if_data.ifi_physical
 #define	if_addrlen	if_data.ifi_addrlen
@@ -537,6 +541,7 @@ struct ifnet {
 	struct if_data_internal if_data __attribute__((aligned(8)));
 
 	ifnet_family_t		if_family;	/* value assigned by Apple */
+	ifnet_subfamily_t	if_subfamily;	/* physical medium for accounting */
 	uintptr_t		if_family_cookie;
 	ifnet_output_func	if_output;
 	ifnet_pre_enqueue_func	if_pre_enqueue;

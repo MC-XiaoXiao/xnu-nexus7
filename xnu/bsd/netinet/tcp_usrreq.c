@@ -85,6 +85,10 @@
 #include <netinet/ip6.h>
 #endif
 #include <netinet/in_pcb.h>
+#include <flow_divert.h>
+#if FLOW_DIVERT
+#include <netinet/flow_divert.h>
+#endif
 #if INET6
 #include <netinet6/in6_pcb.h>
 #endif
@@ -94,6 +98,9 @@
 #include <netinet6/ip6_var.h>
 #endif
 #include <netinet/tcp.h>
+#if defined(__arm__)
+#include <arm/user_abi.h>
+#endif
 #include <netinet/tcp_fsm.h>
 #include <netinet/tcp_seq.h>
 #include <netinet/tcp_timer.h>
@@ -102,6 +109,9 @@
 #if TCPDEBUG
 #include <netinet/tcp_debug.h>
 #endif
+#if MPTCP
+#include <netinet/mptcp_var.h>
+#endif /* MPTCP */
 
 #if IPSEC
 #include <netinet6/ipsec.h>
@@ -416,6 +426,22 @@ tcp_usr_connect(struct socket *so, struct sockaddr *nam, struct proc *p)
 		} else
 			return EINVAL;
 	}
+#if FLOW_DIVERT
+	else if (inp->inp_flags2 & INP2_WANT_FLOW_DIVERT) {
+		uint32_t fd_ctl_unit = 0;
+		error = flow_divert_check_policy(so, p, FALSE, &fd_ctl_unit);
+		if (error == 0) {
+			if (fd_ctl_unit > 0) {
+				error = flow_divert_pcb_init(so, fd_ctl_unit);
+				if (error == 0)
+					error = flow_divert_connect_out(so, nam, p);
+			} else {
+				error = ENETDOWN;
+			}
+		}
+		return error;
+	}
+#endif
 	tp = intotcpcb(inp);
 	TCPDEBUG1();
 
@@ -452,6 +478,22 @@ tcp6_usr_connect(struct socket *so, struct sockaddr *nam, struct proc *p)
 	struct sockaddr_in6 *sin6p;
 
 	COMMON_START();
+#if FLOW_DIVERT
+	if (inp->inp_flags2 & INP2_WANT_FLOW_DIVERT) {
+		uint32_t fd_ctl_unit = 0;
+		error = flow_divert_check_policy(so, p, FALSE, &fd_ctl_unit);
+		if (error == 0) {
+			if (fd_ctl_unit > 0) {
+				error = flow_divert_pcb_init(so, fd_ctl_unit);
+				if (error == 0)
+					error = flow_divert_connect_out(so, nam, p);
+			} else {
+				error = ENETDOWN;
+			}
+		}
+		return error;
+	}
+#endif
 
 	if (nam->sa_family != 0 && nam->sa_family != AF_INET6) {
 		error = EAFNOSUPPORT;
@@ -606,6 +648,13 @@ tcp_usr_shutdown(struct socket *so)
         if (tp == 0)
             goto out;
 	tp = tcp_usrclosed(tp);
+#if MPTCP
+	/* A reset has been sent but socket exists, do not send FIN */
+	if ((so->so_flags & SOF_MP_SUBFLOW) &&
+	    (tp) && (tp->t_mpflags & TMPF_RESET)) {
+		goto out;
+	}
+#endif
 	if (tp)
 		error = tcp_output(tp);
 	COMMON_END(PRU_SHUTDOWN);
@@ -842,12 +891,23 @@ tcp_usr_rcvoob(struct socket *so, struct mbuf *m, int flags)
 }
 
 /* xxx - should be const */
+static int tcp_usr_connectx(struct socket *, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t, connid_t *,
+    uint32_t, void *, uint32_t);
+static int tcp_usr_disconnectx(struct socket *, associd_t, connid_t);
+#if INET6
+static int tcp6_usr_connectx(struct socket *, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t, connid_t *,
+    uint32_t, void *, uint32_t);
+#endif
+
 struct pr_usrreqs tcp_usrreqs = {
 	tcp_usr_abort, tcp_usr_accept, tcp_usr_attach, tcp_usr_bind,
 	tcp_usr_connect, pru_connect2_notsupp, in_control, tcp_usr_detach,
 	tcp_usr_disconnect, tcp_usr_listen, in_setpeeraddr, tcp_usr_rcvd,
 	tcp_usr_rcvoob, tcp_usr_send, pru_sense_null, tcp_usr_shutdown,
-	in_setsockaddr, sosend, soreceive, pru_sopoll_notsupp
+	in_setsockaddr, sosend, soreceive, pru_sopoll_notsupp,
+	tcp_usr_connectx, tcp_usr_disconnectx, pru_peeloff_notsupp
 };
 
 #if INET6
@@ -856,7 +916,8 @@ struct pr_usrreqs tcp6_usrreqs = {
 	tcp6_usr_connect, pru_connect2_notsupp, in6_control, tcp_usr_detach,
 	tcp_usr_disconnect, tcp6_usr_listen, in6_mapped_peeraddr, tcp_usr_rcvd,
 	tcp_usr_rcvoob, tcp_usr_send, pru_sense_null, tcp_usr_shutdown,
-	in6_mapped_sockaddr, sosend, soreceive, pru_sopoll_notsupp
+	in6_mapped_sockaddr, sosend, soreceive, pru_sopoll_notsupp,
+	tcp6_usr_connectx, tcp_usr_disconnectx, pru_peeloff_notsupp
 };
 #endif /* INET6 */
 
@@ -1141,7 +1202,7 @@ tcp_fill_info(struct tcpcb *tp, struct tcp_info *ti)
 		if (tp->snd_max != tp->snd_nxt)
 			ti->tcpi_flags |= TCPI_FLAG_LOSSRECOVERY;
 		else
-				ti->tcpi_flags &= ~TCPI_FLAG_LOSSRECOVERY;
+			ti->tcpi_flags &= ~TCPI_FLAG_LOSSRECOVERY;
 
 		ti->tcpi_rto = tp->t_timer[TCPT_REXMT] ? tp->t_rxtcur : 0;
 		ti->tcpi_snd_mss = tp->t_maxseg;
@@ -1150,6 +1211,7 @@ tcp_fill_info(struct tcpcb *tp, struct tcp_info *ti)
 		ti->tcpi_rttcur = tp->t_rttcur;
 		ti->tcpi_srtt = tp->t_srtt >> TCP_RTT_SHIFT;
 		ti->tcpi_rttvar = tp->t_rttvar >> TCP_RTTVAR_SHIFT;
+		ti->tcpi_rttbest = tp->t_rttbest >> TCP_RTT_SHIFT;
 
 		ti->tcpi_snd_ssthresh = tp->snd_ssthresh;
 		ti->tcpi_snd_cwnd = tp->snd_cwnd;
@@ -1171,13 +1233,29 @@ tcp_fill_info(struct tcpcb *tp, struct tcp_info *ti)
 		    tp->t_inpcb->inp_last_outifp->if_index;
 
 		//atomic_get_64(ti->tcpi_txbytes, &inp->inp_stat->txbytes);
+		ti->tcpi_txpackets = inp->inp_stat->txpackets;
 		ti->tcpi_txbytes = inp->inp_stat->txbytes;
 		ti->tcpi_txretransmitbytes = tp->t_stat.txretransmitbytes;
 		ti->tcpi_txunacked = tp->snd_max - tp->snd_una;
 		
 		//atomic_get_64(ti->tcpi_rxbytes, &inp->inp_stat->rxbytes);
+		ti->tcpi_rxpackets = inp->inp_stat->rxpackets;
 		ti->tcpi_rxbytes = inp->inp_stat->rxbytes;
 		ti->tcpi_rxduplicatebytes = tp->t_stat.rxduplicatebytes;
+		ti->tcpi_rxoutoforderbytes = tp->t_stat.rxoutoforderbytes;
+
+		if (tp->t_state > TCPS_LISTEN) {
+			ti->tcpi_synrexmits = tp->t_stat.synrxtshift;
+		}
+		ti->tcpi_cell_rxpackets = inp->inp_cstat->rxpackets;
+		ti->tcpi_cell_rxbytes = inp->inp_cstat->rxbytes;
+		ti->tcpi_cell_txpackets = inp->inp_cstat->txpackets;
+		ti->tcpi_cell_txbytes = inp->inp_cstat->txbytes;
+
+		ti->tcpi_wifi_rxpackets = inp->inp_wstat->rxpackets;
+		ti->tcpi_wifi_rxbytes = inp->inp_wstat->rxbytes;
+		ti->tcpi_wifi_txpackets = inp->inp_wstat->txpackets;
+		ti->tcpi_wifi_txbytes = inp->inp_wstat->txbytes;
 	}
 }
 
@@ -1240,6 +1318,47 @@ tcp_fill_info_for_info_tuple(struct info_tuple *itpl, struct tcp_info *ti)
 }
 
 
+static boolean_t
+tcp_info_legacy_layout(void)
+{
+#if defined(__arm__) && ARM_USER_ABI
+	return (!arm_user_abi_is_ios7());
+#else
+	return (TRUE);
+#endif
+}
+
+static void
+tcp_info_to_legacy(const struct tcp_info *ti, struct tcp_info_legacy *old)
+{
+	bzero(old, sizeof (*old));
+	old->tcpi_state = ti->tcpi_state;
+	old->tcpi_options = ti->tcpi_options;
+	old->tcpi_snd_wscale = ti->tcpi_snd_wscale;
+	old->tcpi_rcv_wscale = ti->tcpi_rcv_wscale;
+	old->tcpi_flags = ti->tcpi_flags;
+	old->tcpi_rto = ti->tcpi_rto;
+	old->tcpi_snd_mss = ti->tcpi_snd_mss;
+	old->tcpi_rcv_mss = ti->tcpi_rcv_mss;
+	old->tcpi_rttcur = ti->tcpi_rttcur;
+	old->tcpi_srtt = ti->tcpi_srtt;
+	old->tcpi_rttvar = ti->tcpi_rttvar;
+	old->tcpi_snd_ssthresh = ti->tcpi_snd_ssthresh;
+	old->tcpi_snd_cwnd = ti->tcpi_snd_cwnd;
+	old->tcpi_rcv_space = ti->tcpi_rcv_space;
+	old->tcpi_snd_wnd = ti->tcpi_snd_wnd;
+	old->tcpi_snd_nxt = ti->tcpi_snd_nxt;
+	old->tcpi_rcv_nxt = ti->tcpi_rcv_nxt;
+	old->tcpi_last_outif = ti->tcpi_last_outif;
+	old->tcpi_snd_sbbytes = ti->tcpi_snd_sbbytes;
+	old->tcpi_txbytes = ti->tcpi_txbytes;
+	old->tcpi_txretransmitbytes = ti->tcpi_txretransmitbytes;
+	old->tcpi_txunacked = ti->tcpi_txunacked;
+	old->tcpi_rxbytes = ti->tcpi_rxbytes;
+	old->tcpi_rxduplicatebytes = ti->tcpi_rxduplicatebytes;
+	old->tcpi_snd_bw = ti->tcpi_snd_bw;
+}
+
 __private_extern__ int 
 tcp_sysctl_info(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
@@ -1261,7 +1380,14 @@ tcp_sysctl_info(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused 
 	if (error != 0) {
 		return error;
 	}
-	error = SYSCTL_OUT(req, &ti, sizeof(struct tcp_info));
+	if (tcp_info_legacy_layout()) {
+		struct tcp_info_legacy old;
+
+		tcp_info_to_legacy(&ti, &old);
+		error = SYSCTL_OUT(req, &old, sizeof (old));
+	} else {
+		error = SYSCTL_OUT(req, &ti, sizeof (ti));
+	}
 	if (error != 0) {
 		return error;
 	}
@@ -1302,6 +1428,13 @@ tcp_lookup_peer_pid_locked(struct socket *so, pid_t *out_pid)
 	}
 	
 	return error;
+}
+
+void
+tcp_getconninfo(struct socket *so, struct conninfo_tcp *tcp_ci)
+{
+	(void) tcp_lookup_peer_pid_locked(so, &tcp_ci->tcpci_peer_pid);
+	tcp_fill_info(sototcpcb(so), &tcp_ci->tcpci_tcp_info);
 }
 
 /*
@@ -1476,6 +1609,42 @@ tcp_ctloutput(so, sopt)
 				tp->t_keepinit = optval * TCP_RETRANSHZ;
 			break;
 
+		case TCP_KEEPINTVL:
+			error = sooptcopyin(sopt, &optval, sizeof(optval),
+				sizeof(optval));
+			if (error)
+				break;
+			if (optval < 0 || optval > UINT32_MAX/TCP_RETRANSHZ) {
+				error = EINVAL;
+			} else {
+				tp->t_keepintvl = optval * TCP_RETRANSHZ;
+				if (tp->t_state == TCPS_FIN_WAIT_2 &&
+					TCP_CONN_MAXIDLE(tp) > 0) {
+					tp->t_timer[TCPT_2MSL] = OFFSET_FROM_START(tp,
+						TCP_CONN_MAXIDLE(tp));
+					tcp_check_timer_state(tp);
+				}
+			}
+			break;
+
+		case TCP_KEEPCNT:
+			error = sooptcopyin(sopt, &optval, sizeof(optval),
+				sizeof(optval));
+			if (error)
+				break;
+			if (optval < 0 || optval > INT32_MAX) {
+				error = EINVAL;
+			} else {
+				tp->t_keepcnt = optval;
+				if (tp->t_state == TCPS_FIN_WAIT_2 &&
+					TCP_CONN_MAXIDLE(tp) > 0) {
+					tp->t_timer[TCPT_2MSL] = OFFSET_FROM_START(tp,
+						TCP_CONN_MAXIDLE(tp));
+					tcp_check_timer_state(tp);
+				}
+			}
+			break;
+
 		case PERSIST_TIMEOUT:
 			error = sooptcopyin(sopt, &optval, sizeof optval,
 						sizeof optval);
@@ -1549,6 +1718,12 @@ tcp_ctloutput(so, sopt)
 		case TCP_CONNECTIONTIMEOUT:
 			optval = tp->t_keepinit / TCP_RETRANSHZ;
 			break;
+		case TCP_KEEPINTVL:
+			optval = tp->t_keepintvl / TCP_RETRANSHZ;
+			break;
+		case TCP_KEEPCNT:
+			optval = tp->t_keepcnt;
+			break;
 		case PERSIST_TIMEOUT:
 			optval = tp->t_persist_timeout / TCP_RETRANSHZ;
 			break;
@@ -1565,7 +1740,14 @@ tcp_ctloutput(so, sopt)
 			struct tcp_info ti;
 
 			tcp_fill_info(tp, &ti);
-			error = sooptcopyout(sopt, &ti, sizeof(struct tcp_info));
+			if (tcp_info_legacy_layout()) {
+				struct tcp_info_legacy old;
+
+				tcp_info_to_legacy(&ti, &old);
+				error = sooptcopyout(sopt, &old, sizeof (old));
+			} else {
+				error = sooptcopyout(sopt, &ti, sizeof (ti));
+			}
 			goto done;
 			/* NOT REACHED */
 		}
@@ -1745,6 +1927,12 @@ tcp_disconnect(tp)
 		soisdisconnecting(so);
 		sbflush(&so->so_rcv);
 		tp = tcp_usrclosed(tp);
+#if MPTCP
+		/* A reset has been sent but socket exists, do not send FIN */
+		if ((so->so_flags & SOF_MP_SUBFLOW) &&
+		    (tp) && (tp->t_mpflags & TMPF_RESET))
+			return (tp);
+#endif
 		if (tp)
 			(void) tcp_output(tp);
 	}
@@ -1791,7 +1979,7 @@ tcp_usrclosed(tp)
 		soisdisconnected(tp->t_inpcb->inp_socket);
 		/* To prevent the connection hanging in FIN_WAIT_2 forever. */
 		if (tp->t_state == TCPS_FIN_WAIT_2)
-			tp->t_timer[TCPT_2MSL] = OFFSET_FROM_START(tp, tcp_maxidle);
+			tp->t_timer[TCPT_2MSL] = OFFSET_FROM_START(tp, TCP_CONN_MAXIDLE(tp));
 	}
 	return (tp);
 }
@@ -1808,4 +1996,121 @@ tcp_out_cksum_stats(u_int32_t len)
 {
 	tcps_out_sw_cksum++;
 	tcps_out_sw_cksum_bytes += len;
+}
+
+
+static int
+tcp_usr_connectx_common(struct socket *so, int af,
+    struct sockaddr_list **src_sl, struct sockaddr_list **dst_sl,
+    struct proc *p, uint32_t ifscope, associd_t aid, connid_t *pcid,
+    uint32_t flags, void *arg, uint32_t arglen)
+{
+#pragma unused(aid)
+	struct sockaddr_entry *src_se = NULL, *dst_se = NULL;
+	struct inpcb *inp = sotoinpcb(so);
+	int error;
+
+	if (inp == NULL)
+		return (EINVAL);
+
+	VERIFY(dst_sl != NULL);
+
+	/* select source (if specified) and destination addresses */
+	error = in_selectaddrs(af, src_sl, &src_se, dst_sl, &dst_se);
+	if (error != 0)
+		return (error);
+
+	VERIFY(*dst_sl != NULL && dst_se != NULL);
+	VERIFY(src_se == NULL || *src_sl != NULL);
+	VERIFY(dst_se->se_addr->sa_family == af);
+	VERIFY(src_se == NULL || src_se->se_addr->sa_family == af);
+
+#if MPTCP
+	if (flags & TCP_CONNREQF_MPTCP) {
+		struct mptsub_connreq *mpcr = arg;
+
+		/* Check to make sure this came down from MPTCP */
+		if (arg == NULL || arglen != sizeof (*mpcr))
+			return (EOPNOTSUPP);
+
+		switch (mpcr->mpcr_type) {
+		case MPTSUB_CONNREQ_MP_ENABLE:
+			break;
+		case MPTSUB_CONNREQ_MP_ADD:
+			break;
+		default:
+			return (EOPNOTSUPP);
+		}
+	} else
+#endif /* MPTCP */
+
+
+	{
+		/* bind socket to the specified interface, if requested */
+		if (ifscope != IFSCOPE_NONE &&
+		    (error = inp_bindif(inp, ifscope)) != 0)
+			return (error);
+
+		/* if source address and/or port is specified, bind to it */
+		if (src_se != NULL) {
+			struct sockaddr *sa = src_se->se_addr;
+			error = sobindlock(so, sa, 0);	/* already locked */
+			if (error != 0)
+				return (error);
+		}
+	}
+
+	switch (af) {
+	case AF_INET:
+		error = tcp_usr_connect(so, dst_se->se_addr, p);
+		break;
+#if INET6
+	case AF_INET6:
+		error = tcp6_usr_connect(so, dst_se->se_addr, p);
+		break;
+#endif /* INET6 */
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	if (error == 0 && pcid != NULL)
+		*pcid = 1;	/* there is only 1 connection for a TCP */
+
+	return (error);
+}
+
+static int
+tcp_usr_connectx(struct socket *so, struct sockaddr_list **src_sl,
+    struct sockaddr_list **dst_sl, struct proc *p, uint32_t ifscope,
+    associd_t aid, connid_t *pcid, uint32_t flags, void *arg,
+    uint32_t arglen)
+{
+	return (tcp_usr_connectx_common(so, AF_INET, src_sl, dst_sl,
+	    p, ifscope, aid, pcid, flags, arg, arglen));
+}
+
+#if INET6
+static int
+tcp6_usr_connectx(struct socket *so, struct sockaddr_list **src_sl,
+    struct sockaddr_list **dst_sl, struct proc *p, uint32_t ifscope,
+    associd_t aid, connid_t *pcid, uint32_t flags, void *arg,
+    uint32_t arglen)
+{
+	return (tcp_usr_connectx_common(so, AF_INET6, src_sl, dst_sl,
+	    p, ifscope, aid, pcid, flags, arg, arglen));
+}
+#endif
+
+/*
+ * User-protocol pru_disconnectx callback.
+ */
+static int
+tcp_usr_disconnectx(struct socket *so, associd_t aid, connid_t cid)
+{
+#pragma unused(cid)
+	if (aid != ASSOCID_ANY && aid != ASSOCID_ALL)
+		return (EINVAL);
+
+	return (tcp_usr_disconnect(so));
 }

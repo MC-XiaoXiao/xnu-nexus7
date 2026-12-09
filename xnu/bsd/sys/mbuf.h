@@ -204,11 +204,28 @@ struct pf_mtag {
 	u_int32_t	pftag_flags;	/* PF_TAG flags */
 };
 
+/* MPTCP metadata used between the session and TCP subflow layers. */
+struct mptcp_pktinfo {
+	u_int64_t mtpi_dsn;
+	union {
+		u_int64_t mtpi_dan;
+		struct {
+			u_int32_t mtpi_rel_seq;
+			u_int32_t mtpi_length;
+		} mtpi_subf;
+	};
+};
+
 /* TCP specific mbuf tag */
 struct tcp_mtag {
-	u_int		tm_tso_segz;	/* TSO segment size (actual MSS) */
-	u_int16_t	tm_pktlen;	/* LRO - max segment size encountered */
-	u_int16_t	tm_npkts;	/* LRO - number of coalesced TCP pkts */
+	union {
+		struct {
+			u_int tm_tso_segz;	/* TSO segment size */
+			u_int16_t tm_pktlen;	/* LRO segment size */
+			u_int16_t tm_npkts;	/* LRO packet count */
+		};
+		struct mptcp_pktinfo tm_mptcp;
+	};
 };
 
 /* record/packet header in first mbuf of chain; valid if M_PKTHDR set */
@@ -235,7 +252,15 @@ struct	pkthdr {
 #define tso_segsz	tcp_mtag.tm_tso_segz	
 #define lro_pktlen	tcp_mtag.tm_pktlen	
 #define lro_npkts	tcp_mtag.tm_npkts
+	u_int32_t pkt_flags;		/* per-packet protocol flags */
+#define mp_dsn		tcp_mtag.tm_mptcp.mtpi_dsn
+#define mp_rseq		tcp_mtag.tm_mptcp.mtpi_subf.mtpi_rel_seq
+#define mp_rlen		tcp_mtag.tm_mptcp.mtpi_subf.mtpi_length
+#define mp_dack		tcp_mtag.tm_mptcp.mtpi_dan
 };
+
+#define PKTF_MPTCP	0x00000800	/* MPTCP mapping is present */
+#define PKTF_MPSO	0x00001000	/* mapping spans multiple mbufs */
 
 /* description of external storage mapped into mbuf, valid if M_EXT set */
 struct m_ext {
@@ -873,7 +898,12 @@ extern char *mcl_to_paddr(char *);
 extern void m_adj(struct mbuf *, int);
 extern void m_cat(struct mbuf *, struct mbuf *);
 extern void m_copydata(struct mbuf *, int, int, void *);
+extern uint16_t m_sum16(struct mbuf *, uint32_t, uint32_t);
 extern struct mbuf *m_copym(struct mbuf *, int, int, int);
+#define M_COPYM_NOOP_HDR 0
+#define M_COPYM_COPY_HDR 1
+#define M_COPYM_MOVE_HDR 2
+extern struct mbuf *m_copym_mode(struct mbuf *, int, int, int, uint32_t);
 extern struct mbuf *m_get(int, int);
 extern struct mbuf *m_gethdr(int, int);
 extern struct mbuf *m_getpacket(void);

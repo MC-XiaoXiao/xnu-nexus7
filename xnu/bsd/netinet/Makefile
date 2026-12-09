@@ -34,13 +34,15 @@ PRIVATE_DATAFILES = \
 	in_gif.h ip_compat.h 
 
 PRIVATE_KERNELFILES = ${KERNELFILES} \
-	ip_ecn.h ip_encap.h
+	ip_ecn.h ip_encap.h flow_divert.h flow_divert_proto.h \
+	mp_pcb.h mptcp.h mptcp_var.h mptcp_opt.h mptcp_timer.h mptcp_seq.h
 
 INSTALL_MI_LIST	= ${DATAFILES}
 
 INSTALL_MI_DIR = netinet
 
-EXPORT_MI_LIST	= ${DATAFILES} ${KERNELFILES}
+EXPORT_MI_LIST	= ${DATAFILES} ${KERNELFILES} flow_divert.h flow_divert_proto.h \
+	mp_pcb.h mptcp.h mptcp_var.h mptcp_opt.h mptcp_timer.h mptcp_seq.h
 
 EXPORT_MI_DIR = ${INSTALL_MI_DIR}
 

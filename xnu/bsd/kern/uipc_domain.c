@@ -66,6 +66,14 @@
 #include <sys/socket.h>
 #include <sys/protosw.h>
 #include <sys/domain.h>
+#include <multipath.h>
+#if MULTIPATH
+extern struct domain mpdomain_s;
+#endif
+#include <flow_divert.h>
+#if FLOW_DIVERT
+#include <netinet/flow_divert.h>
+#endif
 #include <sys/mcache.h>
 #include <sys/mbuf.h>
 #include <sys/time.h>
@@ -88,7 +96,7 @@ void	pfslowtimo(void *);
 struct protosw *pffindprotonotype(int, int);
 struct protosw *pffindprotonotype_locked(int , int , int);
 struct domain *pffinddomain(int);
-static void net_update_uptime(void);
+void net_update_uptime(void);
 
 /*
  * Add/delete 'domain': Link structure into system list,
@@ -323,6 +331,10 @@ domaininit(void)
 
 	do_unlock = domain_proto_mtx_lock();
 
+#if MULTIPATH
+	/* The MP initializer needs both initialized TCP protocols. */
+	prepend_domain(&mpdomain_s);
+#endif
 	prepend_domain(&localdomain);
 	prepend_domain(&inetdomain);
 #if NETAT
@@ -358,6 +370,9 @@ domaininit(void)
 		init_domain(dp);
 
 	domain_proto_mtx_unlock(do_unlock);
+#if FLOW_DIVERT
+	flow_divert_init();
+#endif
 	timeout(pfslowtimo, NULL, 1);
 }
 
@@ -570,7 +585,7 @@ pfslowtimo(__unused void *arg)
 	timeout(pfslowtimo, NULL, hz/PR_SLOWHZ);
 }
 
-static void
+void
 net_update_uptime(void)
 {
 	struct timeval tv;

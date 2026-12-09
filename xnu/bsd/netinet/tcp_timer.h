@@ -68,12 +68,15 @@
 
 #ifdef KERNEL
 #include <kern/thread_call.h>
+#ifdef KERNEL_PRIVATE
+#include <mptcp.h>
+#endif
 #endif /* KERNEL */
 
 /*
  * Definitions of the TCP timers.
  */
-#define	TCPT_NTIMERS	5
+#define	TCPT_NTIMERS	(TCPT_MAX + 1)
 
 /* Keep the external definition the same for binary compatibility */
 #define TCPT_NTIMERS_EXT	4
@@ -83,7 +86,12 @@
 #define	TCPT_KEEP	2		/* keep alive */
 #define	TCPT_2MSL	3		/* 2*msl quiet time timer */
 #define	TCPT_DELACK	4		/* delayed ack timer */
+#if MPTCP
+#define TCPT_JACK_RXMT	5		/* retransmit join acknowledgment */
+#define TCPT_MAX	5
+#else
 #define	TCPT_MAX	4
+#endif
 #define	TCPT_NONE	(TCPT_MAX + 1)	
 
 /*
@@ -248,6 +256,14 @@ struct tcptimerlist {
 	(tp->t_keepidle && (tp->t_inpcb->inp_socket->so_options & SO_KEEPALIVE) ? \
 		tp->t_keepidle : tcp_keepidle)
 
+#define TCP_CONN_KEEPCNT(tp) \
+	(((tp)->t_keepcnt > 0) ? (tp)->t_keepcnt : tcp_keepcnt)
+#define TCP_CONN_KEEPINTVL(tp) \
+	(((tp)->t_keepintvl > 0) ? (tp)->t_keepintvl : tcp_keepintvl)
+#define TCP_CONN_MAXIDLE(tp) \
+	((uint32_t)MIN((uint64_t)TCP_CONN_KEEPCNT(tp) * \
+	TCP_CONN_KEEPINTVL(tp), (uint64_t)INT32_MAX))
+
 /* Since we did not add rexmt slop for local connections, we should add
  * it to idle timeout. Otherwise local connections will reach idle state
  * quickly
@@ -257,6 +273,7 @@ struct tcptimerlist {
 
 extern int tcp_keepinit;		/* time to establish connection */
 extern int tcp_keepidle;		/* time before keepalive probes begin */
+extern int tcp_keepcnt;
 extern int tcp_keepintvl;		/* time between keepalive probes */
 extern int tcp_maxidle;			/* time to drop after starting probes */
 extern int tcp_delack;			/* delayed ack timer */

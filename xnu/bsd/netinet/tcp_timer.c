@@ -93,6 +93,8 @@
 #include <netinet/tcp_seq.h>
 #include <netinet/tcp_timer.h>
 #include <netinet/tcp_var.h>
+#include <netinet/mptcp_var.h>
+
 #include <netinet/tcp_cc.h>
 #if INET6
 #include <netinet6/tcp6_var.h>
@@ -214,7 +216,7 @@ int	tcp_pmtud_black_hole_mss = 1200 ;
 SYSCTL_INT(_net_inet_tcp, OID_AUTO, pmtud_blackhole_mss, CTLFLAG_RW | CTLFLAG_LOCKED,
     &tcp_pmtud_black_hole_mss, 0, "Path MTU Discovery Black Hole Detection lowered MSS");
 
-static int	tcp_keepcnt = TCPTV_KEEPCNT;
+int	tcp_keepcnt = TCPTV_KEEPCNT;
 static int	tcp_gc_done = FALSE;	/* perfromed garbage collection of "used" sockets */
 	/* max idle probes */
 int	tcp_maxpersistidle;
@@ -225,6 +227,12 @@ int	tcp_maxidle;
  * mode will happen no faster than 100 ms, the delayed ack timer will fire some where 
  * between 100 and 200 ms.
  */
+#if MPTCP
+/*
+ * MP_JOIN retransmission of 3rd ACK will be every 500 msecs without backoff
+ */
+int	tcp_jack_rxmt = TCP_RETRANSHZ / 2;
+#endif /* MPTCP */
 int	tcp_delack = TCP_RETRANSHZ / 10;
 
 struct	inpcbhead	time_wait_slots[N_TIME_WAIT_SLOTS];
@@ -568,7 +576,7 @@ tcp_timers(tp, timer)
 		tcp_free_sackholes(tp);
 		if (tp->t_state != TCPS_TIME_WAIT &&
 		    tp->t_state != TCPS_FIN_WAIT_2 &&
-		    ((idle_time > 0) && (idle_time < tcp_maxidle))) {
+		    ((idle_time > 0) && (idle_time < TCP_CONN_MAXIDLE(tp)))) {
 			tp->t_timer[TCPT_2MSL] = OFFSET_FROM_START(tp, (u_int32_t)tcp_keepintvl);
 		}
 		else {
@@ -636,11 +644,20 @@ tcp_timers(tp, timer)
 			 */
 			tp->rxt_start = tcp_now;
 		}
+#if MPTCP
+		if ((tp->t_rxtshift == mptcp_fail_thresh) &&
+		    (tp->t_state == TCPS_ESTABLISHED) &&
+		    (tp->t_mpflags & TMPF_MPTCP_TRUE)) {
+			mptcp_act_on_txfail(so);
+
+		}
+#endif /* MPTCP */
 		tcpstat.tcps_rexmttimeo++;
 
-		if (tp->t_state == TCPS_SYN_SENT)
+		if (tp->t_state == TCPS_SYN_SENT) {
 			rexmt = TCP_REXMTVAL(tp) * tcp_syn_backoff[tp->t_rxtshift];
-		else
+			tp->t_stat.synrxtshift = tp->t_rxtshift;
+		} else
 			rexmt = TCP_REXMTVAL(tp) * tcp_backoff[tp->t_rxtshift];
 		TCPT_RANGESET(tp->t_rxtcur, rexmt,
 			tp->t_rttmin, TCPTV_REXMTMAX, 
@@ -813,12 +830,26 @@ fc_output:
 	 */
 	case TCPT_KEEP:
 		tcpstat.tcps_keeptimeo++;
+#if MPTCP
+		/*
+		 * Regular TCP connections do not send keepalives after closing
+		 * MPTCP must not also, after sending Data FINs.
+		 */
+		struct mptcb *mp_tp = tp->t_mptcb;
+		if ((tp->t_mpflags & TMPF_MPTCP_TRUE) && 
+		    (mp_tp == NULL)) {
+			goto dropit;
+		} else if (mp_tp != NULL) {
+			if ((mptcp_ok_to_keepalive(mp_tp) == 0))
+				goto dropit;
+		}
+#endif /* MPTCP */
 		if (tp->t_state < TCPS_ESTABLISHED)
 			goto dropit;
 		if ((always_keepalive ||
 		    tp->t_inpcb->inp_socket->so_options & SO_KEEPALIVE) &&
 		    (tp->t_state <= TCPS_CLOSING || tp->t_state == TCPS_FIN_WAIT_2)) {
-		    	if (idle_time >= TCP_KEEPIDLE(tp) + (u_int32_t)tcp_maxidle)
+		    	if (idle_time >= TCP_KEEPIDLE(tp) + TCP_CONN_MAXIDLE(tp))
 				goto dropit;
 			/*
 			 * Send a packet designed to force a response
@@ -855,7 +886,7 @@ fc_output:
 				    nocell);
 				(void) m_free(dtom(t_template));
 			}
-			tp->t_timer[TCPT_KEEP] = OFFSET_FROM_START(tp, tcp_keepintvl);
+			tp->t_timer[TCPT_KEEP] = OFFSET_FROM_START(tp, TCP_CONN_KEEPINTVL(tp));
 		} else
 			tp->t_timer[TCPT_KEEP] = OFFSET_FROM_START(tp, TCP_KEEPIDLE(tp));
 		break;
@@ -895,6 +926,33 @@ fc_output:
 		    (SO_FILT_HINT_LOCKED|SO_FILT_HINT_TIMEOUT));
 		tp = tcp_drop(tp, ETIMEDOUT);
 		break;
+#if MPTCP
+	case TCPT_JACK_RXMT:
+		if ((tp->t_state == TCPS_ESTABLISHED) &&
+		    (tp->t_mpflags & TMPF_PREESTABLISHED) &&
+		    (tp->t_mpflags & TMPF_JOINED_FLOW)) {
+			if (++tp->t_mprxtshift > TCP_MAXRXTSHIFT) {
+				tcpstat.tcps_timeoutdrop++;
+				postevent(so, 0, EV_TIMEOUT);
+				soevent(so, 
+			    	    (SO_FILT_HINT_LOCKED|
+				    SO_FILT_HINT_TIMEOUT));
+				tp = tcp_drop(tp, tp->t_softerror ?
+			    	    tp->t_softerror : ETIMEDOUT);
+				break;
+			}
+			tcpstat.tcps_join_rxmts++;
+			tp->t_flags |= TF_ACKNOW;
+
+			/*
+			 * No backoff is implemented for simplicity for this 
+			 * corner case.
+			 */
+			(void) tcp_output(tp);
+		}
+		break;
+#endif /* MPTCP */
+
 	}
 	return (tp);
 }

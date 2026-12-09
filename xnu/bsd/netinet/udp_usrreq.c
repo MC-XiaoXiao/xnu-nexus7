@@ -99,6 +99,9 @@
 #include <netinet/icmp_var.h>
 #include <netinet/udp.h>
 #include <netinet/udp_var.h>
+#if INET6
+#include <netinet6/udp6_var.h>
+#endif
 #include <sys/kdebug.h>
 
 #if IPSEC
@@ -1816,12 +1819,18 @@ udp_shutdown(struct socket *so)
 	return 0;
 }
 
+static int udp_connectx(struct socket *, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t, connid_t *,
+    uint32_t, void *, uint32_t);
+static int udp_disconnectx(struct socket *, associd_t, connid_t);
+
 struct pr_usrreqs udp_usrreqs = {
 	udp_abort, pru_accept_notsupp, udp_attach, udp_bind, udp_connect, 
 	pru_connect2_notsupp, in_control, udp_detach, udp_disconnect, 
 	pru_listen_notsupp, in_setpeeraddr, pru_rcvd_notsupp, 
 	pru_rcvoob_notsupp, udp_send, pru_sense_null, udp_shutdown,
-	in_setsockaddr, sosend, soreceive, pru_sopoll_notsupp
+	in_setsockaddr, sosend, soreceive, pru_sopoll_notsupp,
+	udp_connectx, udp_disconnectx, pru_peeloff_notsupp
 };
 
 
@@ -1961,4 +1970,84 @@ udp_out_cksum_stats(u_int32_t len)
 {
 	udps_out_sw_cksum++;
 	udps_out_sw_cksum_bytes += len;
+}
+
+
+int
+udp_connectx_common(struct socket *so, int af,
+    struct sockaddr_list **src_sl, struct sockaddr_list **dst_sl,
+    struct proc *p, uint32_t ifscope, associd_t aid, connid_t *pcid,
+    uint32_t flags, void *arg, uint32_t arglen)
+{
+#pragma unused(aid, flags, arg, arglen)
+	struct sockaddr_entry *src_se = NULL, *dst_se = NULL;
+	struct inpcb *inp = sotoinpcb(so);
+	int error;
+
+	if (inp == NULL)
+		return (EINVAL);
+
+	VERIFY(dst_sl != NULL);
+
+	/* select source (if specified) and destination addresses */
+	error = in_selectaddrs(af, src_sl, &src_se, dst_sl, &dst_se);
+	if (error != 0)
+		return (error);
+
+	VERIFY(*dst_sl != NULL && dst_se != NULL);
+	VERIFY(src_se == NULL || *src_sl != NULL);
+	VERIFY(dst_se->se_addr->sa_family == af);
+	VERIFY(src_se == NULL || src_se->se_addr->sa_family == af);
+
+	/* bind socket to the specified interface, if requested */
+	if (ifscope != IFSCOPE_NONE &&
+	    (error = inp_bindif(inp, ifscope)) != 0)
+		return (error);
+
+	/* if source address and/or port is specified, bind to it */
+	if (src_se != NULL) {
+		struct sockaddr *sa = src_se->se_addr;
+		error = sobindlock(so, sa, 0);	/* already locked */
+		if (error != 0)
+			return (error);
+	}
+
+	switch (af) {
+	case AF_INET:
+		error = udp_connect(so, dst_se->se_addr, p);
+		break;
+#if INET6
+	case AF_INET6:
+		error = udp6_connect(so, dst_se->se_addr, p);
+		break;
+#endif /* INET6 */
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	if (error == 0 && pcid != NULL)
+		*pcid = 1;	/* there is only 1 connection for a UDP */
+
+	return (error);
+}
+
+static int
+udp_connectx(struct socket *so, struct sockaddr_list **src_sl,
+    struct sockaddr_list **dst_sl, struct proc *p, uint32_t ifscope,
+    associd_t aid, connid_t *pcid, uint32_t flags, void *arg,
+    uint32_t arglen)
+{
+	return (udp_connectx_common(so, AF_INET, src_sl, dst_sl,
+	    p, ifscope, aid, pcid, flags, arg, arglen));
+}
+
+static int
+udp_disconnectx(struct socket *so, associd_t aid, connid_t cid)
+{
+#pragma unused(cid)
+	if (aid != ASSOCID_ANY && aid != ASSOCID_ALL)
+		return (EINVAL);
+
+	return (udp_disconnect(so));
 }

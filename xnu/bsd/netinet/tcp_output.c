@@ -122,6 +122,11 @@
 #endif /* MAC_SOCKET */
 
 #include <netinet/lro_ext.h>
+#if MPTCP
+#include <netinet/mptcp_var.h>
+#include <netinet/mptcp.h>
+#include <netinet/mptcp_opt.h>
+#endif
 
 #define DBG_LAYER_BEG		NETDBG_CODE(DBG_NETTCP, 1)
 #define DBG_LAYER_END		NETDBG_CODE(DBG_NETTCP, 3)
@@ -304,6 +309,15 @@ tcp_output(struct tcpcb *tp)
 	u_int32_t lro_ackmore = (tp->t_lropktlen != 0) ? 1 : 0;
 	struct mbuf *mnext = NULL;
 	int sackoptlen = 0;
+#if MPTCP
+	unsigned int *dlenp = NULL;
+	u_int8_t *finp = NULL;
+	u_int32_t *sseqp = NULL;
+	u_int64_t dss_val = 0;
+	int mptcp_acknow = 0;
+#endif /* MPTCP */
+	boolean_t cell = FALSE;
+	boolean_t wifi = FALSE;
 
 	/*
 	 * Determine length of data that should be transmitted,
@@ -331,6 +345,17 @@ tcp_output(struct tcpcb *tp)
 			idle = 0;
 		}
 	}
+#if MPTCP 
+	if (tp->t_mpflags & TMPF_RESET) {
+		tcp_check_timer_state(tp);
+		/* 
+		 * Once a RST has been sent for an MPTCP subflow, 
+		 * the subflow socket stays around until deleted.
+		 * No packets such as FINs must be sent after RST.
+		 */
+		return (0);
+	}
+#endif /* MPTCP */
 again:
 	KERNEL_DEBUG(DBG_FNC_TCP_OUTPUT | DBG_FUNC_START, 0,0,0,0,0);
 
@@ -454,6 +479,10 @@ again:
 
 		RT_UNLOCK(rt);
 	}
+	if (rt != NULL && rt->rt_ifp != NULL) {
+		cell = IFNET_IS_CELLULAR(rt->rt_ifp);
+		wifi = (!cell && IFNET_IS_WIFI(rt->rt_ifp));
+	}
 
 	/*
 	 * If we've recently taken a timeout, snd_max will be greater than
@@ -524,9 +553,8 @@ again:
 			if (nstat_collect) {
 				nstat_route_tx(tp->t_inpcb->inp_route.ro_rt, 1, 
 					min(len, tp->t_maxseg), NSTAT_TX_FLAG_RETRANSMIT);
-				locked_add_64(&tp->t_inpcb->inp_stat->txpackets, 1);
-				locked_add_64(&tp->t_inpcb->inp_stat->txbytes, 
-					min(len, tp->t_maxseg));
+				INP_ADD_STAT(tp->t_inpcb, cell, wifi, txpackets, 1);
+				INP_ADD_STAT(tp->t_inpcb, cell, wifi, txbytes, min(len, tp->t_maxseg));
 				tp->t_stat.txretransmitbytes += min(len, tp->t_maxseg);
 			}
 		} else {
@@ -798,6 +826,34 @@ after_sack_rexmit:
 			tso = 0;
 		}
 	}
+#if MPTCP
+	if (so->so_flags & SOF_MP_SUBFLOW) {
+		int newlen = len;
+		if ((tp->t_mpflags & TMPF_SND_MPPRIO) ||
+		    (tp->t_mpflags & TMPF_SND_REM_ADDR) ||
+		    (tp->t_mpflags & TMPF_SND_MPFAIL)) {
+			if (len > 0) {
+				len = 0;
+			}
+			sendalot = 1;
+			mptcp_acknow = 1;
+		} else {
+			mptcp_acknow = 0;
+		}
+		/*
+		 * The contiguous bytes in the subflow socket buffer can be
+		 * discontiguous at the MPTCP level. Since only one DSS 
+		 * option can be sent in one packet, reduce length to match
+		 * the contiguous MPTCP level. Set sendalot to send remainder.
+		 */
+		if (len > 0)
+			newlen = mptcp_adj_sendlen(so, off, len);
+		if (newlen < len) {
+			len = newlen;
+			sendalot = 1;
+		}
+	}
+#endif /* MPTCP */
 	if (sack_rxmit) {
 		if (SEQ_LT(p->rxmit + len, tp->snd_una + so->so_snd.sb_cc))
 			flags &= ~TH_FIN;
@@ -918,6 +974,10 @@ after_sack_rexmit:
 		goto send;
 	if (SEQ_GT(tp->snd_up, tp->snd_una))
 		goto send;
+#if MPTCP
+	if (mptcp_acknow)
+		goto send;
+#endif /* MPTCP */
 	/*
 	 * If our state indicates that FIN should be sent
 	 * and we have not yet done so, then we need to send.
@@ -1034,6 +1094,12 @@ send:
 					tp->request_r_scale);
 				optlen += 4;
 			}
+#if MPTCP
+			if (mptcp_enable) {
+				optlen = mptcp_setup_syn_opts(so, flags, opt,
+				    optlen);
+			}
+#endif /* MPTCP */
 		}
 		
  	}
@@ -1142,6 +1208,24 @@ send:
 	if (tp->rfbuf_ts == 0 && (so->so_rcv.sb_flags & SB_AUTOSIZE))
 		tp->rfbuf_ts = tcp_now;
 
+#if MPTCP
+	if (so->so_flags & SOF_MP_SUBFLOW) {
+		/*
+		 * Its important to piggyback acks with data as ack only packets
+		 * may get lost and data packets that don't send Data ACKs
+		 * still advance the subflow level ACK and therefore make it
+		 * hard for the remote end to recover in low cwnd situations.
+		 */
+		if (len != 0)
+			tp->t_mpflags |= (TMPF_SEND_DSN |
+			    TMPF_MPTCP_ACKNOW);
+		else
+			tp->t_mpflags |= TMPF_MPTCP_ACKNOW;
+		optlen = mptcp_setup_opts(tp, off, &opt[0], optlen, flags,
+		    len, &dlenp, &finp, &dss_val, &sseqp);
+		tp->t_mpflags &= ~TMPF_SEND_DSN;
+	}
+#endif /* MPTCP */
 	if (tp->sack_enable && ((tp->t_flags & TF_NOOPT) == 0)) {
 		/* 
 		 * Tack on the SACK permitted option *last*.
@@ -1278,6 +1362,25 @@ send:
 			sendalot = 1;
 		}
 	}
+#if MPTCP
+	/* Adjust the length in the DSS option, if it is lesser than len */
+	if (dlenp) {
+		/*
+		 * To test this path without SACK, artificially
+		 * decrement len with something like
+		 * if (len > 10)
+			len -= 10;
+		 */
+		if (ntohs(*dlenp) > len) {
+			*dlenp = htons(len);
+			/* Unset the FIN flag, if len was adjusted */
+			if (finp) {
+				*finp &= ~MDSS_F;
+			}
+			sendalot = 1;
+		}
+	}
+#endif /* MPTCP */
 
  	if (max_linkhdr + hdrlen > MCLBYTES)
 		panic("tcphdr too big");
@@ -1313,18 +1416,24 @@ send:
 			if (nstat_collect) {
 				nstat_route_tx(tp->t_inpcb->inp_route.ro_rt, 1, 
 					len, NSTAT_TX_FLAG_RETRANSMIT);
-				locked_add_64(&tp->t_inpcb->inp_stat->txpackets, 1);
-				locked_add_64(&tp->t_inpcb->inp_stat->txbytes, len);
+				INP_ADD_STAT(tp->t_inpcb, cell, wifi, txpackets, 1);
+				INP_ADD_STAT(tp->t_inpcb, cell, wifi, txbytes, len);
 				tp->t_stat.txretransmitbytes += len;
 			}
 		} else {
 			tcpstat.tcps_sndpack++;
 			tcpstat.tcps_sndbyte += len;
 			if (nstat_collect) {
-				locked_add_64(&tp->t_inpcb->inp_stat->txpackets, 1);
-				locked_add_64(&tp->t_inpcb->inp_stat->txbytes, len);
+				INP_ADD_STAT(tp->t_inpcb, cell, wifi, txpackets, 1);
+				INP_ADD_STAT(tp->t_inpcb, cell, wifi, txbytes, len);
 			}
 		}
+#if MPTCP
+		if (tp->t_mpflags & TMPF_MPTCP_TRUE) {
+			tcpstat.tcps_mp_sndpacks++;
+			tcpstat.tcps_mp_sndbytes += len;
+		}
+#endif /* MPTCP */
 		/*
 		 * try to use the new interface that allocates all 
 		 * the necessary mbuf hdrs under 1 mbuf lock and 
@@ -1377,6 +1486,26 @@ send:
 			m_copydata(so->so_snd.sb_mb, off, (int) len,
 			    mtod(m, caddr_t) + hdrlen);
 			m->m_len += len;
+#if MPTCP
+		} else if (so->so_flags & SOF_MP_SUBFLOW) {
+			if (m == NULL) {
+				MGETHDR(m, M_DONTWAIT, MT_HEADER);
+				if (m == NULL) {
+					error = ENOBUFS;
+					goto out;
+				}
+				m->m_data += max_linkhdr;
+				m->m_len = hdrlen;
+			}
+			m->m_next = m_copym_mode(so->so_snd.sb_mb, off,
+			    len, M_DONTWAIT, M_COPYM_NOOP_HDR);
+			if (m->m_next == NULL) {
+				m_free(m);
+				error = ENOBUFS;
+				goto out;
+			}
+#endif
+
 		} else {
 		        if (m != NULL) {
 			        m->m_next = m_copy(so->so_snd.sb_mb, off, (int) len);
@@ -1454,6 +1583,10 @@ send:
 		m->m_len = hdrlen;
 	}
 	m->m_pkthdr.rcvif = 0;
+#if MPTCP
+	/* Before opt is copied to the mbuf, set the csum field */
+	mptcp_output_csum(tp, m, len, hdrlen, dss_val, sseqp);
+#endif /* MPTCP */
 #if CONFIG_MACF_NET
 	mac_mbuf_label_associate_inpcb(tp->t_inpcb, m);
 #endif

@@ -74,9 +74,11 @@
 #include <sys/systm.h>
 #include <sys/filedesc.h>
 #include <sys/proc_internal.h>
+#include <sys/priv.h>
 #include <sys/file_internal.h>
 #include <sys/vnode_internal.h>
 #include <sys/malloc.h>
+#include <sys/mcache.h>
 #include <sys/mbuf.h>
 #include <kern/lock.h>
 #include <sys/domain.h>
@@ -138,6 +140,13 @@ static int sendit(struct proc *, int, struct user_msghdr *, uio_t, int,
     int32_t *);
 static int recvit(struct proc *, int, struct user_msghdr *, uio_t, user_addr_t,
     int32_t *);
+static int getsockaddrlist(struct socket *, struct sockaddr_list **,
+    user_addr_t, socklen_t, boolean_t);
+static int connectitx(struct socket *, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t, connid_t *);
+static int connectx_nocancel(struct proc *, struct connectx_args *, int *);
+static int disconnectx_nocancel(struct proc *, struct disconnectx_args *, int *);
+static int peeloff_nocancel(struct proc *, struct peeloff_args *, int *);
 static int getsockaddr(struct socket *, struct sockaddr **, user_addr_t,
     size_t, boolean_t);
 static int getsockaddr_s(struct socket *, struct sockaddr_storage *,
@@ -167,19 +176,24 @@ extern	struct fileops socketops;
  *	socreate:EISCONN
  *	socreate:???			[other protocol families, IPSEC]
  */
-int
-socket(struct proc *p, struct socket_args *uap, int32_t *retval)
+static int
+socket_common(struct proc *p, int domain, int type, int protocol,
+    pid_t epid, int32_t *retval, int delegate)
 {
 	struct socket *so;
 	struct fileproc *fp;
 	int fd, error;
 
-	AUDIT_ARG(socket, uap->domain, uap->type, uap->protocol);
+	AUDIT_ARG(socket, domain, type, protocol);
 #if CONFIG_MACF_SOCKET_SUBSET
-	if ((error = mac_socket_check_create(kauth_cred_get(), uap->domain,
-	    uap->type, uap->protocol)) != 0)
+	if ((error = mac_socket_check_create(kauth_cred_get(), domain,
+	    type, protocol)) != 0)
 		return (error);
 #endif /* MAC_SOCKET_SUBSET */
+
+	if (delegate && priv_check_cred(kauth_cred_get(),
+	    PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, 0) != 0)
+		return (EACCES);
 
 	error = falloc(p, &fp, &fd, vfs_context_current());
 	if (error) {
@@ -189,7 +203,10 @@ socket(struct proc *p, struct socket_args *uap, int32_t *retval)
 	fp->f_type = DTYPE_SOCKET;
 	fp->f_ops = &socketops;
 
-	error = socreate(uap->domain, &so, uap->type, uap->protocol);
+	if (delegate)
+		error = socreate_delegate(domain, &so, type, protocol, epid);
+	else
+		error = socreate(domain, &so, type, protocol);
 	if (error) {
 		fp_free(p, fd, fp);
 	} else {
@@ -215,6 +232,37 @@ socket(struct proc *p, struct socket_args *uap, int32_t *retval)
 		*retval = fd;
 	}
 	return (error);
+}
+
+/*
+ * Returns:	0			Success
+ *		EACCES			Mandatory Access Control failure
+ *	falloc:ENFILE
+ *	falloc:EMFILE
+ *	falloc:ENOMEM
+ *	socreate:EAFNOSUPPORT
+ *	socreate:EPROTOTYPE
+ *	socreate:EPROTONOSUPPORT
+ *	socreate:ENOBUFS
+ *	socreate:ENOMEM
+ *	socreate:???			[other protocol families, IPSEC]
+ */
+int
+socket(struct proc *p,
+	struct socket_args *uap,
+	int32_t *retval)
+{
+	return (socket_common(p, uap->domain, uap->type, uap->protocol,
+	    proc_selfpid(), retval, 0));
+}
+
+int
+socket_delegate(struct proc *p,
+		struct socket_delegate_args *uap,
+		int32_t *retval)
+{
+	return socket_common(p, uap->domain, uap->type, uap->protocol,
+	    uap->epid, retval, 1);
 }
 
 /*
@@ -2461,3 +2509,320 @@ done3:
 
 
 #endif /* SENDFILE */
+
+
+#define SOCKADDRLIST_MAX_ENTRIES 64
+
+static int
+connectx_nocancel(struct proc *p, struct connectx_args *uap, int *retval)
+{
+#pragma unused(p, retval)
+	struct sockaddr_list *src_sl = NULL, *dst_sl = NULL;
+	struct socket *so;
+	int error, fd = uap->s;
+	boolean_t dgram;
+	connid_t cid = CONNID_ANY;
+
+	AUDIT_ARG(fd, uap->s);
+	error = file_socket(fd, &so);
+	if (error != 0)
+		return (error);
+	if (so == NULL) {
+		error = EBADF;
+		goto out;
+	}
+
+	/* ARM32 connectx passes the datagram flag to the address importer. */
+	dgram = (so->so_type == SOCK_DGRAM);
+
+	/*
+	 * Get socket address(es) now before we obtain socket lock; use
+	 * sockaddr_list for src address for convenience, if present,
+	 * even though it won't hold more than one.
+	 */
+	if (uap->src != USER_ADDR_NULL && (error = getsockaddrlist(so,
+	    &src_sl, uap->src, uap->srclen, dgram)) != 0)
+		goto out;
+
+	error = getsockaddrlist(so, &dst_sl, uap->dsts, uap->dstlen, dgram);
+	if (error != 0)
+		goto out;
+
+	VERIFY(dst_sl != NULL &&
+	    !TAILQ_EMPTY(&dst_sl->sl_head) && dst_sl->sl_cnt > 0);
+
+	error = connectitx(so, &src_sl, &dst_sl, p, uap->ifscope,
+	    uap->aid, &cid);
+	if (error == ERESTART)
+		error = EINTR;
+
+	if (uap->cid != USER_ADDR_NULL)
+		(void) copyout(&cid, uap->cid, sizeof (cid));
+
+out:
+	file_drop(fd);
+	if (src_sl != NULL)
+		sockaddrlist_free(src_sl);
+	if (dst_sl != NULL)
+		sockaddrlist_free(dst_sl);
+	return (error);
+}
+
+int
+connectx(struct proc *p, struct connectx_args *uap, int *retval)
+{
+	/*
+	 * Due to similiarity with a POSIX interface, define as
+	 * an unofficial cancellation point.
+	 */
+	__pthread_testcancel(1);
+	return (connectx_nocancel(p, uap, retval));
+}
+
+static int
+connectitx(struct socket *so, struct sockaddr_list **src_sl,
+    struct sockaddr_list **dst_sl, struct proc *p, uint32_t ifscope,
+    associd_t aid, connid_t *pcid)
+{
+	struct sockaddr_entry *se;
+	int error;
+
+	VERIFY(dst_sl != NULL && *dst_sl != NULL);
+
+	TAILQ_FOREACH(se, &(*dst_sl)->sl_head, se_link) {
+		VERIFY(se->se_addr != NULL);
+		AUDIT_ARG(sockaddr, vfs_context_cwd(vfs_context_current()),
+		    se->se_addr);
+#if CONFIG_MACF_SOCKET_SUBSET
+		if ((error = mac_socket_check_connect(kauth_cred_get(),
+		    so, se->se_addr)) != 0)
+			return (error);
+#endif /* MAC_SOCKET_SUBSET */
+	}
+
+	socket_lock(so, 1);
+	if ((so->so_state & SS_NBIO) && (so->so_state & SS_ISCONNECTING)) {
+		error = EALREADY;
+		goto out;
+	}
+	error = soconnectxlocked(so, src_sl, dst_sl, p, ifscope,
+	    aid, pcid, 0, NULL, 0);
+	if (error != 0) {
+		so->so_state &= ~SS_ISCONNECTING;
+		goto out;
+	}
+	if ((so->so_state & SS_NBIO) && (so->so_state & SS_ISCONNECTING)) {
+		error = EINPROGRESS;
+		goto out;
+	}
+	while ((so->so_state & SS_ISCONNECTING) && so->so_error == 0) {
+		lck_mtx_t *mutex_held;
+
+		if (so->so_proto->pr_getlock != NULL)
+			mutex_held = (*so->so_proto->pr_getlock)(so, 0);
+		else
+			mutex_held = so->so_proto->pr_domain->dom_mtx;
+		error = msleep((caddr_t)&so->so_timeo, mutex_held,
+		    PSOCK | PCATCH, __func__, 0);
+		if (so->so_state & SS_DRAINING) {
+			error = ECONNABORTED;
+		}
+		if (error != 0)
+			break;
+	}
+	if (error == 0) {
+		error = so->so_error;
+		so->so_error = 0;
+	}
+out:
+	socket_unlock(so, 1);
+	return (error);
+}
+
+int
+peeloff(struct proc *p, struct peeloff_args *uap, int *retval)
+{
+	/*
+	 * Due to similiarity with a POSIX interface, define as
+	 * an unofficial cancellation point.
+	 */
+	__pthread_testcancel(1);
+	return (peeloff_nocancel(p, uap, retval));
+}
+
+static int
+peeloff_nocancel(struct proc *p, struct peeloff_args *uap, int *retval)
+{
+	struct fileproc *fp;
+	struct socket *mp_so, *so = NULL;
+	int newfd, fd = uap->s;
+	short fflag;		/* type must match fp->f_flag */
+	int error;
+
+	*retval = -1;
+
+	error = fp_getfsock(p, fd, &fp, &mp_so);
+	if (error != 0) {
+		if (error == EOPNOTSUPP)
+			error = ENOTSOCK;
+		goto out_nofile;
+	}
+	if (mp_so == NULL) {
+		error = EBADF;
+		goto out;
+	}
+
+	socket_lock(mp_so, 1);
+	error = sopeelofflocked(mp_so, uap->aid, &so);
+	if (error != 0) {
+		socket_unlock(mp_so, 1);
+		goto out;
+	}
+	VERIFY(so != NULL);
+	socket_unlock(mp_so, 0);		/* keep ref on mp_so for us */
+
+	fflag = fp->f_flag;
+	error = falloc(p, &fp, &newfd, vfs_context_current());
+	if (error != 0) {
+		/* drop this socket (probably ran out of file descriptors) */
+		soclose(so);
+		sodereference(mp_so);		/* our mp_so ref */
+		goto out;
+	}
+
+	fp->f_flag = fflag;
+	fp->f_type = DTYPE_SOCKET;
+	fp->f_ops = &socketops;
+	fp->f_data = (caddr_t)so;
+
+	/*
+	 * If the socket has been marked as inactive by sosetdefunct(),
+	 * disallow further operations on it.
+	 */
+	if (so->so_flags & SOF_DEFUNCT) {
+		sodefunct(current_proc(), so,
+		    SHUTDOWN_SOCKET_LEVEL_DISCONNECT_INTERNAL);
+	}
+
+	proc_fdlock(p);
+	procfdtbl_releasefd(p, newfd, NULL);
+	fp_drop(p, newfd, fp, 1);
+	proc_fdunlock(p);
+
+	sodereference(mp_so);			/* our mp_so ref */
+	*retval = newfd;
+
+out:
+	file_drop(fd);
+
+out_nofile:
+	return (error);
+}
+
+int
+disconnectx(struct proc *p, struct disconnectx_args *uap, int *retval)
+{
+	/*
+	 * Due to similiarity with a POSIX interface, define as
+	 * an unofficial cancellation point.
+	 */
+	__pthread_testcancel(1);
+	return (disconnectx_nocancel(p, uap, retval));
+}
+
+static int
+disconnectx_nocancel(struct proc *p, struct disconnectx_args *uap, int *retval)
+{
+#pragma unused(p, retval)
+	struct socket *so;
+	int fd = uap->s;
+	int error;
+
+	error = file_socket(fd, &so);
+	if (error != 0)
+		return (error);
+	if (so == NULL) {
+		error = EBADF;
+		goto out;
+	}
+
+	error = sodisconnectx(so, uap->aid, uap->cid);
+out:
+	file_drop(fd);
+	return (error);
+}
+
+static int
+getsockaddrlist(struct socket *so, struct sockaddr_list **slp,
+    user_addr_t uaddr, socklen_t uaddrlen, boolean_t xlate_unspec)
+{
+	struct sockaddr_list *sl;
+	int error = 0;
+
+	*slp = NULL;
+
+	if (uaddr == USER_ADDR_NULL || uaddrlen == 0)
+		return (EINVAL);
+
+	sl = sockaddrlist_alloc(M_WAITOK);
+	if (sl == NULL)
+		return (ENOMEM);
+
+	VERIFY(sl->sl_cnt == 0);
+	while (uaddrlen > 0 && sl->sl_cnt < SOCKADDRLIST_MAX_ENTRIES) {
+		struct sockaddr_storage ss;
+		struct sockaddr_entry *se;
+		struct sockaddr *sa;
+
+		if (uaddrlen < sizeof (struct sockaddr)) {
+			error = EINVAL;
+			break;
+		}
+
+		bzero(&ss, sizeof (ss));
+		error = copyin(uaddr, (caddr_t)&ss, sizeof (struct sockaddr));
+		if (error != 0)
+			break;
+
+		/* getsockaddr does the same but we need them now */
+		if (uaddrlen < ss.ss_len ||
+		    ss.ss_len < offsetof(struct sockaddr, sa_data[0])) {
+			error = EINVAL;
+			break;
+		} else if (ss.ss_len > sizeof (ss)) {
+			/*
+			 * sockaddr_storage size is less than SOCK_MAXADDRLEN,
+			 * so the check here is inclusive.  We could user the
+			 * latter instead, but seems like an overkill for now.
+			 */
+			error = ENAMETOOLONG;
+			break;
+		}
+
+		se = sockaddrentry_alloc(M_WAITOK);
+		if (se == NULL) {
+			error = ENOMEM;
+			break;
+		}
+
+		sockaddrlist_insert(sl, se);
+
+		error = getsockaddr(so, &sa, uaddr, ss.ss_len, xlate_unspec);
+		if (error != 0)
+			break;
+
+		VERIFY(sa != NULL && sa->sa_len == ss.ss_len);
+		se->se_addr = sa;
+
+		uaddr += ss.ss_len;
+		VERIFY(((signed)uaddrlen - ss.ss_len) >= 0);
+		uaddrlen -= ss.ss_len;
+	}
+
+	if (error != 0)
+		sockaddrlist_free(sl);
+	else
+		*slp = sl;
+
+	return (error);
+}

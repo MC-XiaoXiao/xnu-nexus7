@@ -3608,6 +3608,10 @@ m_dup_pkthdr(struct mbuf *to, struct mbuf *from, int how)
 		to->m_data = to->m_pktdat;
 	to->m_pkthdr = from->m_pkthdr;
 	m_tag_init(to);
+	if (from->m_pkthdr.pkt_flags & PKTF_MPTCP) {
+		to->m_pkthdr.pkt_flags = from->m_pkthdr.pkt_flags;
+		to->m_pkthdr.tcp_mtag = from->m_pkthdr.tcp_mtag;
+	}
 	return (m_tag_copy_chain(to, from, how));
 }
 
@@ -4390,7 +4394,7 @@ m_prepend_2(struct mbuf *m, int len, int how)
 int MCFail;
 
 struct mbuf *
-m_copym(struct mbuf *m, int off0, int len, int wait)
+m_copym_mode(struct mbuf *m, int off0, int len, int wait, uint32_t mode)
 {
 	struct mbuf *n, *mhdr = NULL, **np;
 	int off = off0;
@@ -4428,7 +4432,12 @@ m_copym(struct mbuf *m, int off0, int len, int wait)
 			goto nospace;
 
 		if (copyhdr != 0) {
-			M_COPY_PKTHDR(n, mhdr);
+			if (mode == M_COPYM_MOVE_HDR) {
+				M_COPY_PKTHDR(n, mhdr);
+			} else if (mode == M_COPYM_COPY_HDR) {
+				if (m_dup_pkthdr(n, mhdr, wait) == 0)
+					goto nospace;
+			}
 			if (len == M_COPYALL)
 				n->m_pkthdr.len -= off0;
 			else
@@ -4472,6 +4481,12 @@ nospace:
 	m_freem(top);
 	MCFail++;
 	return (NULL);
+}
+
+struct mbuf *
+m_copym(struct mbuf *m, int off0, int len, int wait)
+{
+	return (m_copym_mode(m, off0, len, wait, M_COPYM_MOVE_HDR));
 }
 
 /*

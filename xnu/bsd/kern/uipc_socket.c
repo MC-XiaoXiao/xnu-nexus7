@@ -95,10 +95,19 @@
 #include <sys/un.h>
 #include <sys/user.h>
 #include <sys/priv.h>
+#include <uuid/uuid.h>
 #include <net/route.h>
 #include <net/ntstat.h>
 #include <netinet/in.h>
 #include <netinet/in_pcb.h>
+#include <multipath.h>
+#if MULTIPATH
+#include <netinet/mp_pcb.h>
+#endif
+#include <flow_divert.h>
+#if FLOW_DIVERT
+#include <netinet/flow_divert.h>
+#endif
 #include <netinet/ip6.h>
 #include <netinet6/ip6_var.h>
 #include <kern/zalloc.h>
@@ -126,6 +135,8 @@ struct socket		*socket_cache_head = 0;
 struct socket		*socket_cache_tail = 0;
 u_int32_t			so_cache_time = 0;
 int			so_cache_init_done = 0;
+static unsigned int sl_zone_size, se_zone_size;
+static struct zone *sl_zone, *se_zone;
 struct zone		*so_cache_zone;
 
 static lck_grp_t		*so_cache_mtx_grp;
@@ -311,6 +322,24 @@ socketinit(void)
 #if TEMPDEBUG
 	printf("cached_sock_alloc -- so_cache_zone size is %x\n", str_size);
 #endif
+	sl_zone_size = sizeof (struct sockaddr_list);
+	if ((sl_zone = zinit(sl_zone_size, 1024 * sl_zone_size, 1024,
+	    "sockaddr_list")) == NULL) {
+		panic("%s: unable to allocate sockaddr_list zone\n", __func__);
+		/* NOTREACHED */
+	}
+	zone_change(sl_zone, Z_CALLERACCT, FALSE);
+	zone_change(sl_zone, Z_EXPAND, TRUE);
+
+	se_zone_size = sizeof (struct sockaddr_entry);
+	if ((se_zone = zinit(se_zone_size, 1024 * se_zone_size, 1024,
+	    "sockaddr_entry")) == NULL) {
+		panic("%s: unable to allocate sockaddr_entry zone\n", __func__);
+		/* NOTREACHED */
+	}
+	zone_change(se_zone, Z_CALLERACCT, FALSE);
+	zone_change(se_zone, Z_EXPAND, TRUE);
+
 	timeout(so_cache_timer, NULL, (SO_CACHE_FLUSH_INTERVAL * hz));
 
 	so_cache_zone_element_size = str_size;
@@ -320,6 +349,9 @@ socketinit(void)
 	_CASSERT(_SO_TC_MAX == SO_TC_STATS_MAX);
 
 	socket_tclass_init();
+#if MULTIPATH
+	mp_pcbinit();
+#endif
 
 	socket_flowadv_init();
 }
@@ -436,7 +468,7 @@ cached_sock_free(struct socket *so)
 #endif
 }
 
-static void
+void
 so_update_last_owner_locked(
 	struct socket	*so,
 	proc_t			self)
@@ -448,10 +480,22 @@ so_update_last_owner_locked(
 		
 		if (self)
 		{
-			so->last_upid = proc_uniqueid(self);
+			uint64_t upid = proc_uniqueid(self);
+			if (so->last_upid != upid)
+				so->so_policy_gencnt = -1;
+			so->last_upid = upid;
 			so->last_pid = proc_pid(self);
+			proc_getexecutableuuid(self, so->last_uuid, sizeof (so->last_uuid));
 		}
 	}
+}
+
+void
+so_update_policy(struct socket *so)
+{
+	if (so->so_proto != NULL &&
+	    (INP_SOCKAF(so) == PF_INET || INP_SOCKAF(so) == PF_INET6))
+		(void) inp_update_policy(sotoinpcb(so));
 }
 
 static void
@@ -538,12 +582,16 @@ soalloc(int waitok, int dom, int type)
  *	<pru_attach>:???		[other protocol families, IPSEC]
  */
 int
-socreate(int dom, struct socket **aso, int type, int proto)
+socreate_internal(int dom, struct socket **aso, int type, int proto,
+    struct proc *p, uint32_t flags, struct proc *ep)
 {
-	struct proc *p = current_proc();
 	register struct protosw *prp;
 	register struct socket *so;
 	register int error = 0;
+
+	*aso = NULL;
+	if (flags & ~(SOCF_ASYNC | SOCF_MP_SUBFLOW))
+		return (EOPNOTSUPP);
 
 #if TCPDEBUG
 	extern int tcpconsdebug;
@@ -570,15 +618,28 @@ socreate(int dom, struct socket **aso, int type, int proto)
 	if (so == 0)
 		return (ENOBUFS);
 
+	if (flags & SOCF_ASYNC)
+		so->so_state |= SS_NBIO;
+	if (flags & SOCF_MP_SUBFLOW) {
+		so->so_flags |= SOF_MP_SUBFLOW;
+		so->so_state |= SS_NOFDREF;
+	}
 	TAILQ_INIT(&so->so_incomp);
 	TAILQ_INIT(&so->so_comp);
 	so->so_type = type;
 	so->last_upid = proc_uniqueid(p);
 	so->last_pid = proc_pid(p);
+	proc_getexecutableuuid(p, so->last_uuid, sizeof (so->last_uuid));
+	if (ep != PROC_NULL && ep != p) {
+		so->e_upid = proc_uniqueid(ep);
+		so->e_pid = proc_pid(ep);
+		proc_getexecutableuuid(ep, so->e_uuid, sizeof (so->e_uuid));
+		so->so_flags |= SOF_DELEGATED;
+	}
 
 	so->so_cred = kauth_cred_proc_ref(p);
 	if (!suser(kauth_cred_get(), NULL))
-		so->so_state = SS_PRIV;
+		so->so_state |= SS_PRIV;
 
 	so->so_proto = prp;
 #ifdef __APPLE__
@@ -649,6 +710,48 @@ socreate(int dom, struct socket **aso, int type, int proto)
 
 /*
  * Returns:	0			Success
+ *		EAFNOSUPPORT
+ *		EPROTOTYPE
+ *		EPROTONOSUPPORT
+ *		ENOBUFS
+ *	<pru_attach>:ENOBUFS[AF_UNIX]
+ *	<pru_attach>:ENOBUFS[TCP]
+ *	<pru_attach>:ENOMEM[TCP]
+ *	<pru_attach>:???		[other protocol families, IPSEC]
+ */
+int
+socreate(int dom, struct socket **aso, int type, int proto)
+{
+	return (socreate_internal(dom, aso, type, proto, current_proc(), 0,
+	    PROC_NULL));
+}
+
+int
+socreate_delegate(int dom, struct socket **aso, int type, int proto, pid_t epid)
+{
+	int error = 0;
+	struct proc *ep = PROC_NULL;
+
+	if ((proc_selfpid() != epid) && ((ep = proc_find(epid)) == PROC_NULL)) {
+		error = ESRCH;
+		goto done;
+	}
+
+	error = socreate_internal(dom, aso, type, proto, current_proc(), 0, ep);
+
+	/*
+	 * It might not be wise to hold the proc reference when calling
+	 * socreate_internal since it calls soalloc with M_WAITOK
+	 */
+done:
+	if (ep != PROC_NULL)
+		proc_rele(ep);
+
+	return (error);
+}
+
+/*
+ * Returns:	0			Success
  *	<pru_bind>:EINVAL		Invalid argument [COMMON_START]
  *	<pru_bind>:EAFNOSUPPORT		Address family not supported
  *	<pru_bind>:EADDRNOTAVAIL	Address not available.
@@ -670,14 +773,16 @@ socreate(int dom, struct socket **aso, int type, int proto)
  *		be returned by the tcp_usr_bind function supplied.
  */
 int
-sobind(struct socket *so, struct sockaddr *nam)
+sobindlock(struct socket *so, struct sockaddr *nam, int dolock)
 {
 	struct proc *p = current_proc();
 	int error = 0;
 
-	socket_lock(so, 1);
+	if (dolock)
+		socket_lock(so, 1);
 	VERIFY(so->so_usecount > 1);	
 	so_update_last_owner_locked(so, p);
+	so_update_policy(so);
 
 	/*
 	 * If this is a bind request on a socket that has been marked
@@ -697,7 +802,8 @@ sobind(struct socket *so, struct sockaddr *nam)
 	if (error == 0)
 		error = (*so->so_proto->pr_usrreqs->pru_bind)(so, nam, p);
 out:
-	socket_unlock(so, 1);
+	if (dolock)
+		socket_unlock(so, 1);
 
 	if (error == EJUSTRETURN)
 		error = 0;
@@ -705,9 +811,19 @@ out:
 	return (error);
 }
 
+int
+sobind(struct socket *so, struct sockaddr *nam)
+{
+	return (sobindlock(so, nam, 1));
+}
+
 void
 sodealloc(struct socket *so)
 {
+#if FLOW_DIVERT
+	if (so->so_flags & SOF_FLOW_DIVERT)
+		flow_divert_detach(so);
+#endif
 	kauth_cred_unref(&so->so_cred);
 
 	/* Remove any filters */
@@ -1052,9 +1168,11 @@ drop:
 	if (so->so_usecount <= 0)
 		panic("soclose: usecount is zero so=%p\n", so);
 discard:
-	if (so->so_pcb && so->so_state & SS_NOFDREF)
+	if (so->so_pcb && !(so->so_flags & SOF_MP_SUBFLOW) &&
+	    (so->so_state & SS_NOFDREF))
 		panic("soclose: NOFDREF");
 	so->so_state |= SS_NOFDREF;
+	so->so_flags &= ~SOF_MP_SUBFLOW;
 	
 	if ((so->so_flags & SOF_KNOTE) != 0)
 		KNOTE(&so->so_klist, SO_FILT_HINT_LOCKED);
@@ -1129,6 +1247,8 @@ soacceptlock(struct socket *so, struct sockaddr **nam, int dolock)
 
 	if (dolock)
 		socket_lock(so, 1);
+	so_update_last_owner_locked(so, PROC_NULL);
+	so_update_policy(so);
 
 	if ((so->so_state & SS_NOFDREF) == 0)
 		panic("soaccept: !NOFDREF");
@@ -1227,6 +1347,8 @@ soconnectlock(struct socket *so, struct sockaddr *nam, int dolock)
 
 	if (dolock)
 		socket_lock(so, 1);
+	so_update_last_owner_locked(so, PROC_NULL);
+	so_update_policy(so);
 	
 	/*
 	 * If this is a listening socket or if this is a previously-accepted
@@ -1359,7 +1481,7 @@ sodisconnect(struct socket *so)
  *	sbwait:EINTR
  *	[so_error]:???
  */
-static int
+int
 sosendcheck(struct socket *so, struct sockaddr *addr, int32_t resid, int32_t clen,
     int32_t atomic, int flags, int *sblocked)
 {
@@ -1532,6 +1654,7 @@ sosend(struct socket *so, struct sockaddr *addr, struct uio *uio,
 
 	socket_lock(so, 1);
 	so_update_last_owner_locked(so, p);
+	so_update_policy(so);
 	
 	if (so->so_type != SOCK_STREAM && (flags & MSG_OOB) != 0) {
 		error = EOPNOTSUPP;
@@ -1910,6 +2033,7 @@ soreceive(struct socket *so, struct sockaddr **psa, struct uio *uio,
 
 	socket_lock(so, 1);
 	so_update_last_owner_locked(so, p);
+	so_update_policy(so);
 
 #ifdef MORE_LOCKING_DEBUG
 	if (so->so_usecount == 1)
@@ -2025,7 +2149,7 @@ restart:
 	 * no further read on it.
 	 */
 	if ((so->so_state & (SS_NOFDREF | SS_CANTRCVMORE)) ==
-	    (SS_NOFDREF | SS_CANTRCVMORE)) {
+	    (SS_NOFDREF | SS_CANTRCVMORE) && !(so->so_flags & SOF_MP_SUBFLOW)) {
 		socket_unlock(so, 1);
 		return (0);
 	}
@@ -2981,6 +3105,12 @@ sooptcopyin_timeval(struct sockopt *sopt, struct timeval * tv_p)
 int
 sosetopt(struct socket *so, struct sockopt *sopt)
 {
+	return (sosetoptlock(so, sopt, 1));
+}
+
+int
+sosetoptlock(struct socket *so, struct sockopt *sopt, int dolock)
+{
 	int	error, optval;
 	struct	linger l;
 	struct	timeval tv;
@@ -2988,7 +3118,8 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 	struct mac extmac;
 #endif /* MAC_SOCKET */
 
-	socket_lock(so, 1);
+	if (dolock)
+		socket_lock(so, 1);
 	
 	if ((so->so_state & (SS_CANTRCVMORE | SS_CANTSENDMORE))
 	    == (SS_CANTRCVMORE | SS_CANTSENDMORE) && 
@@ -3013,11 +3144,20 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 	if (sopt->sopt_level != SOL_SOCKET) {
 		if (so->so_proto && so->so_proto->pr_ctloutput) {
 			error = (*so->so_proto->pr_ctloutput)(so, sopt);
-			socket_unlock(so, 1);
+			if (dolock)
+				socket_unlock(so, 1);
 			return (error);
 		}
 		error = ENOPROTOOPT;
 	} else {
+		if (so->so_proto != NULL &&
+		    so->so_proto->pr_usrreqs->pru_socheckopt != NULL &&
+		    (error = so->so_proto->pr_usrreqs->
+		    pru_socheckopt(so, sopt)) != 0) {
+			if (dolock)
+				socket_unlock(so, 1);
+			return (error);
+		}
 		switch (sopt->sopt_name) {
 		case SO_LINGER:
 		case SO_LINGER_SEC:
@@ -3189,16 +3329,10 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 			break;
 #endif
 		case SO_RESTRICTIONS:
-			if (kauth_cred_issuser(kauth_cred_get()) == 0) {
-				error = EPERM;
-				goto bad;
-			}
 			error = sooptcopyin(sopt, &optval, sizeof (optval),
 			    sizeof (optval));
-			if (error)
-				goto bad;
-			so->so_restrictions = (optval & (SO_RESTRICT_DENYIN |
-			    SO_RESTRICT_DENYOUT | SO_RESTRICT_DENYSET));
+			if (error == 0)
+				error = so_set_restrictions(so, optval);
 			break;
 
 		case SO_LABEL:
@@ -3260,6 +3394,11 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 			break;
 		}
 
+#if FLOW_DIVERT
+		case SO_FLOW_DIVERT_TOKEN:
+			error = flow_divert_token_set(so, sopt);
+			break;
+#endif
 		case SO_TRAFFIC_CLASS: {
 			error = sooptcopyin(sopt, &optval, sizeof (optval),
 				sizeof (optval));
@@ -3365,6 +3504,22 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 				error = so_set_recv_anyif(so, optval);
 			break;
 
+		case SO_DELEGATED:
+			error = sooptcopyin(sopt, &optval, sizeof (optval),
+			    sizeof (optval));
+			if (error == 0)
+				error = so_set_effective_pid(so, optval, sopt->sopt_p);
+			break;
+
+		case SO_DELEGATED_UUID: {
+			uuid_t euuid;
+
+			error = sooptcopyin(sopt, euuid, sizeof (euuid), sizeof (euuid));
+			if (error == 0)
+				error = so_set_effective_uuid(so, euuid, sopt->sopt_p);
+			break;
+		}
+
 		default:
 			error = ENOPROTOOPT;
 			break;
@@ -3374,7 +3529,8 @@ sosetopt(struct socket *so, struct sockopt *sopt)
 		}
 	}
 bad:
-	socket_unlock(so, 1);
+	if (dolock)
+		socket_unlock(so, 1);
 	return (error);
 }
 
@@ -3450,6 +3606,12 @@ sooptcopyout_timeval(struct sockopt *sopt, const struct timeval * tv_p)
 int
 sogetopt(struct socket *so, struct sockopt *sopt)
 {
+	return (sogetoptlock(so, sopt, 1));
+}
+
+int
+sogetoptlock(struct socket *so, struct sockopt *sopt, int dolock)
+{
 	int	error, optval;
 	struct	linger l;
 	struct	timeval tv;
@@ -3461,13 +3623,15 @@ sogetopt(struct socket *so, struct sockopt *sopt)
 		sopt->sopt_dir = SOPT_GET;
 	}
 
-	socket_lock(so, 1);
+	if (dolock)
+		socket_lock(so, 1);
 
 	error = sflt_getsockopt(so, sopt);
 	if (error) {
 		if (error == EJUSTRETURN)
 			error = 0;
-		socket_unlock(so, 1);
+		if (dolock)
+			socket_unlock(so, 1);
 		return (error);
 	}
 	
@@ -3475,13 +3639,23 @@ sogetopt(struct socket *so, struct sockopt *sopt)
 	if (sopt->sopt_level != SOL_SOCKET) {
 		if (so->so_proto && so->so_proto->pr_ctloutput) {
 			error = (*so->so_proto->pr_ctloutput)(so, sopt);
-			socket_unlock(so, 1);
+			if (dolock)
+				socket_unlock(so, 1);
 			return (error);
 		} else {
-			socket_unlock(so, 1);
+			if (dolock)
+				socket_unlock(so, 1);
 			return (ENOPROTOOPT);
 		}
 	} else {
+		if (so->so_proto != NULL &&
+		    so->so_proto->pr_usrreqs->pru_socheckopt != NULL &&
+		    (error = so->so_proto->pr_usrreqs->
+		    pru_socheckopt(so, sopt)) != 0) {
+			if (dolock)
+				socket_unlock(so, 1);
+			return (error);
+		}
 		switch (sopt->sopt_name) {
 		case SO_LINGER:
 		case SO_LINGER_SEC:
@@ -3586,8 +3760,7 @@ integer:
 			goto integer;
 #endif
 		case SO_RESTRICTIONS:
-			optval = so->so_restrictions & (SO_RESTRICT_DENYIN |
-			    SO_RESTRICT_DENYOUT | SO_RESTRICT_DENYSET);
+			optval = so_get_restrictions(so);
 			goto integer;
 
 		case SO_LABEL:
@@ -3637,6 +3810,11 @@ integer:
 			break;	
 		}
 
+#if FLOW_DIVERT
+		case SO_FLOW_DIVERT_TOKEN:
+			error = flow_divert_token_get(so, sopt);
+			break;
+#endif
 		case SO_TRAFFIC_CLASS:
 			optval = so->so_traffic_class;
 			goto integer;
@@ -3682,7 +3860,8 @@ integer:
 			error = ENOPROTOOPT;
 			break;
 		}
-		socket_unlock(so, 1);
+		if (dolock)
+			socket_unlock(so, 1);
 		return (error);
 	}
 }
@@ -3828,6 +4007,8 @@ sopoll(struct socket *so, int events, __unused kauth_cred_t cred, void * wql)
 	int revents = 0;
 
 	socket_lock(so, 1);
+	so_update_last_owner_locked(so, PROC_NULL);
+	so_update_policy(so);
 
 	if (events & (POLLIN | POLLRDNORM))
 		if (soreadable(so))
@@ -3873,6 +4054,8 @@ soo_kqfilter(__unused struct fileproc *fp, struct knote *kn,
 	struct klist *skl;
 
 	socket_lock(so, 1);
+	so_update_last_owner_locked(so, PROC_NULL);
+	so_update_policy(so);
 
 #if CONFIG_MACF_SOCKET
 	if (mac_socket_check_kqfilter(proc_ucred(p), kn, so) != 0) {
@@ -4466,4 +4649,424 @@ so_get_recv_anyif(struct socket *so)
 	}
 
 	return (ret);
+}
+
+
+static int
+so_connectx_filter(struct socket *so, struct sockaddr_list **dst_sl)
+{
+	struct sockaddr_entry *se;
+	int error;
+	TAILQ_FOREACH(se, &(*dst_sl)->sl_head, se_link) {
+		error = sflt_connectout(so, se->se_addr);
+		if (error != 0)
+			return (error);
+	}
+	return (0);
+}
+
+int
+soconnectxlocked(struct socket *so, struct sockaddr_list **src_sl,
+    struct sockaddr_list **dst_sl, struct proc *p, uint32_t ifscope,
+    associd_t aid, connid_t *pcid, uint32_t flags, void *arg,
+    uint32_t arglen)
+{
+	int error;
+
+	/*
+	 * If this is a listening socket or if this is a previously-accepted
+	 * socket that has been marked as inactive, reject the connect request.
+	 */
+	if ((so->so_options & SO_ACCEPTCONN) || (so->so_flags & SOF_DEFUNCT))
+		return (EOPNOTSUPP);
+
+	if ((so->so_restrictions & SO_RESTRICT_DENYOUT) != 0)
+		return (EPERM);
+
+	/*
+	 * If protocol is connection-based, can only connect once
+	 * unless PR_MULTICONN is set.  Otherwise, if connected,
+	 * try to disconnect first.  This allows user to disconnect
+	 * by connecting to, e.g., a null address.
+	 */
+	if ((so->so_state & (SS_ISCONNECTED|SS_ISCONNECTING)) &&
+	    !(so->so_proto->pr_flags & PR_MULTICONN) &&
+	    ((so->so_proto->pr_flags & PR_CONNREQUIRED) ||
+	    (error = sodisconnectlocked(so)) != 0)) {
+		error = EISCONN;
+	} else {
+		/*
+		 * Run connect filter before calling protocol:
+		 *  - non-blocking connect returns before completion;
+		 */
+		error = so_connectx_filter(so, dst_sl);
+		if (error != 0) {
+			if (error == EJUSTRETURN)
+				error = 0;
+		} else {
+			error = (*(so->so_proto->pr_usrreqs->pru_connectx != NULL ?
+			    so->so_proto->pr_usrreqs->pru_connectx : pru_connectx_notsupp))
+			    (so, src_sl, dst_sl, p, ifscope, aid, pcid,
+			    flags, arg, arglen);
+		}
+	}
+
+	return (error);
+}
+
+int
+sodisconnectxlocked(struct socket *so, associd_t aid, connid_t cid)
+{
+	int error;
+
+	/*
+	 * Call the protocol disconnectx handler; let it handle all
+	 * matters related to the connection state of this session.
+	 */
+	error = (*(so->so_proto->pr_usrreqs->pru_disconnectx != NULL ?
+	    so->so_proto->pr_usrreqs->pru_disconnectx : pru_disconnectx_notsupp))(so, aid, cid);
+	if (error == 0) {
+		/*
+		 * The event applies only for the session, not for
+		 * the disconnection of individual subflows.
+		 */
+		if (so->so_state & (SS_ISDISCONNECTING|SS_ISDISCONNECTED))
+			sflt_notify(so, sock_evt_disconnected, NULL);
+	}
+	return (error);
+}
+
+int
+sodisconnectx(struct socket *so, associd_t aid, connid_t cid)
+{
+	int error;
+
+	socket_lock(so, 1);
+	so_update_last_owner_locked(so, PROC_NULL);
+	so_update_policy(so);
+	error = sodisconnectxlocked(so, aid, cid);
+	socket_unlock(so, 1);
+	return (error);
+}
+
+int
+sopeelofflocked(struct socket *so, associd_t aid, struct socket **psop)
+{
+	return ((*(so->so_proto->pr_usrreqs->pru_peeloff != NULL ?
+	    so->so_proto->pr_usrreqs->pru_peeloff : pru_peeloff_notsupp))(so, aid, psop));
+}
+
+struct sockaddr_entry *
+sockaddrentry_alloc(int how)
+{
+	struct sockaddr_entry *se;
+
+	se = (how == M_WAITOK) ? zalloc(se_zone) : zalloc_noblock(se_zone);
+	if (se != NULL)
+		bzero(se, se_zone_size);
+
+	return (se);
+}
+
+void
+sockaddrentry_free(struct sockaddr_entry *se)
+{
+	if (se->se_addr != NULL) {
+		FREE(se->se_addr, M_SONAME);
+		se->se_addr = NULL;
+	}
+	zfree(se_zone, se);
+}
+
+struct sockaddr_list *
+sockaddrlist_alloc(int how)
+{
+	struct sockaddr_list *sl;
+
+	sl = (how == M_WAITOK) ? zalloc(sl_zone) : zalloc_noblock(sl_zone);
+	if (sl != NULL) {
+		bzero(sl, sl_zone_size);
+		TAILQ_INIT(&sl->sl_head);
+	}
+	return (sl);
+}
+
+void
+sockaddrlist_free(struct sockaddr_list *sl)
+{
+	struct sockaddr_entry *se, *tse;
+
+	TAILQ_FOREACH_SAFE(se, &sl->sl_head, se_link, tse) {
+		sockaddrlist_remove(sl, se);
+		sockaddrentry_free(se);
+	}
+	VERIFY(sl->sl_cnt == 0 && TAILQ_EMPTY(&sl->sl_head));
+	zfree(sl_zone, sl);
+}
+
+void
+sockaddrlist_insert(struct sockaddr_list *sl, struct sockaddr_entry *se)
+{
+	VERIFY(!(se->se_flags & SEF_ATTACHED));
+	se->se_flags |= SEF_ATTACHED;
+	TAILQ_INSERT_TAIL(&sl->sl_head, se, se_link);
+	sl->sl_cnt++;
+	VERIFY(sl->sl_cnt != 0);
+}
+
+void
+sockaddrlist_remove(struct sockaddr_list *sl, struct sockaddr_entry *se)
+{
+	VERIFY(se->se_flags & SEF_ATTACHED);
+	se->se_flags &= ~SEF_ATTACHED;
+	VERIFY(sl->sl_cnt != 0);
+	sl->sl_cnt--;
+	TAILQ_REMOVE(&sl->sl_head, se, se_link);
+}
+
+
+int
+so_set_restrictions(struct socket *so, uint32_t vals)
+{
+	int nocell_old, nocell_new;
+	int ret = 0;
+
+	/*
+	 * Deny-type restrictions are trapdoors; once set they cannot be
+	 * unset for the lifetime of the socket.  This allows them to be
+	 * issued by a framework on behalf of the application without
+	 * having to worry that they can be undone.
+	 *
+	 * Note here that socket-level restrictions overrides any protocol
+	 * level restrictions.  For instance, SO_RESTRICT_DENY_CELLULAR
+	 * socket restriction issued on the socket has a higher precendence
+	 * than INP_NO_IFT_CELLULAR.  The latter is affected by the UUID
+	 * policy PROC_UUID_NO_CELLULAR for unrestricted sockets only,
+	 * i.e. when SO_RESTRICT_DENY_CELLULAR has not been issued.
+	 */
+	nocell_old = (so->so_restrictions & SO_RESTRICT_DENY_CELLULAR);
+	so->so_restrictions |= (vals & (SO_RESTRICT_DENY_IN |
+	    SO_RESTRICT_DENY_OUT | SO_RESTRICT_DENY_CELLULAR));
+	nocell_new = (so->so_restrictions & SO_RESTRICT_DENY_CELLULAR);
+
+	/* other than deny cellular, there's nothing more to do */
+	if ((nocell_new - nocell_old) == 0)
+		return (ret);
+
+	/* we can only set, not clear restrictions */
+	VERIFY((nocell_new - nocell_old) > 0);
+
+	if (INP_SOCKAF(so) == PF_INET || INP_SOCKAF(so) == PF_INET6) {
+		/* if deny cellular is now set, do what's needed for INPCB */
+		if (sotoinpcb(so) != NULL)
+			inp_set_nocellular(sotoinpcb(so));
+	}
+
+	return (ret);
+}
+
+uint32_t
+so_get_restrictions(struct socket *so)
+{
+	return (so->so_restrictions & (SO_RESTRICT_DENY_IN |
+	    SO_RESTRICT_DENY_OUT | SO_RESTRICT_DENY_CELLULAR));
+}
+
+int
+so_set_effective_pid(struct socket *so, int epid, struct proc *p)
+{
+	struct proc *ep = PROC_NULL;
+	int error = 0;
+
+	/* pid 0 is reserved for kernel */
+	if (epid == 0) {
+		error = EINVAL;
+		goto done;
+	}
+
+	/*
+	 * If this is an in-kernel socket, prevent its delegate
+	 * association from changing unless the socket option is
+	 * coming from within the kernel itself.
+	 */
+	if (so->last_pid == 0 && p != kernproc) {
+		error = EACCES;
+		goto done;
+	}
+
+	/*
+	 * If this is issued by a process that's recorded as the
+	 * real owner of the socket, or if the pid is the same as
+	 * the process's own pid, then proceed.  Otherwise ensure
+	 * that the issuing process has the necessary privileges.
+	 */
+	if (epid != so->last_pid || epid != proc_pid(p)) {
+		if ((error = priv_check_cred(kauth_cred_get(),
+		    PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, 0))) {
+			error = EACCES;
+			goto done;
+		}
+	}
+
+	/* Find the process that corresponds to the effective pid */
+	if ((ep = proc_find(epid)) == PROC_NULL) {
+		error = ESRCH;
+		goto done;
+	}
+
+	/*
+	 * If a process tries to delegate the socket to itself, then
+	 * there's really nothing to do; treat it as a way for the
+	 * delegate association to be cleared.  Note that we check
+	 * the passed-in proc rather than calling proc_selfpid(),
+	 * as we need to check the process issuing the socket option
+	 * which could be kernproc.  Given that we don't allow 0 for
+	 * effective pid, it means that a delegated in-kernel socket
+	 * stays delegated during its lifetime (which is probably OK.)
+	 */
+	if (epid == proc_pid(p)) {
+		so->so_flags &= ~SOF_DELEGATED;
+		so->e_upid = 0;
+		so->e_pid = 0;
+		uuid_clear(so->e_uuid);
+	} else {
+		so->so_flags |= SOF_DELEGATED;
+		so->e_upid = proc_uniqueid(ep);
+		so->e_pid = proc_pid(ep);
+		proc_getexecutableuuid(ep, so->e_uuid, sizeof (so->e_uuid));
+	}
+
+done:
+	if (error == 0)
+		so->so_policy_gencnt = -1;
+	if (ep != PROC_NULL)
+		proc_rele(ep);
+
+	return (error);
+}
+
+int
+so_set_effective_uuid(struct socket *so, uuid_t euuid, struct proc *p)
+{
+	uuid_t uuid;
+	int error = 0;
+
+	/* UUID must not be all-zeroes (reserved for kernel) */
+	if (uuid_is_null(euuid)) {
+		error = EINVAL;
+		goto done;
+	}
+
+	/*
+	 * If this is an in-kernel socket, prevent its delegate
+	 * association from changing unless the socket option is
+	 * coming from within the kernel itself.
+	 */
+	if (so->last_pid == 0 && p != kernproc) {
+		error = EACCES;
+		goto done;
+	}
+
+	/* Get the UUID of the issuing process */
+	proc_getexecutableuuid(p, uuid, sizeof (uuid));
+
+	/*
+	 * If this is issued by a process that's recorded as the
+	 * real owner of the socket, or if the uuid is the same as
+	 * the process's own uuid, then proceed.  Otherwise ensure
+	 * that the issuing process has the necessary privileges.
+	 */
+	if (uuid_compare(euuid, so->last_uuid) != 0 ||
+	    uuid_compare(euuid, uuid) != 0) {
+		if ((error = priv_check_cred(kauth_cred_get(),
+		    PRIV_NET_PRIVILEGED_SOCKET_DELEGATE, 0))) {
+			error = EACCES;
+			goto done;
+		}
+	}
+
+	/*
+	 * If a process tries to delegate the socket to itself, then
+	 * there's really nothing to do; treat it as a way for the
+	 * delegate association to be cleared.  Note that we check
+	 * the uuid of the passed-in proc rather than that of the
+	 * current process, as we need to check the process issuing
+	 * the socket option which could be kernproc itself.  Given
+	 * that we don't allow 0 for effective uuid, it means that
+	 * a delegated in-kernel socket stays delegated during its
+	 * lifetime (which is okay.)
+	 */
+	if (uuid_compare(euuid, uuid) == 0) {
+		so->so_flags &= ~SOF_DELEGATED;
+		so->e_upid = 0;
+		so->e_pid = 0;
+		uuid_clear(so->e_uuid);
+	} else {
+		so->so_flags |= SOF_DELEGATED;
+		/*
+		 * Unlike so_set_effective_pid(), we only have the UUID
+		 * here and the process ID is not known.  Inherit the
+		 * real {pid,upid} of the socket.
+		 */
+		so->e_upid = so->last_upid;
+		so->e_pid = so->last_pid;
+		uuid_copy(so->e_uuid, euuid);
+	}
+
+done:
+	if (error == 0)
+		so->so_policy_gencnt = -1;
+
+	return (error);
+}
+
+struct sockaddr_entry *
+sockaddrentry_dup(const struct sockaddr_entry *src_se, int how)
+{
+	struct sockaddr_entry *dst_se;
+
+	dst_se = sockaddrentry_alloc(how);
+	if (dst_se != NULL) {
+		int len = src_se->se_addr->sa_len;
+
+		MALLOC(dst_se->se_addr, struct sockaddr *,
+		    len, M_SONAME, how | M_ZERO);
+		if (dst_se->se_addr != NULL) {
+			bcopy(src_se->se_addr, dst_se->se_addr, len);
+		} else {
+			sockaddrentry_free(dst_se);
+			dst_se = NULL;
+		}
+	}
+
+	return (dst_se);
+}
+
+struct sockaddr_list *
+sockaddrlist_dup(const struct sockaddr_list *src_sl, int how)
+{
+	struct sockaddr_entry *src_se, *tse;
+	struct sockaddr_list *dst_sl;
+
+	dst_sl = sockaddrlist_alloc(how);
+	if (dst_sl == NULL)
+		return (NULL);
+
+	TAILQ_FOREACH_SAFE(src_se, &src_sl->sl_head, se_link, tse) {
+		struct sockaddr_entry *dst_se;
+
+		if (src_se->se_addr == NULL)
+			continue;
+
+		dst_se = sockaddrentry_dup(src_se, how);
+		if (dst_se == NULL) {
+			sockaddrlist_free(dst_sl);
+			return (NULL);
+		}
+
+		sockaddrlist_insert(dst_sl, dst_se);
+	}
+	VERIFY(src_sl->sl_cnt == dst_sl->sl_cnt);
+
+	return (dst_sl);
 }

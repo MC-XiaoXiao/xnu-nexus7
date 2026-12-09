@@ -88,6 +88,7 @@ static int ctl_send(struct socket *, int, struct mbuf *,
             struct sockaddr *, struct mbuf *, struct proc *);
 static int ctl_ctloutput(struct socket *, struct sockopt *);
 static int ctl_peeraddr(struct socket *so, struct sockaddr **nam);
+static int ctl_usr_rcvd(struct socket *so, int flags);
 
 static struct kctl *ctl_find_by_name(const char *);
 static struct kctl *ctl_find_by_id_unit(u_int32_t id, u_int32_t unit);
@@ -105,7 +106,7 @@ static struct pr_usrreqs ctl_usrreqs =
 	pru_abort_notsupp, pru_accept_notsupp, ctl_attach, pru_bind_notsupp,
 	ctl_connect, pru_connect2_notsupp, ctl_ioctl, ctl_detach,
 	ctl_disconnect, pru_listen_notsupp, ctl_peeraddr,
-	pru_rcvd_notsupp, pru_rcvoob_notsupp, ctl_send,
+	ctl_usr_rcvd, pru_rcvoob_notsupp, ctl_send,
 	pru_sense_null, pru_shutdown_notsupp, pru_sockaddr_notsupp,
 	sosend, soreceive, pru_sopoll_notsupp
 };
@@ -113,7 +114,7 @@ static struct pr_usrreqs ctl_usrreqs =
 static struct protosw kctlswk_dgram =
 {
 	SOCK_DGRAM, &systemdomain, SYSPROTO_CONTROL, 
-	PR_ATOMIC|PR_CONNREQUIRED|PR_PCBLOCK,
+	PR_ATOMIC|PR_CONNREQUIRED|PR_PCBLOCK|PR_WANTRCVD,
 	NULL, NULL, NULL, ctl_ctloutput,
 	NULL, NULL,
 	NULL, NULL, NULL, NULL, &ctl_usrreqs,
@@ -123,7 +124,7 @@ static struct protosw kctlswk_dgram =
 static struct protosw kctlswk_stream =
 {
 	SOCK_STREAM, &systemdomain, SYSPROTO_CONTROL, 
-	PR_CONNREQUIRED|PR_PCBLOCK,
+	PR_CONNREQUIRED|PR_PCBLOCK|PR_WANTRCVD,
 	NULL, NULL, NULL, ctl_ctloutput,
 	NULL, NULL,
 	NULL, NULL, NULL, NULL, &ctl_usrreqs,
@@ -440,6 +441,22 @@ ctl_peeraddr(struct socket *so, struct sockaddr **nam)
 	
 	*nam = dup_sockaddr((struct sockaddr *)&sc, 1);
 	
+	return 0;
+}
+
+static int
+ctl_usr_rcvd(struct socket *so, int flags)
+{
+	struct ctl_cb *kcb = (struct ctl_cb *)so->so_pcb;
+	struct kctl *kctl;
+
+	if (kcb == NULL || (kctl = kcb->kctl) == NULL)
+		return EINVAL;
+	if (kctl->rcvd != NULL) {
+		socket_unlock(so, 0);
+		(*kctl->rcvd)(kctl, kcb->unit, kcb->userdata, flags);
+		socket_lock(so, 0);
+	}
 	return 0;
 }
 
@@ -807,6 +824,8 @@ ctl_register(struct kern_ctl_reg *userkctl, kern_ctl_ref *kctlref)
 	kctl->send = userkctl->ctl_send;
 	kctl->setopt = userkctl->ctl_setopt;
 	kctl->getopt = userkctl->ctl_getopt;
+	if (userkctl->ctl_flags & CTL_FLAG_REG_EXTENDED)
+		kctl->rcvd = userkctl->ctl_rcvd;
 	
 	TAILQ_INIT(&kctl->kcb_head);
 	

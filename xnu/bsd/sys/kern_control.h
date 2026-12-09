@@ -182,6 +182,9 @@ typedef void * kern_ctl_ref;
     	By default kernel control sockets are of type SOCK_DGRAM.
 */
 #define CTL_FLAG_REG_SOCK_STREAM	0x4
+#ifdef KERNEL_PRIVATE
+#define CTL_FLAG_REG_EXTENDED	0x8
+#endif
 
 /* Data flags for controllers */
 /*!
@@ -300,6 +303,11 @@ typedef errno_t (*ctl_setopt_func)(kern_ctl_ref kctlref, u_int32_t unit, void *u
 typedef errno_t (*ctl_getopt_func)(kern_ctl_ref kctlref, u_int32_t unit, void *unitinfo,
 								   int opt, void *data, size_t *len);
 
+#ifdef KERNEL_PRIVATE
+typedef void (*ctl_rcvd_func)(kern_ctl_ref kctlref, u_int32_t unit,
+    void *unitinfo, int flags);
+#endif
+
 /*!
 	@struct kern_ctl_reg
 	@discussion This structure defines the properties of a kernel
@@ -352,6 +360,9 @@ struct kern_ctl_reg
     ctl_send_func		ctl_send;
     ctl_setopt_func		ctl_setopt;
     ctl_getopt_func		ctl_getopt;
+#ifdef KERNEL_PRIVATE
+    ctl_rcvd_func		ctl_rcvd;	/* CTL_FLAG_REG_EXTENDED only */
+#endif
 };
 
 /*!

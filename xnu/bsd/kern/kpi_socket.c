@@ -59,6 +59,8 @@ errno_t sock_send_internal(
 	size_t				*sentlen);
 
 typedef	void	(*so_upcall)(struct socket *, caddr_t , int );
+static void sock_setupcalls_common(socket_t, sock_upcall, void *,
+    sock_upcall, void *);
 
 
 errno_t
@@ -667,7 +669,7 @@ sock_listen(
 	return solisten(sock, backlog); /* will lock socket */
 }
 
-static errno_t
+errno_t
 sock_receive_internal(
 	socket_t		sock,
 	struct msghdr		*msg,
@@ -679,7 +681,7 @@ sock_receive_internal(
 	struct mbuf	*control = NULL;
 	int			error = 0;
 	int			length = 0;
-	struct sockaddr	*fromsa;
+	struct sockaddr	*fromsa = NULL;
 	char		uio_buf[ UIO_SIZEOF((msg != NULL) ? msg->msg_iovlen : 0) ];
 	
 	if (sock == NULL) return EINVAL;
@@ -696,7 +698,7 @@ sock_receive_internal(
 		}
 		if (uio_resid(auio) < 0) return EINVAL;
 	}
-	else {
+	else if (recvdlen != NULL) {
 		uio_setresid(auio, (uio_resid(auio) + *recvdlen));
 	}
 	length = uio_resid(auio);
@@ -1163,6 +1165,11 @@ sock_setupcall(socket_t sock, sock_upcall callback, void* context)
 	 */
 	socket_lock(sock, 1);
 
+#if CONFIG_SOWUPCALL
+	sock_setupcalls_common(sock, callback, context, callback, context);
+#else
+	sock_setupcalls_common(sock, callback, context, NULL, NULL);
+#endif
 	sock->so_upcall = (so_upcall) callback;
 	sock->so_upcallarg = context;
 	if (callback) {
@@ -1182,3 +1189,70 @@ sock_setupcall(socket_t sock, sock_upcall callback, void* context)
 	return 0;
 }
 
+
+static void
+sock_setupcalls_common(socket_t sock, sock_upcall rcallback, void *rcontext,
+    sock_upcall wcallback, void *wcontext)
+{
+	if (rcallback != NULL) {
+		sock->so_rcv.sb_flags |= SB_UPCALL;
+		sock->so_rcv.sb_upcall = rcallback;
+		sock->so_rcv.sb_upcallarg = rcontext;
+	} else {
+		sock->so_rcv.sb_flags &= ~SB_UPCALL;
+		sock->so_rcv.sb_upcall = NULL;
+		sock->so_rcv.sb_upcallarg = NULL;
+	}
+
+	if (wcallback != NULL) {
+		sock->so_snd.sb_flags |= SB_UPCALL;
+		sock->so_snd.sb_upcall = wcallback;
+		sock->so_snd.sb_upcallarg = wcontext;
+	} else {
+		sock->so_snd.sb_flags &= ~SB_UPCALL;
+		sock->so_snd.sb_upcall = NULL;
+		sock->so_snd.sb_upcallarg = NULL;
+	}
+}
+
+errno_t
+sock_setupcalls(socket_t sock, sock_upcall rcallback, void *rcontext,
+    sock_upcall wcallback, void *wcontext)
+{
+	if (sock == NULL)
+		return (EINVAL);
+
+	/*
+	 * Note that we don't wait for any in progress upcall to complete.
+	 */
+	socket_lock(sock, 1);
+	sock_setupcalls_common(sock, rcallback, rcontext, wcallback, wcontext);
+	socket_unlock(sock, 1);
+
+	return (0);
+}
+
+errno_t
+sock_catchevents(socket_t sock, sock_evupcall ecallback, void *econtext,
+    u_int32_t emask)
+{
+	if (sock == NULL)
+		return (EINVAL);
+
+	/*
+	 * Note that we don't wait for any in progress upcall to complete.
+	 */
+	socket_lock(sock, 1);
+	if (ecallback != NULL) {
+		sock->so_event = ecallback;
+		sock->so_eventarg = econtext;
+		sock->so_eventmask = emask;
+	} else {
+		sock->so_event = NULL;
+		sock->so_eventarg = NULL;
+		sock->so_eventmask = 0;
+	}
+	socket_unlock(sock, 1);
+
+	return (0);
+}

@@ -201,6 +201,7 @@ ifnet_allocate_extended(const struct ifnet_init_eparams *einit0,
 		 */
 		strncpy(_cast_non_const(ifp->if_name), einit.name, IFNAMSIZ);
 		ifp->if_type		= einit.type;
+		ifp->if_subfamily	= einit.subfamily;
 		ifp->if_family		= einit.family;
 		ifp->if_unit		= einit.unit;
 		ifp->if_output		= einit.output;

@@ -164,6 +164,9 @@ lck_mtx_t *	udp_getlock (struct socket *, int);
 #else
 void *	udp_getlock (struct socket *, int);
 #endif
+extern int udp_connectx_common(struct socket *, int, struct sockaddr_list **,
+    struct sockaddr_list **, struct proc *, uint32_t, associd_t, connid_t *,
+    uint32_t, void *, uint32_t);
 void udp_get_ports_used(unsigned int, uint8_t *);
 uint32_t udp_count_opportunistic(unsigned int, u_int32_t);
 

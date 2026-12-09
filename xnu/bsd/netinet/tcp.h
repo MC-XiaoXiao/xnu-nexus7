@@ -133,6 +133,7 @@ struct tcphdr {
 #define	   TCPOLEN_CC_APPA		(TCPOLEN_CC+2)
 #define	   TCPOPT_CC_HDR(ccopt)		\
     (TCPOPT_NOP<<24|TCPOPT_NOP<<16|(ccopt)<<8|TCPOLEN_CC)
+#define TCPOPT_MULTIPATH	30	/* multipath TCP */
 #define	TCPOPT_SIGNATURE		19	/* Keyed MD5: RFC 2385 */
 #define	   TCPOLEN_SIGNATURE		18
 
@@ -213,6 +214,8 @@ struct tcphdr {
 					 * prevent holding too many mbufs in socket 
 					 * buffer queues.
 					 */
+#define TCP_KEEPINTVL 0x101	/* interval between keepalive probes */
+#define TCP_KEEPCNT 0x102	/* number of keepalive probes */
 #ifdef PRIVATE
 #define	TCP_INFO		0x200	/* retrieve tcp_info structure */
 #define TCP_NOTSENT_LOWAT	0x201	/* Low water mark for TCP unsent data */
@@ -231,7 +234,8 @@ struct tcphdr {
 
 #define TCPI_FLAG_LOSSRECOVERY	0x01	/* Currently in loss recovery */
 
-struct tcp_info {
+#ifdef BSD_KERNEL_PRIVATE
+struct tcp_info_legacy {
 	u_int8_t	tcpi_state;			/* TCP FSM state. */
 	u_int8_t	tcpi_options;		/* Options enabled on conn. */
 	u_int8_t	tcpi_snd_wscale;	/* RFC1323 send shift value. */
@@ -271,6 +275,69 @@ struct tcp_info {
 									/* total duplicate bytes received */
 	u_int64_t	tcpi_snd_bw __attribute__((aligned(8)));		/* measured send bandwidth in bits/sec */
 };
+#endif
+
+struct tcp_info {
+	u_int8_t	tcpi_state;			/* TCP FSM state. */
+	u_int8_t	tcpi_options;		/* Options enabled on conn. */
+	u_int8_t	tcpi_snd_wscale;	/* RFC1323 send shift value. */
+	u_int8_t	tcpi_rcv_wscale;	/* RFC1323 recv shift value. */
+
+	u_int32_t	tcpi_flags;			/* extra flags (TCPI_FLAG_xxx) */
+
+	u_int32_t	tcpi_rto;			/* Retransmission timeout in milliseconds */
+	u_int32_t	tcpi_snd_mss;		/* Max segment size for send. */
+	u_int32_t	tcpi_rcv_mss;		/* Max segment size for receive. */
+
+	u_int32_t	tcpi_rttcur;		/* Most recent value of RTT */
+	u_int32_t	tcpi_srtt;			/* Smoothed RTT */
+	u_int32_t	tcpi_rttvar;		/* RTT variance */
+	u_int32_t	tcpi_rttbest;		/* Best RTT we've seen */
+
+	u_int32_t	tcpi_snd_ssthresh;	/* Slow start threshold. */
+	u_int32_t	tcpi_snd_cwnd;		/* Send congestion window. */
+
+	u_int32_t	tcpi_rcv_space;		/* Advertised recv window. */
+
+	u_int32_t	tcpi_snd_wnd;		/* Advertised send window. */
+	u_int32_t	tcpi_snd_nxt;		/* Next egress seqno */
+	u_int32_t	tcpi_rcv_nxt;		/* Next ingress seqno */
+
+	int32_t		tcpi_last_outif;	/* if_index of interface used to send last */
+	u_int32_t	tcpi_snd_sbbytes;	/* bytes in snd buffer including data inflight */
+
+	u_int64_t	tcpi_txpackets __attribute__((aligned(8)));	/* total packets sent */
+	u_int64_t	tcpi_txbytes __attribute__((aligned(8)));
+									/* total bytes sent */
+	u_int64_t	tcpi_txretransmitbytes __attribute__((aligned(8)));
+									/* total bytes retransmitted */
+	u_int64_t	tcpi_txunacked __attribute__((aligned(8)));
+									/* current number of bytes not acknowledged */
+	u_int64_t	tcpi_rxpackets __attribute__((aligned(8)));	/* total packets received */
+	u_int64_t	tcpi_rxbytes __attribute__((aligned(8)));
+									/* total bytes received */
+	u_int64_t	tcpi_rxduplicatebytes __attribute__((aligned(8)));
+									/* total duplicate bytes received */
+	u_int64_t	tcpi_rxoutoforderbytes __attribute__((aligned(8)));
+									/* total out of order bytes received */
+	u_int64_t	tcpi_snd_bw __attribute__((aligned(8)));	/* measured send bandwidth in bits/sec */
+	u_int8_t	tcpi_synrexmits;	/* Number of syn retransmits before connect */
+	u_int8_t	tcpi_unused1;
+	u_int16_t	tcpi_unused2;
+	u_int64_t	tcpi_cell_rxpackets __attribute((aligned(8)));	/* packets received over cellular */
+	u_int64_t	tcpi_cell_rxbytes __attribute((aligned(8)));	/* bytes received over cellular */
+	u_int64_t	tcpi_cell_txpackets __attribute((aligned(8)));	/* packets transmitted over cellular */
+	u_int64_t	tcpi_cell_txbytes __attribute((aligned(8)));	/* bytes transmitted over cellular */
+	u_int64_t	tcpi_wifi_rxpackets __attribute((aligned(8)));	/* packets received over Wi-Fi */
+	u_int64_t	tcpi_wifi_rxbytes __attribute((aligned(8)));	/* bytes received over Wi-Fi */
+	u_int64_t	tcpi_wifi_txpackets __attribute((aligned(8)));	/* packets transmitted over Wi-Fi */
+	u_int64_t	tcpi_wifi_txbytes __attribute((aligned(8)));	/* bytes transmitted over Wi-Fi */
+};
+
+typedef struct conninfo_tcp {
+	pid_t			tcpci_peer_pid;
+	struct tcp_info		tcpci_tcp_info;
+} conninfo_tcp_t;
 
 struct tcp_measure_bw_burst {
 	u_int32_t	min_burst_size; /* Minimum number of packets to use */

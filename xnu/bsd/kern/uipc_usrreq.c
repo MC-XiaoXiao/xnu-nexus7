@@ -1954,6 +1954,11 @@ unp_internalize(struct mbuf *control, proc_t p)
 			proc_fdunlock(p);
 			return (EINVAL);
 		}
+		if (GFD_ISSET(tmpfp, GFD_SOCKET_IPC)) {
+			error = fd_guard_violation(p, fds[i], tmpfp, kGUARD_EXC_SOCKET_IPC);
+			proc_fdunlock(p);
+			return error;
+		}
 	}
 	rp = (struct fileglob **)(cm + 1);
 

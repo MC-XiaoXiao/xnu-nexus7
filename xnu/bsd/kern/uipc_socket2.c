@@ -89,6 +89,10 @@
 #include <net/route.h>
 #include <netinet/in.h>
 #include <netinet/in_pcb.h>
+#include <mptcp.h>
+#if MPTCP
+#include <netinet/mptcp_var.h>
+#endif
 #include <sys/kdebug.h>
 #include <libkern/OSAtomic.h>
 
@@ -203,7 +207,7 @@ soisconnected(struct socket *so)
 		wakeup((caddr_t)&so->so_timeo);
 		sorwakeup(so);
 		sowwakeup(so);
-		soevent(so, SO_FILT_HINT_LOCKED);
+		soevent(so, SO_FILT_HINT_LOCKED | SO_FILT_HINT_CONNECTED);
 	}
 }
 
@@ -212,7 +216,7 @@ soisdisconnecting(struct socket *so)
 {
 	so->so_state &= ~SS_ISCONNECTING;
 	so->so_state |= (SS_ISDISCONNECTING|SS_CANTRCVMORE|SS_CANTSENDMORE);
-	soevent(so, SO_FILT_HINT_LOCKED);
+	soevent(so, SO_FILT_HINT_LOCKED | SO_FILT_HINT_CANTRCVMORE | SO_FILT_HINT_CANTSENDMORE);
 	sflt_notify(so, sock_evt_disconnecting, NULL);
 	wakeup((caddr_t)&so->so_timeo);
 	sowwakeup(so);
@@ -224,7 +228,7 @@ soisdisconnected(struct socket *so)
 {
 	so->so_state &= ~(SS_ISCONNECTING|SS_ISCONNECTED|SS_ISDISCONNECTING);
 	so->so_state |= (SS_CANTRCVMORE|SS_CANTSENDMORE|SS_ISDISCONNECTED);
-	soevent(so, SO_FILT_HINT_LOCKED);
+	soevent(so, SO_FILT_HINT_LOCKED | SO_FILT_HINT_DISCONNECTED);
 	sflt_notify(so, sock_evt_disconnected, NULL);
 	wakeup((caddr_t)&so->so_timeo);
 	sowwakeup(so);
@@ -240,7 +244,7 @@ sodisconnectwakeup(struct socket *so)
 {
 	so->so_state &= ~(SS_ISCONNECTING|SS_ISCONNECTED|SS_ISDISCONNECTING);
 	so->so_state |= (SS_CANTRCVMORE|SS_CANTSENDMORE|SS_ISDISCONNECTED);
-	soevent(so, SO_FILT_HINT_LOCKED);
+	soevent(so, SO_FILT_HINT_LOCKED | SO_FILT_HINT_DISCONNECTED);
 	wakeup((caddr_t)&so->so_timeo);
 	sowwakeup(so);
 	sorwakeup(so);
@@ -311,6 +315,12 @@ sonewconn_internal(struct socket *head, int connstatus)
 	so->so_cred = head->so_cred;
 	so->last_pid = head->last_pid;
 	so->last_upid = head->last_upid;
+	memcpy(so->last_uuid, head->last_uuid, sizeof (so->last_uuid));
+	if (head->so_flags & SOF_DELEGATED) {
+		so->e_upid = head->e_upid;
+		so->e_pid = head->e_pid;
+		memcpy(so->e_uuid, head->e_uuid, sizeof (so->e_uuid));
+	}
 	/* inherit socket options stored in so_flags */
 	so->so_flags = head->so_flags & (SOF_NOSIGPIPE |
 					 SOF_NOADDRAVAIL |
@@ -321,7 +331,7 @@ sonewconn_internal(struct socket *head, int connstatus)
 					 SOF_NODEFUNCT |
 					 SOF_PRIVILEGED_TRAFFIC_CLASS|
 					 SOF_NOTSENT_LOWAT |
-					 SOF_USELRO);
+					 SOF_USELRO | SOF_DELEGATED);
 	so->so_usecount = 1;
 	so->next_lock_lr = 0;
 	so->next_unlock_lr = 0;
@@ -436,7 +446,7 @@ void
 socantsendmore(struct socket *so)
 {
 	so->so_state |= SS_CANTSENDMORE;
-	soevent(so, SO_FILT_HINT_LOCKED);
+	soevent(so, SO_FILT_HINT_LOCKED | SO_FILT_HINT_CANTSENDMORE);
 	sflt_notify(so, sock_evt_cantsendmore, NULL);
 	sowwakeup(so);
 }
@@ -445,7 +455,7 @@ void
 socantrcvmore(struct socket *so)
 {
 	so->so_state |= SS_CANTRCVMORE;
-	soevent(so, SO_FILT_HINT_LOCKED);
+	soevent(so, SO_FILT_HINT_LOCKED | SO_FILT_HINT_CANTRCVMORE);
 	sflt_notify(so, sock_evt_cantrecvmore, NULL);
 	sorwakeup(so);
 }
@@ -590,15 +600,24 @@ sowakeup(struct socket *so, struct sockbuf *sb)
 	}
 	if (sb->sb_flags & SB_UPCALL) {
 		void (*so_upcall)(struct socket *, caddr_t, int);
+		void (*sb_upcall)(struct socket *, void *, int);
 		caddr_t so_upcallarg;
 
+		sb_upcall = sb->sb_upcall;
 		so_upcall = so->so_upcall;
-		so_upcallarg = so->so_upcallarg;
+		so_upcallarg = sb->sb_upcallarg;
+		if (sb_upcall == NULL)
+			so_upcallarg = so->so_upcallarg;
+		if (sb_upcall == NULL && so_upcall == NULL)
+			return;
 		/* Let close know that we're about to do an upcall */
 		so->so_upcallusecount++;
 
 		socket_unlock(so, 0);
-		(*so_upcall)(so, so_upcallarg, M_DONTWAIT);
+		if (sb_upcall != NULL)
+			(*sb_upcall)(so, so_upcallarg, M_DONTWAIT);
+		else
+			(*so_upcall)(so, so_upcallarg, M_DONTWAIT);
 		socket_lock(so, 0);
 
 		so->so_upcallusecount--;
@@ -1237,7 +1256,7 @@ sbappendcontrol(struct sockbuf *sb, struct mbuf	*m0, struct mbuf *control,
 static inline void
 sbcompress(struct sockbuf *sb, struct mbuf *m, struct mbuf *n)
 {
-	int eor = 0;
+	int eor = 0, compress = (!(sb->sb_flags & SB_NOCOMPRESS));
 	struct mbuf *o;
 
 	if (m == NULL) {
@@ -1248,16 +1267,16 @@ sbcompress(struct sockbuf *sb, struct mbuf *m, struct mbuf *n)
 		goto done;
 	}
 
-	while (m) {
+	while (m != NULL) {
 		eor |= m->m_flags & M_EOR;
-		if (m->m_len == 0 && (eor == 0 ||
+		if (compress && m->m_len == 0 && (eor == 0 ||
 		    (((o = m->m_next) || (o = n)) && o->m_type == m->m_type))) {
 			if (sb->sb_lastrecord == m)
 				sb->sb_lastrecord = m->m_next;
 			m = m_free(m);
 			continue;
 		}
-		if (n && (n->m_flags & M_EOR) == 0 &&
+		if (compress && n != NULL && (n->m_flags & M_EOR) == 0 &&
 #ifndef __APPLE__
 		    M_WRITABLE(n) &&
 #endif
@@ -1269,13 +1288,14 @@ sbcompress(struct sockbuf *sb, struct mbuf *m, struct mbuf *n)
 			n->m_len += m->m_len;
 			sb->sb_cc += m->m_len;
 			if (m->m_type != MT_DATA && m->m_type != MT_HEADER &&
-				m->m_type != MT_OOBDATA)
-				/* XXX: Probably don't need.*/
+			    m->m_type != MT_OOBDATA) {
+				/* XXX: Probably don't need */
 				sb->sb_ctl += m->m_len;
+			}
 			m = m_free(m);
 			continue;
 		}
-		if (n)
+		if (n != NULL)
 			n->m_next = m;
 		else
 			sb->sb_mb = m;
@@ -1284,10 +1304,10 @@ sbcompress(struct sockbuf *sb, struct mbuf *m, struct mbuf *n)
 		n = m;
 		m->m_flags &= ~M_EOR;
 		m = m->m_next;
-		n->m_next = 0;
+		n->m_next = NULL;
 	}
-	if (eor) {
-		if (n)
+	if (eor != 0) {
+		if (n != NULL)
 			n->m_flags |= eor;
 		else
 			printf("semi-panic: sbcompress\n");
@@ -1354,6 +1374,16 @@ sbdrop(struct sockbuf *sb, int len)
 	KERNEL_DEBUG((DBG_FNC_SBDROP | DBG_FUNC_START), sb, len, 0, 0, 0);
 
 	next = (m = sb->sb_mb) ? m->m_nextpkt : 0;
+#if MPTCP
+	if ((m != NULL) && (len > 0) &&
+	    (!(sb->sb_flags & SB_RECV)) &&
+	    ((sb->sb_so->so_flags & SOF_MP_SUBFLOW) ||
+	    ((SOCK_CHECK_DOM(sb->sb_so, PF_MULTIPATH)) &&
+	    (SOCK_CHECK_PROTO(sb->sb_so, IPPROTO_TCP))))) {
+		mptcp_preproc_sbdrop(m, (unsigned int)len);
+	}
+#endif /* MPTCP */
+
 	free_list = last = m;
 	ml = (struct mbuf *)0;
 
@@ -1856,6 +1886,8 @@ soevent(struct socket *so, long hint)
 {
 	if (so->so_flags & SOF_KNOTE)
 		KNOTE(&so->so_klist, hint);
+
+	soevupcall(so, hint);
 }
 
 #endif /* __APPLE__ */
@@ -2058,3 +2090,137 @@ SYSCTL_NODE(_kern_ipc, OID_AUTO, io_policy, CTLFLAG_RW, 0, "network IO policy");
 SYSCTL_PROC(_kern_ipc_io_policy, OID_AUTO, throttled,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &net_io_policy_throttled, 0,
     sysctl_io_policy_throttled, "I", "");
+
+
+int
+pru_connectx_notsupp(struct socket *so, struct sockaddr_list **src_sl,
+    struct sockaddr_list **dst_sl, struct proc *p, uint32_t ifscope,
+    associd_t aid, connid_t *pcid, uint32_t flags, void *arg,
+    uint32_t arglen)
+{
+#pragma unused(so, src_sl, dst_sl, p, ifscope, aid, pcid, flags, arg, arglen)
+	return (EOPNOTSUPP);
+}
+
+int
+pru_disconnectx_notsupp(struct socket *so, associd_t aid, connid_t cid)
+{
+#pragma unused(so, aid, cid)
+	return (EOPNOTSUPP);
+}
+
+int
+pru_peeloff_notsupp(struct socket *so, associd_t aid, struct socket **psop)
+{
+#pragma unused(so, aid, psop)
+	return (EOPNOTSUPP);
+}
+
+int
+pru_socheckopt_null(struct socket *so, struct sockopt *sopt)
+{
+#pragma unused(so, sopt)
+	/*
+	 * Allow all options for set/get by default.
+	 */
+	return (0);
+}
+
+void
+pru_sanitize(struct pr_usrreqs *pru)
+{
+#define	DEFAULT(foo, bar)	if ((foo) == NULL) (foo) = (bar)
+	DEFAULT(pru->pru_abort, pru_abort_notsupp);
+	DEFAULT(pru->pru_accept, pru_accept_notsupp);
+	DEFAULT(pru->pru_attach, pru_attach_notsupp);
+	DEFAULT(pru->pru_bind, pru_bind_notsupp);
+	DEFAULT(pru->pru_connect, pru_connect_notsupp);
+	DEFAULT(pru->pru_connect2, pru_connect2_notsupp);
+	DEFAULT(pru->pru_connectx, pru_connectx_notsupp);
+	DEFAULT(pru->pru_control, pru_control_notsupp);
+	DEFAULT(pru->pru_detach, pru_detach_notsupp);
+	DEFAULT(pru->pru_disconnect, pru_disconnect_notsupp);
+	DEFAULT(pru->pru_disconnectx, pru_disconnectx_notsupp);
+	DEFAULT(pru->pru_listen, pru_listen_notsupp);
+	DEFAULT(pru->pru_peeloff, pru_peeloff_notsupp);
+	DEFAULT(pru->pru_peeraddr, pru_peeraddr_notsupp);
+	DEFAULT(pru->pru_rcvd, pru_rcvd_notsupp);
+	DEFAULT(pru->pru_rcvoob, pru_rcvoob_notsupp);
+	DEFAULT(pru->pru_send, pru_send_notsupp);
+	DEFAULT(pru->pru_sense, pru_sense_null);
+	DEFAULT(pru->pru_shutdown, pru_shutdown_notsupp);
+	DEFAULT(pru->pru_sockaddr, pru_sockaddr_notsupp);
+	DEFAULT(pru->pru_sopoll, pru_sopoll_notsupp);
+	DEFAULT(pru->pru_soreceive, pru_soreceive_notsupp);
+	DEFAULT(pru->pru_sosend, pru_sosend_notsupp);
+	DEFAULT(pru->pru_socheckopt, pru_socheckopt_null);
+#undef DEFAULT
+}
+
+void
+soevupcall(struct socket *so, u_int32_t hint)
+{
+	void (*event)(struct socket *, void *, uint32_t) = so->so_event;
+	void *arg = so->so_eventarg;
+
+	hint &= so->so_eventmask;
+	if (event == NULL || hint == 0)
+		return;
+
+	so->so_upcallusecount++;
+	socket_unlock(so, 0);
+	event(so, arg, hint);
+	socket_lock(so, 0);
+	so->so_upcallusecount--;
+	if ((so->so_flags & SOF_CLOSEWAIT) && so->so_upcallusecount == 0)
+		wakeup((caddr_t)&so->so_upcall);
+}
+
+#if MPTCP
+int
+sbappendmptcpstream_rcv(struct sockbuf *sb, struct mbuf *m)
+{
+	struct socket *so = sb->sb_so;
+
+	VERIFY(m == NULL || (m->m_flags & M_PKTHDR));
+	/* SB_NOCOMPRESS must be set prevent loss of M_PKTHDR data */
+	VERIFY((sb->sb_flags & (SB_RECV|SB_NOCOMPRESS)) ==
+	    (SB_RECV|SB_NOCOMPRESS));
+
+	if (m == NULL || m_pktlen(m) == 0 || (sb->sb_flags & SB_DROP) ||
+	    (so->so_state & SS_CANTRCVMORE)) {
+		if (m != NULL)
+			m_freem(m);
+		return (0);
+	}
+	/* the socket is not closed, so SOF_MP_SUBFLOW must be set */
+	VERIFY(so->so_flags & SOF_MP_SUBFLOW);
+
+	if (m->m_nextpkt != NULL || (sb->sb_mb != sb->sb_lastrecord)) {
+		panic("%s: nexpkt %p || mb %p != lastrecord %p\n", __func__,
+		    m->m_nextpkt, sb->sb_mb, sb->sb_lastrecord);
+		/* NOTREACHED */
+	}
+
+	SBLASTMBUFCHK(sb, __func__);
+
+	mptcp_adj_rmap(so, m);
+
+	/* No filter support (SB_RECV) on mptcp subflow sockets */
+
+	sbcompress(sb, m, sb->sb_mbtail);
+	sb->sb_lastrecord = sb->sb_mb;
+	SBLASTRECORDCHK(sb, __func__);
+	return (1);
+}
+#endif
+
+int
+sbappendstream_rcv(struct socket *so, struct mbuf *m)
+{
+#if MPTCP
+	if (so->so_flags & SOF_MPTCP_TRUE)
+		return (sbappendmptcpstream_rcv(&so->so_rcv, m));
+#endif
+	return (sbappendstream(&so->so_rcv, m));
+}

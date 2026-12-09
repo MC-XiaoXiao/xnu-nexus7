@@ -69,6 +69,7 @@
 #include <sys/malloc.h>
 #include <sys/proc.h>
 #include <sys/socket.h>
+#include <sys/protosw.h>
 #include <sys/kernel.h>
 #include <sys/sysctl.h>
 #include <sys/kern_event.h>
@@ -107,6 +108,16 @@ static void in_len2mask(struct in_addr *, int);
 static int in_lifaddr_ioctl(struct socket *, u_long, struct if_laddrreq *,
     struct ifnet *, struct proc *);
 static int in_setrouter(struct ifnet *, int);
+
+static int inctl_associd(struct socket *, u_long, caddr_t);
+static int inctl_connid(struct socket *, u_long, caddr_t);
+static int inctl_conninfo(struct socket *, u_long, caddr_t);
+static int in_getassocids(struct socket *, uint32_t *, user_addr_t);
+static int in_getconnids(struct socket *, associd_t, uint32_t *, user_addr_t);
+static int in_getconninfo(struct socket *, connid_t, uint32_t *,
+    uint32_t *, int32_t *, user_addr_t, socklen_t *, user_addr_t,
+    socklen_t *, uint32_t *, user_addr_t, uint32_t *);
+
 
 static void	in_socktrim(struct sockaddr_in *);
 static int	in_ifinit(struct ifnet *,
@@ -367,6 +378,119 @@ in_domifattach(struct ifnet *ifp)
  *	dlil_unplumb_protocol:???
  */
 /* ARGSUSED */
+static __attribute__((noinline)) int
+inctl_associd(struct socket *so, u_long cmd, caddr_t data)
+{
+	int error = 0;
+	union {
+		struct so_aidreq32 a32;
+		struct so_aidreq64 a64;
+	} u;
+
+	VERIFY(so != NULL);
+
+	switch (cmd) {
+	case SIOCGASSOCIDS32:		/* struct so_aidreq32 */
+		bcopy(data, &u.a32, sizeof (u.a32));
+		error = in_getassocids(so, &u.a32.sar_cnt, u.a32.sar_aidp);
+		if (error == 0)
+			bcopy(&u.a32, data, sizeof (u.a32));
+		break;
+
+	case SIOCGASSOCIDS64:		/* struct so_aidreq64 */
+		bcopy(data, &u.a64, sizeof (u.a64));
+		error = in_getassocids(so, &u.a64.sar_cnt, u.a64.sar_aidp);
+		if (error == 0)
+			bcopy(&u.a64, data, sizeof (u.a64));
+		break;
+
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	return (error);
+}
+
+static __attribute__((noinline)) int
+inctl_connid(struct socket *so, u_long cmd, caddr_t data)
+{
+	int error = 0;
+	union {
+		struct so_cidreq32 c32;
+		struct so_cidreq64 c64;
+	} u;
+
+	VERIFY(so != NULL);
+
+	switch (cmd) {
+	case SIOCGCONNIDS32:		/* struct so_cidreq32 */
+		bcopy(data, &u.c32, sizeof (u.c32));
+		error = in_getconnids(so, u.c32.scr_aid, &u.c32.scr_cnt,
+		    u.c32.scr_cidp);
+		if (error == 0)
+			bcopy(&u.c32, data, sizeof (u.c32));
+		break;
+
+	case SIOCGCONNIDS64:		/* struct so_cidreq64 */
+		bcopy(data, &u.c64, sizeof (u.c64));
+		error = in_getconnids(so, u.c64.scr_aid, &u.c64.scr_cnt,
+		    u.c64.scr_cidp);
+		if (error == 0)
+			bcopy(&u.c64, data, sizeof (u.c64));
+		break;
+
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	return (error);
+}
+
+static __attribute__((noinline)) int
+inctl_conninfo(struct socket *so, u_long cmd, caddr_t data)
+{
+	int error = 0;
+	union {
+		struct so_cinforeq32 ci32;
+		struct so_cinforeq64 ci64;
+	} u;
+
+	VERIFY(so != NULL);
+
+	switch (cmd) {
+	case SIOCGCONNINFO32:		/* struct so_cinforeq32 */
+		bcopy(data, &u.ci32, sizeof (u.ci32));
+		error = in_getconninfo(so, u.ci32.scir_cid, &u.ci32.scir_flags,
+		    &u.ci32.scir_ifindex, &u.ci32.scir_error, u.ci32.scir_src,
+		    &u.ci32.scir_src_len, u.ci32.scir_dst, &u.ci32.scir_dst_len,
+		    &u.ci32.scir_aux_type, u.ci32.scir_aux_data,
+		    &u.ci32.scir_aux_len);
+		if (error == 0)
+			bcopy(&u.ci32, data, sizeof (u.ci32));
+		break;
+
+	case SIOCGCONNINFO64:		/* struct so_cinforeq64 */
+		bcopy(data, &u.ci64, sizeof (u.ci64));
+		error = in_getconninfo(so, u.ci64.scir_cid, &u.ci64.scir_flags,
+		    &u.ci64.scir_ifindex, &u.ci64.scir_error, u.ci64.scir_src,
+		    &u.ci64.scir_src_len, u.ci64.scir_dst, &u.ci64.scir_dst_len,
+		    &u.ci64.scir_aux_type, u.ci64.scir_aux_data,
+		    &u.ci64.scir_aux_len);
+		if (error == 0)
+			bcopy(&u.ci64, data, sizeof (u.ci64));
+		break;
+
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	return (error);
+}
+
+
 int
 in_control(struct socket *so, u_long cmd, caddr_t data, struct ifnet *ifp,
     struct proc *p)
@@ -383,6 +507,18 @@ in_control(struct socket *so, u_long cmd, caddr_t data, struct ifnet *ifp,
 	bzero(&ev_msg, sizeof (struct kev_msg));
 
 	switch (cmd) {
+	case SIOCGASSOCIDS32:
+	case SIOCGASSOCIDS64:
+		return (inctl_associd(so, cmd, data));
+
+	case SIOCGCONNIDS32:
+	case SIOCGCONNIDS64:
+		return (inctl_connid(so, cmd, data));
+
+	case SIOCGCONNINFO32:
+	case SIOCGCONNINFO64:
+		return (inctl_conninfo(so, cmd, data));
+
 	case SIOCALIFADDR:		/* struct if_laddrreq */
 	case SIOCDLIFADDR:		/* struct if_laddrreq */
 		if ((error = proc_suser(p)) != 0)
@@ -2036,4 +2172,264 @@ in_ifaddr_trace(struct ifaddr *ifa, int refhold)
 
 	idx = atomic_add_16_ov(cnt, 1) % INIFA_TRACE_HIST_SIZE;
 	ctrace_record(&tr[idx]);
+}
+
+
+/*
+ * Select endpoint address(es).  For now just take the first matching
+ * address and discard the rest, if present.
+ */
+int
+in_selectaddrs(int af, struct sockaddr_list **src_sl,
+    struct sockaddr_entry **src_se, struct sockaddr_list **dst_sl,
+    struct sockaddr_entry **dst_se)
+{
+	struct sockaddr_entry *se, *next;
+	int error = 0;
+
+	VERIFY(src_sl != NULL && dst_sl != NULL && *dst_sl != NULL);
+	VERIFY(src_se != NULL && dst_se != NULL);
+
+	*src_se = *dst_se = NULL;
+
+	/* pick a source address, if available */
+	if (*src_sl != NULL) {
+		TAILQ_FOREACH(se, &(*src_sl)->sl_head, se_link) {
+			VERIFY(se->se_addr != NULL);
+			/*
+			 * Take the first source address, or the first
+			 * one with matching address family.
+			 */
+			if (af == AF_UNSPEC || se->se_addr->sa_family == af) {
+				sockaddrlist_remove(*src_sl, se);
+				*src_se = se;
+				break;
+			}
+		}
+		/* get rid of the rest */
+		TAILQ_FOREACH_SAFE(se, &(*src_sl)->sl_head, se_link, next) {
+			sockaddrlist_remove(*src_sl, se);
+			sockaddrentry_free(se);
+		}
+		if (*src_se != NULL) {
+			/* insert the first src address back in */
+			sockaddrlist_insert(*src_sl, *src_se);
+			VERIFY((*src_sl)->sl_cnt == 1);
+			/* destination address must be of this family */
+			af = (*src_se)->se_addr->sa_family;
+		} else {
+			/* no usable source address with matching family */
+			VERIFY(af != AF_UNSPEC);
+			error = EAFNOSUPPORT;
+			goto out;
+		}
+	}
+	/* pick a (matching) destination address */
+	TAILQ_FOREACH(se, &(*dst_sl)->sl_head, se_link) {
+		VERIFY(se->se_addr != NULL);
+		/*
+		 * Take the first destination address; if source is specified,
+		 * find one which uses the same address family.
+		 */
+		if (af == AF_UNSPEC || se->se_addr->sa_family == af) {
+			sockaddrlist_remove(*dst_sl, se);
+			*dst_se = se;
+			break;
+		}
+	}
+	/* get rid of the rest */
+	TAILQ_FOREACH_SAFE(se, &(*dst_sl)->sl_head, se_link, next) {
+		sockaddrlist_remove(*dst_sl, se);
+		sockaddrentry_free(se);
+	}
+	if (*dst_se != NULL) {
+		/* insert the first dst address back in */
+		sockaddrlist_insert(*dst_sl, *dst_se);
+		VERIFY((*dst_sl)->sl_cnt == 1);
+	} else {
+		/* source and destination address families don't match */
+		error = EAFNOSUPPORT;
+		goto out;
+	}
+
+	af = (*dst_se)->se_addr->sa_family;
+	VERIFY(*src_se == NULL || (*src_se)->se_addr->sa_family == af);
+
+	/* verify address length */
+	switch (af) {
+	case AF_INET:
+		if ((*dst_se)->se_addr->sa_len !=
+		    sizeof (struct sockaddr_in)) {
+			error = EAFNOSUPPORT;
+			goto out;
+		}
+		break;
+#if INET6
+	case AF_INET6:
+		if ((*dst_se)->se_addr->sa_len !=
+		    sizeof (struct sockaddr_in6)) {
+			error = EAFNOSUPPORT;
+			goto out;
+		}
+		break;
+#endif /* INET6 */
+	default:
+		error = EAFNOSUPPORT;
+		goto out;
+	}
+
+	/* if source address is specified, length must match destination */
+	if (*src_se != NULL && (*src_se)->se_addr->sa_len !=
+	    (*dst_se)->se_addr->sa_len) {
+		error = EAFNOSUPPORT;
+		goto out;
+	}
+out:
+	return (error);
+}
+
+/* Connection queries share the existing protocol control entry point. */
+static int
+in_getassocids(struct socket *so, uint32_t *cnt, user_addr_t aidp)
+{
+	struct inpcb *inp = sotoinpcb(so);
+	associd_t aid;
+
+	if (inp == NULL || inp->inp_state == INPCB_STATE_DEAD)
+		return (EINVAL);
+
+	/* INPCB has no concept of association */
+	aid = ASSOCID_ANY;
+	*cnt = 0;
+
+	/* just asking how many there are? */
+	if (aidp == USER_ADDR_NULL)
+		return (0);
+
+	return (copyout(&aid, aidp, sizeof (aid)));
+}
+
+static int
+in_getconnids(struct socket *so, associd_t aid, uint32_t *cnt,
+    user_addr_t cidp)
+{
+	struct inpcb *inp = sotoinpcb(so);
+	connid_t cid;
+
+	if (inp == NULL || inp->inp_state == INPCB_STATE_DEAD)
+		return (EINVAL);
+
+	if (aid != ASSOCID_ANY && aid != ASSOCID_ALL)
+		return (EINVAL);
+
+	/* if connected, return 1 connection count */
+	*cnt = ((so->so_state & SS_ISCONNECTED) ? 1 : 0);
+
+	/* just asking how many there are? */
+	if (cidp == USER_ADDR_NULL)
+		return (0);
+
+	/* if INPCB is connected, assign it connid 1 */
+	cid = ((*cnt != 0) ? 1 : CONNID_ANY);
+
+	return (copyout(&cid, cidp, sizeof (cid)));
+}
+
+static int
+in_getconninfo(struct socket *so, connid_t cid, uint32_t *flags,
+    uint32_t *ifindex, int32_t *soerror, user_addr_t src, socklen_t *src_len,
+    user_addr_t dst, socklen_t *dst_len, uint32_t *aux_type,
+    user_addr_t aux_data, uint32_t *aux_len)
+{
+#pragma unused(aux_data)
+	struct inpcb *inp = sotoinpcb(so);
+	struct sockaddr_in sin;
+	struct ifnet *ifp = NULL;
+	int error = 0;
+	u_int32_t copy_len = 0;
+
+	/*
+	 * Don't test for INPCB_STATE_DEAD since this may be called
+	 * after SOF_PCBCLEARING is set, e.g. after tcp_close().
+	 */
+	if (inp == NULL) {
+		error = EINVAL;
+		goto out;
+	}
+
+	if (cid != CONNID_ANY && cid != CONNID_ALL && cid != 1) {
+		error = EINVAL;
+		goto out;
+	}
+
+	ifp = inp->inp_last_outifp;
+	*ifindex = ((ifp != NULL) ? ifp->if_index : 0);
+	*soerror = so->so_error;
+	*flags = 0;
+	if (so->so_state & SS_ISCONNECTED)
+		*flags |= (CIF_CONNECTED | CIF_PREFERRED);
+	if (inp->inp_flags & INP_BOUND_IF)
+		*flags |= CIF_BOUND_IF;
+	if (!(inp->inp_flags & INP_INADDR_ANY))
+		*flags |= CIF_BOUND_IP;
+	if (!(inp->inp_flags & INP_ANONPORT))
+		*flags |= CIF_BOUND_PORT;
+
+	bzero(&sin, sizeof (sin));
+	sin.sin_len = sizeof (sin);
+	sin.sin_family = AF_INET;
+
+	/* source address and port */
+	sin.sin_port = inp->inp_lport;
+	sin.sin_addr.s_addr = inp->inp_laddr.s_addr;
+	if (*src_len == 0) {
+		*src_len = sin.sin_len;
+	} else {
+		if (src != USER_ADDR_NULL) {
+			copy_len = min(*src_len, sizeof (sin));
+			error = copyout(&sin, src, copy_len);
+			if (error != 0)
+				goto out;
+			*src_len = copy_len;
+		}
+	}
+
+	/* destination address and port */
+	sin.sin_port = inp->inp_fport;
+	sin.sin_addr.s_addr = inp->inp_faddr.s_addr;
+	if (*dst_len == 0) {
+		*dst_len = sin.sin_len;
+	} else {
+		if (dst != USER_ADDR_NULL) {
+			copy_len = min(*dst_len, sizeof (sin));
+			error = copyout(&sin, dst, copy_len);
+			if (error != 0)
+				goto out;
+			*dst_len = copy_len;
+		}
+	}
+
+	*aux_type = 0;
+	*aux_len = 0;
+	if (so->so_proto->pr_protocol == IPPROTO_TCP) {
+		struct conninfo_tcp tcp_ci;
+
+		*aux_type = CIAUX_TCP;
+		if (*aux_len == 0) {
+			*aux_len = sizeof (tcp_ci);
+		} else {
+			if (aux_data != USER_ADDR_NULL) {
+				copy_len = min(*aux_len, sizeof (tcp_ci));
+				bzero(&tcp_ci, sizeof (tcp_ci));
+				tcp_getconninfo(so, &tcp_ci);
+				error = copyout(&tcp_ci, aux_data, copy_len);
+				if (error != 0)
+					goto out;
+				*aux_len = copy_len;
+			}
+		}
+	}
+
+out:
+	return (error);
 }

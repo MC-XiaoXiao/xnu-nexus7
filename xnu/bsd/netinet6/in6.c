@@ -123,6 +123,8 @@
 #include <net/kpi_protocol.h>
 
 #include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netinet/tcp_var.h>
 #include <netinet/in_var.h>
 #include <netinet/if_ether.h>
 #include <netinet/in_systm.h>
@@ -170,6 +172,16 @@ const struct in6_addr in6mask128 = IN6MASK128;
 
 const struct sockaddr_in6 sa6_any = {sizeof(sa6_any), AF_INET6,
 				     0, 0, IN6ADDR_ANY_INIT, 0};
+
+static int in6ctl_associd(struct socket *, u_long, caddr_t);
+static int in6ctl_connid(struct socket *, u_long, caddr_t);
+static int in6ctl_conninfo(struct socket *, u_long, caddr_t);
+static int in6_getassocids(struct socket *, uint32_t *, user_addr_t);
+static int in6_getconnids(struct socket *, associd_t, uint32_t *, user_addr_t);
+static int in6_getconninfo(struct socket *, connid_t, uint32_t *,
+    uint32_t *, int32_t *, user_addr_t, socklen_t *, user_addr_t,
+    socklen_t *, uint32_t *, user_addr_t, uint32_t *);
+
 
 static int in6_lifaddr_ioctl(struct socket *, u_long, struct if_laddrreq *,
 	struct ifnet *, struct proc *);
@@ -504,6 +516,125 @@ in6_aliasreq_to_native(void *data, int data_is_64, struct in6_aliasreq *dst)
 
 #define ifa2ia6(ifa)	((struct in6_ifaddr *)(void *)(ifa))
 
+static __attribute__((noinline)) int
+in6ctl_associd(struct socket *so, u_long cmd, caddr_t data)
+{
+	int error = 0;
+	union {
+		struct so_aidreq32 a32;
+		struct so_aidreq64 a64;
+	} u;
+
+	VERIFY(so != NULL);
+
+	switch (cmd) {
+	case SIOCGASSOCIDS32: {		/* struct so_aidreq32 */
+		bcopy(data, &u.a32, sizeof (u.a32));
+		error = in6_getassocids(so, &u.a32.sar_cnt, u.a32.sar_aidp);
+		if (error == 0)
+			bcopy(&u.a32, data, sizeof (u.a32));
+		break;
+	}
+
+	case SIOCGASSOCIDS64: {		/* struct so_aidreq64 */
+		bcopy(data, &u.a64, sizeof (u.a64));
+		error = in6_getassocids(so, &u.a64.sar_cnt, u.a64.sar_aidp);
+		if (error == 0)
+			bcopy(&u.a64, data, sizeof (u.a64));
+		break;
+	}
+
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	return (error);
+}
+
+static __attribute__((noinline)) int
+in6ctl_connid(struct socket *so, u_long cmd, caddr_t data)
+{
+	int error = 0;
+	union {
+		struct so_cidreq32 c32;
+		struct so_cidreq64 c64;
+	} u;
+
+	VERIFY(so != NULL);
+
+	switch (cmd) {
+	case SIOCGCONNIDS32: {		/* struct so_cidreq32 */
+		bcopy(data, &u.c32, sizeof (u.c32));
+		error = in6_getconnids(so, u.c32.scr_aid, &u.c32.scr_cnt,
+		    u.c32.scr_cidp);
+		if (error == 0)
+			bcopy(&u.c32, data, sizeof (u.c32));
+		break;
+	}
+
+	case SIOCGCONNIDS64: {		/* struct so_cidreq64 */
+		bcopy(data, &u.c64, sizeof (u.c64));
+		error = in6_getconnids(so, u.c64.scr_aid, &u.c64.scr_cnt,
+		    u.c64.scr_cidp);
+		if (error == 0)
+			bcopy(&u.c64, data, sizeof (u.c64));
+		break;
+	}
+
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	return (error);
+}
+
+static __attribute__((noinline)) int
+in6ctl_conninfo(struct socket *so, u_long cmd, caddr_t data)
+{
+	int error = 0;
+	union {
+		struct so_cinforeq32 ci32;
+		struct so_cinforeq64 ci64;
+	} u;
+
+	VERIFY(so != NULL);
+
+	switch (cmd) {
+	case SIOCGCONNINFO32: {		/* struct so_cinforeq32 */
+		bcopy(data, &u.ci32, sizeof (u.ci32));
+		error = in6_getconninfo(so, u.ci32.scir_cid, &u.ci32.scir_flags,
+		    &u.ci32.scir_ifindex, &u.ci32.scir_error, u.ci32.scir_src,
+		    &u.ci32.scir_src_len, u.ci32.scir_dst, &u.ci32.scir_dst_len,
+		    &u.ci32.scir_aux_type, u.ci32.scir_aux_data,
+		    &u.ci32.scir_aux_len);
+		if (error == 0)
+			bcopy(&u.ci32, data, sizeof (u.ci32));
+		break;
+	}
+
+	case SIOCGCONNINFO64: {		/* struct so_cinforeq64 */
+		bcopy(data, &u.ci64, sizeof (u.ci64));
+		error = in6_getconninfo(so, u.ci64.scir_cid, &u.ci64.scir_flags,
+		    &u.ci64.scir_ifindex, &u.ci64.scir_error, u.ci64.scir_src,
+		    &u.ci64.scir_src_len, u.ci64.scir_dst, &u.ci64.scir_dst_len,
+		    &u.ci64.scir_aux_type, u.ci64.scir_aux_data,
+		    &u.ci64.scir_aux_len);
+		if (error == 0)
+			bcopy(&u.ci64, data, sizeof (u.ci64));
+		break;
+	}
+
+	default:
+		VERIFY(0);
+		/* NOTREACHED */
+	}
+
+	return (error);
+}
+
+
 int
 in6_control(struct socket *so, u_long cmd, caddr_t data, struct ifnet *ifp,
     struct proc *p)
@@ -520,6 +651,18 @@ in6_control(struct socket *so, u_long cmd, caddr_t data, struct ifnet *ifp,
 
 	privileged = (proc_suser(p) == 0);
 	switch (cmd) {
+	case SIOCGASSOCIDS32:
+	case SIOCGASSOCIDS64:
+		return (in6ctl_associd(so, cmd, data));
+
+	case SIOCGCONNIDS32:
+	case SIOCGCONNIDS64:
+		return (in6ctl_connid(so, cmd, data));
+
+	case SIOCGCONNINFO32:
+	case SIOCGCONNINFO64:
+		return (in6ctl_conninfo(so, cmd, data));
+
 #if MROUTING
 	case SIOCGETSGCNT_IN6:		/* struct sioc_sg_req6 */
 	case SIOCGETMIFCNT_IN6_32:	/* struct sioc_mif_req6_32 */
@@ -3869,3 +4012,149 @@ in6_ifaddr_set_dadprogress(struct in6_ifaddr *ia)
 	ia->ia6_flags |= flags;
 }
 
+
+/* Connection queries share the existing protocol control entry point. */
+static int
+in6_getassocids(struct socket *so, uint32_t *cnt, user_addr_t aidp)
+{
+	struct in6pcb *in6p = sotoin6pcb(so);
+	associd_t aid;
+
+	if (in6p == NULL || in6p->inp_state == INPCB_STATE_DEAD)
+		return (EINVAL);
+
+	/* IN6PCB has no concept of association */
+	aid = ASSOCID_ANY;
+	*cnt = 0;
+
+	/* just asking how many there are? */
+	if (aidp == USER_ADDR_NULL)
+		return (0);
+
+	return (copyout(&aid, aidp, sizeof (aid)));
+}
+
+static int
+in6_getconnids(struct socket *so, associd_t aid, uint32_t *cnt,
+    user_addr_t cidp)
+{
+	struct in6pcb *in6p = sotoin6pcb(so);
+	connid_t cid;
+
+	if (in6p == NULL || in6p->inp_state == INPCB_STATE_DEAD)
+		return (EINVAL);
+
+	if (aid != ASSOCID_ANY && aid != ASSOCID_ALL)
+		return (EINVAL);
+
+	/* if connected, return 1 connection count */
+	*cnt = ((so->so_state & SS_ISCONNECTED) ? 1 : 0);
+
+	/* just asking how many there are? */
+	if (cidp == USER_ADDR_NULL)
+		return (0);
+
+	/* if IN6PCB is connected, assign it connid 1 */
+	cid = ((*cnt != 0) ? 1 : CONNID_ANY);
+
+	return (copyout(&cid, cidp, sizeof (cid)));
+}
+
+static int
+in6_getconninfo(struct socket *so, connid_t cid, uint32_t *flags,
+    uint32_t *ifindex, int32_t *soerror, user_addr_t src, socklen_t *src_len,
+    user_addr_t dst, socklen_t *dst_len, uint32_t *aux_type,
+    user_addr_t aux_data, uint32_t *aux_len)
+{
+#pragma unused(aux_data)
+	struct in6pcb *in6p = sotoin6pcb(so);
+	struct sockaddr_in6 sin6;
+	struct ifnet *ifp = NULL;
+	int error = 0;
+	u_int32_t copy_len = 0;
+
+	/*
+	 * Don't test for INPCB_STATE_DEAD since this may be called
+	 * after SOF_PCBCLEARING is set, e.g. after tcp_close().
+	 */
+	if (in6p == NULL) {
+		error = EINVAL;
+		goto out;
+	}
+
+	if (cid != CONNID_ANY && cid != CONNID_ALL && cid != 1) {
+		error = EINVAL;
+		goto out;
+	}
+
+	ifp = in6p->in6p_last_outifp;
+	*ifindex = ((ifp != NULL) ? ifp->if_index : 0);
+	*soerror = so->so_error;
+	*flags = 0;
+	if (so->so_state & SS_ISCONNECTED)
+		*flags |= (CIF_CONNECTED | CIF_PREFERRED);
+	if (in6p->in6p_flags & INP_BOUND_IF)
+		*flags |= CIF_BOUND_IF;
+	if (!(in6p->in6p_flags & INP_IN6ADDR_ANY))
+		*flags |= CIF_BOUND_IP;
+	if (!(in6p->in6p_flags & INP_ANONPORT))
+		*flags |= CIF_BOUND_PORT;
+
+	bzero(&sin6, sizeof (sin6));
+	sin6.sin6_len = sizeof (sin6);
+	sin6.sin6_family = AF_INET6;
+
+	/* source address and port */
+	sin6.sin6_port = in6p->in6p_lport;
+	bcopy(&in6p->in6p_laddr, &sin6.sin6_addr, sizeof (struct in6_addr));
+	if (*src_len == 0) {
+		*src_len = sin6.sin6_len;
+	} else {
+		if (src != USER_ADDR_NULL) {
+			copy_len = min(*src_len, sizeof (sin6));
+			error = copyout(&sin6, src, copy_len);
+			if (error != 0)
+				goto out;
+			*src_len = copy_len;
+		}
+	}
+
+	/* destination address and port */
+	sin6.sin6_port = in6p->in6p_fport;
+	bcopy(&in6p->in6p_faddr, &sin6.sin6_addr, sizeof (struct in6_addr));
+	if (*dst_len == 0) {
+		*dst_len = sin6.sin6_len;
+	} else {
+		if (dst != USER_ADDR_NULL) {
+			copy_len = min(*dst_len, sizeof (sin6));
+			error = copyout(&sin6, dst, copy_len);
+			if (error != 0)
+				goto out;
+			*dst_len = copy_len;
+		}
+	}
+
+	*aux_type = 0;
+	*aux_len = 0;
+	if (so->so_proto->pr_protocol == IPPROTO_TCP) {
+		struct conninfo_tcp tcp_ci;
+
+		*aux_type = CIAUX_TCP;
+		if (*aux_len == 0) {
+			*aux_len = sizeof (tcp_ci);
+		} else {
+			if (aux_data != USER_ADDR_NULL) {
+				copy_len = min(*aux_len, sizeof (tcp_ci));
+				bzero(&tcp_ci, sizeof (tcp_ci));
+				tcp_getconninfo(so, &tcp_ci);
+				error = copyout(&tcp_ci, aux_data, copy_len);
+				if (error != 0)
+					goto out;
+				*aux_len = copy_len;
+			}
+		}
+	}
+
+out:
+	return (error);
+}
