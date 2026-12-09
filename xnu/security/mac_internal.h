@@ -451,6 +451,7 @@ struct __mac_get_link_args;
 struct __mac_set_fd_args;
 struct __mac_set_file_args;
 struct __mac_syscall_args;
+int mac_sandbox_compat(proc_t p, int call, user_addr_t argument);
 
 void mac_policy_addto_labellist(const mac_policy_handle_t, int);
 void mac_policy_removefrom_labellist(const mac_policy_handle_t);

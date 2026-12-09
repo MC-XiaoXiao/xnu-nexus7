@@ -4171,8 +4171,8 @@ kauth_cred_label_update(kauth_cred_t cred, struct label *label)
 static
 kauth_cred_t
 kauth_cred_label_update_execve(kauth_cred_t cred, vfs_context_t ctx,
-	struct vnode *vp, struct label *scriptl, struct label *execl,
-	int *disjointp)
+	struct vnode *vp, struct vnode *scriptvp, struct label *scriptl,
+	struct label *execl, void *macextensions, int *disjointp)
 {
 	kauth_cred_t newcred;
 	struct ucred temp_cred;
@@ -4182,7 +4182,7 @@ kauth_cred_label_update_execve(kauth_cred_t cred, vfs_context_t ctx,
 	mac_cred_label_init(&temp_cred);
 	mac_cred_label_associate(cred, &temp_cred);
 	*disjointp = mac_cred_label_update_execve(ctx, &temp_cred, 
-						     vp, scriptl, execl);
+						     vp, scriptvp, scriptl, execl, macextensions);
 
 	newcred = kauth_cred_update(cred, &temp_cred, TRUE);
 	mac_cred_label_destroy(&temp_cred);
@@ -4278,7 +4278,8 @@ int kauth_proc_label_update(struct proc *p, struct label *label)
  */
 int
 kauth_proc_label_update_execve(struct proc *p, vfs_context_t ctx,
-	struct vnode *vp, struct label *scriptl, struct label *execl)
+	struct vnode *vp, struct vnode *scriptvp, struct label *scriptl,
+	struct label *execl, void *macextensions)
 {
 	kauth_cred_t my_cred, my_new_cred;
 	int disjoint = 0;
@@ -4297,7 +4298,7 @@ kauth_proc_label_update_execve(struct proc *p, vfs_context_t ctx,
 		 * passed in.  The subsequent compare is safe, because it is
 		 * a pointer compare rather than a contents compare.
   		 */
-		my_new_cred = kauth_cred_label_update_execve(my_cred, ctx, vp, scriptl, execl, &disjoint);
+		my_new_cred = kauth_cred_label_update_execve(my_cred, ctx, vp, scriptvp, scriptl, execl, macextensions, &disjoint);
 		if (my_cred != my_new_cred) {
 
 			DEBUG_CRED_CHANGE("kauth_proc_label_update_execve_unlocked CH(%d): %p/0x%08x -> %p/0x%08x\n", p->p_pid, my_cred, my_cred->cr_flags, my_new_cred, my_new_cred->cr_flags);

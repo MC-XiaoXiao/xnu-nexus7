@@ -33,13 +33,30 @@
 #include <sys/types.h>
 
 /* code signing attributes of a process */
-#define	CS_VALID		0x0001	/* dynamically valid */
-#define	CS_HARD			0x0100	/* don't load invalid pages */
-#define	CS_KILL			0x0200	/* kill process if it becomes invalid */
-#define CS_EXEC_SET_HARD	0x1000	/* set CS_HARD on any exec'ed process */
-#define CS_EXEC_SET_KILL	0x2000	/* set CS_KILL on any exec'ed process */
-#define CS_KILLED		0x10000	/* was killed by kernel for invalidity */
-#define CS_RESTRICT		0x20000 /* tell dyld to treat restricted */
+#define	CS_VALID		0x0000001	/* dynamically valid */
+#define CS_ADHOC		0x0000002	/* ad hoc signed */
+#define	CS_HARD			0x0000100	/* don't load invalid pages */
+#define	CS_KILL			0x0000200	/* kill process if it becomes invalid */
+#define CS_CHECK_EXPIRATION	0x0000400	/* force expiration checking */
+#define CS_RESTRICT		0x0000800	/* tell dyld to treat restricted */
+#define CS_ENFORCEMENT		0x0001000	/* require enforcement */
+#define CS_ALLOWED_MACHO	0x00ffffe
+#define CS_EXEC_SET_HARD	0x0100000	/* set CS_HARD on any exec'ed process */
+#define CS_EXEC_SET_KILL	0x0200000	/* set CS_KILL on any exec'ed process */
+#define CS_EXEC_SET_ENFORCEMENT	0x0400000	/* set CS_ENFORCEMENT on exec */
+#define CS_KILLED		0x1000000	/* was killed by kernel for invalidity */
+
+#ifdef KERNEL_PRIVATE
+/* The Darwin 13 csops status word predates the current flag assignments. */
+#define CS_DARWIN13_EXEC_SET_HARD	0x0001000
+#define CS_DARWIN13_EXEC_SET_KILL	0x0002000
+#define CS_DARWIN13_KILLED	0x0010000
+#define CS_DARWIN13_RESTRICT	0x0020000
+struct proc;
+__BEGIN_DECLS
+int cs_enforcement(struct proc *);
+__END_DECLS
+#endif
 
 /* csops  operations */
 #define	CS_OPS_STATUS		0	/* return status */
@@ -51,6 +68,19 @@
 #define CS_OPS_PIDOFFSET	6	/* get offset of active Mach-o slice */
 #define CS_OPS_ENTITLEMENTS_BLOB 7	/* get entitlements blob */
 #define CS_OPS_MARKRESTRICT	8	/* set RESTRICT flag (sticky) */
+#define CS_OPS_SET_STATUS	9	/* set codesign flags */
+#define CS_OPS_BLOB		10	/* get codesign blob */
+#define CS_OPS_IDENTITY		11	/* get codesign identity */
+
+#define CS_OPS_SIGPUP_INSTALL	20
+#define CS_OPS_SIGPUP_DROP	21
+#define CS_OPS_SIGPUP_VALIDATE	22
+
+struct sigpup_install_table {
+	uint64_t data;
+	uint64_t length;
+	uint64_t path;
+};
 
 #ifndef KERNEL
 
@@ -58,11 +88,32 @@ __BEGIN_DECLS
 
 /* code sign operations */
 int csops(pid_t pid, unsigned int  ops, void * useraddr, size_t usersize);
-/* works only with CS_OPS_PIDPATH and CS_OPS_ENTITLEMENTS_BLOB */
+/* Verify the process PID and ID version before performing the operation. */
 int csops_audittoken(pid_t pid, unsigned int  ops, void * useraddr, size_t usersize, audit_token_t * token);
 
 __END_DECLS
 
-#endif /* ! KERNEL */
+#else /* KERNEL */
+
+struct vnode;
+struct cscsr_functions {
+	int csr_version;
+#define CSCSR_VERSION 1
+	int (*csr_validate_header)(const uint8_t *, size_t);
+	const void *(*csr_find_file_codedirectory)(struct vnode *,
+	    const uint8_t *, size_t, size_t *);
+};
+
+__BEGIN_DECLS
+void cs_register_cscsr(struct cscsr_functions *);
+#ifdef XNU_KERNEL_PRIVATE
+void cs_init(void);
+int sigpup_install(user_addr_t);
+int sigpup_drop(void);
+void sigpup_attach_vnode(struct vnode *);
+#endif
+__END_DECLS
+
+#endif /* KERNEL */
 
 #endif /* _SYS_CODESIGN_H_ */

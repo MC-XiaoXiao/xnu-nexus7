@@ -326,10 +326,13 @@ typedef int mpo_bpfdesc_check_receive_t(
 typedef int mpo_cred_check_label_update_execve_t(
 	kauth_cred_t old,
 	struct vnode *vp,
+	struct vnode *scriptvp,
 	struct label *vnodelabel,
 	struct label *scriptvnodelabel,
 	struct label *execlabel,
-	struct proc *proc
+	struct proc *p,
+	void *macpolicyattr,
+	size_t macpolicyattrlen
 );
 /**
   @brief Access control check for relabelling processes
@@ -549,10 +552,14 @@ typedef int mpo_cred_label_internalize_t(
 typedef void mpo_cred_label_update_execve_t(
 	kauth_cred_t old_cred,
 	kauth_cred_t new_cred,
+	struct proc *p,
 	struct vnode *vp,
+	struct vnode *scriptvp,
 	struct label *vnodelabel,
 	struct label *scriptvnodelabel,
 	struct label *execlabel,
+	void *macpolicyattr,
+	size_t macpolicyattrlen,
 	int *disjointp
 );
 /**
@@ -3145,6 +3152,14 @@ typedef int mpo_proc_check_ledger_t(
 	struct proc *target,
 	int op
 );
+
+/* Access control check for proc_info queries. */
+typedef int mpo_proc_check_proc_info_t(
+	kauth_cred_t cred,
+	struct proc *target,
+	int callnum,
+	int flavor
+);
 /**
   @brief Access control check for mmap MAP_ANON
   @param proc User process requesting the memory
@@ -4103,6 +4118,12 @@ typedef int mpo_system_check_sysctl_t(
 	int inkernel,
 	user_addr_t newvalue,	/* NULLOK */
 	size_t newlen
+);
+
+/* Access control check for a named sysctl read. */
+typedef int mpo_system_check_sysctlbyname_t(
+	kauth_cred_t cred,
+	const char *name
 );
 /**
   @brief Access control check for kas_info
@@ -6054,7 +6075,7 @@ typedef void mpo_reserved_hook_t(void);
 /*!
   \struct mac_policy_ops
 */
-#define MAC_POLICY_OPS_VERSION 13 /* inc when new reserved slots are taken */
+#define MAC_POLICY_OPS_VERSION 15 /* inc when new reserved slots are taken */
 struct mac_policy_ops {
 	mpo_audit_check_postselect_t		*mpo_audit_check_postselect;
 	mpo_audit_check_preselect_t		*mpo_audit_check_preselect;
@@ -6381,13 +6402,13 @@ struct mac_policy_ops {
 	mpo_system_check_kas_info_t	*mpo_system_check_kas_info;
 	mpo_reserved_hook_t			*mpo_reserved18;
  	mpo_vnode_notify_open_t			*mpo_vnode_notify_open;
-	mpo_reserved_hook_t			*mpo_reserved20;
+	mpo_system_check_sysctlbyname_t		*mpo_system_check_sysctlbyname;
 	mpo_reserved_hook_t			*mpo_reserved21;
 	mpo_reserved_hook_t			*mpo_reserved22;
 	mpo_reserved_hook_t			*mpo_reserved23;
 	mpo_reserved_hook_t			*mpo_reserved24;
 	mpo_reserved_hook_t			*mpo_reserved25;
-	mpo_reserved_hook_t			*mpo_reserved26;
+	mpo_proc_check_proc_info_t		*mpo_proc_check_proc_info;
 	mpo_reserved_hook_t			*mpo_reserved27;
 	mpo_reserved_hook_t			*mpo_reserved28;
 	mpo_reserved_hook_t			*mpo_reserved29;

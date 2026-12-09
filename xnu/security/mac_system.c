@@ -195,6 +195,18 @@ mac_system_check_sysctl(kauth_cred_t cred, int *name, u_int namelen,
 }
 
 int
+mac_system_check_sysctlbyname(kauth_cred_t cred, const char *name)
+{
+	int error = 0;
+
+	if (!mac_system_enforce)
+		return (0);
+
+	MAC_CHECK(system_check_sysctlbyname, cred, name);
+	return (error);
+}
+
+int
 mac_system_check_kas_info(kauth_cred_t cred, int selector)
 {
 	int error;

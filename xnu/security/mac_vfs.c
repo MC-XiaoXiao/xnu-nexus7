@@ -450,7 +450,8 @@ mac_vnode_label_store(vfs_context_t ctx, struct vnode *vp,
 
 int
 mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *vp,
-    struct label *scriptvnodelabel, struct label *execl)
+	struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execl,
+	void *macextensions)
 {
 	kauth_cred_t cred;
 	int disjoint = 0;
@@ -463,15 +464,58 @@ mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t new, struct vnode *
 	pcred->cr_flags |= CRF_MAC_ENFORCE;
 
 	cred = vfs_context_ucred(ctx);
-	MAC_PERFORM(cred_label_update_execve, cred, new, vp, vp->v_label,
-	    scriptvnodelabel, execl, &disjoint);
+
+	/*
+	 * NB: Cannot use MAC_PERFORM macro because we need a sequence point after
+	 *     calling exec_spawnattr_getmacpolicyinfo() and before passing the
+	 *     spawnattrlen as an argument to the hook.
+	 */
+	{
+		struct mac_policy_conf *mpc;
+		u_int i;
+
+		for (i = 0; i< mac_policy_list.staticmax; i++) {
+			mpc = mac_policy_list.entries[i].mpc;
+			if (mpc == NULL)
+				continue;
+
+			mpo_cred_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_label_update_execve;
+			if (hook == NULL)
+				continue;
+
+			size_t spawnattrlen = 0;
+			void *spawnattr = exec_spawnattr_getmacpolicyinfo(macextensions, mpc->mpc_name, &spawnattrlen);
+
+			hook(cred, new, vfs_context_proc(ctx), vp, scriptvp, vp->v_label,
+			     scriptvnodelabel, execl, spawnattr, spawnattrlen, &disjoint);
+		}
+		if (mac_policy_list_conditional_busy() != 0) {
+			for (; i <= mac_policy_list.maxindex; i++) {
+				mpc = mac_policy_list.entries[i].mpc;
+				if (mpc == NULL)
+					continue;
+
+				mpo_cred_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_label_update_execve;
+				if (hook == NULL)
+					continue;
+
+				size_t spawnattrlen = 0;
+				void *spawnattr = exec_spawnattr_getmacpolicyinfo(macextensions, mpc->mpc_name, &spawnattrlen);
+
+				hook(cred, new, vfs_context_proc(ctx), vp, scriptvp, vp->v_label,
+				     scriptvnodelabel, execl, spawnattr, spawnattrlen, &disjoint);
+			}
+			mac_policy_list_unbusy();
+		}
+	}
 
 	return (disjoint);
 }
 
 int
 mac_cred_check_label_update_execve(vfs_context_t ctx, struct vnode *vp,
-    struct label *scriptvnodelabel, struct label *execlabel, struct proc *p)
+	struct vnode *scriptvp, struct label *scriptvnodelabel, struct label *execlabel,
+	struct proc *p, void *macextensions)
 {
 	kauth_cred_t cred;
 	int result = 0;
@@ -480,8 +524,48 @@ mac_cred_check_label_update_execve(vfs_context_t ctx, struct vnode *vp,
 		return result;
 
 	cred = vfs_context_ucred(ctx);
-	MAC_BOOLEAN(cred_check_label_update_execve, ||, cred, vp, vp->v_label,
-		    scriptvnodelabel, execlabel, p);
+
+	/*
+	 * NB: Cannot use MAC_BOOLEAN macro because we need a sequence point after
+	 *     calling exec_spawnattr_getmacpolicyinfo() and before passing the
+	 *     spawnattrlen as an argument to the hook.
+	 */
+	{
+		struct mac_policy_conf *mpc;
+		u_int i;
+
+		for (i = 0; i< mac_policy_list.staticmax; i++) {
+			mpc = mac_policy_list.entries[i].mpc;
+			if (mpc == NULL)
+				continue;
+
+			mpo_cred_check_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_check_label_update_execve;
+			if (hook == NULL)
+				continue;
+
+			size_t spawnattrlen = 0;
+			void *spawnattr = exec_spawnattr_getmacpolicyinfo(macextensions, mpc->mpc_name, &spawnattrlen);
+
+			result = result || hook(cred, vp, scriptvp, vp->v_label, scriptvnodelabel, execlabel, p, spawnattr, spawnattrlen);
+		}
+		if (mac_policy_list_conditional_busy() != 0) {
+			for (; i <= mac_policy_list.maxindex; i++) {
+				mpc = mac_policy_list.entries[i].mpc;
+				if (mpc == NULL)
+					continue;
+
+				mpo_cred_check_label_update_execve_t *hook = mpc->mpc_ops->mpo_cred_check_label_update_execve;
+				if (hook == NULL)
+					continue;
+
+				size_t spawnattrlen = 0;
+				void *spawnattr = exec_spawnattr_getmacpolicyinfo(macextensions, mpc->mpc_name, &spawnattrlen);
+
+				result = result || hook(cred, vp, scriptvp, vp->v_label, scriptvnodelabel, execlabel, p, spawnattr, spawnattrlen);
+			}
+			mac_policy_list_unbusy();
+		}
+	}
 
 	return (result);
 }

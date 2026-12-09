@@ -2116,6 +2116,7 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
 	struct mac_policy_conf *mpc;
 	char target[MAC_MAX_POLICY_NAME];
 	int error;
+	boolean_t found_policy = FALSE;
 	u_int i;
 	size_t ulen;
 
@@ -2132,10 +2133,11 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
 		if (mpc == NULL)
 			continue;
 
-		if (strcmp(mpc->mpc_name, target) == 0 &&
-		    mpc->mpc_ops->mpo_policy_syscall != NULL) {
-			error = mpc->mpc_ops->mpo_policy_syscall(p,
-			    uap->call, uap->arg);
+		if (strcmp(mpc->mpc_name, target) == 0) {
+			found_policy = TRUE;
+			if (mpc->mpc_ops->mpo_policy_syscall != NULL)
+				error = mpc->mpc_ops->mpo_policy_syscall(p,
+				    uap->call, uap->arg);
 			goto done;
  		}
 	}
@@ -2145,10 +2147,11 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
 			if (mpc == NULL)
 				continue;
 
-			if (strcmp(mpc->mpc_name, target) == 0 &&
-			    mpc->mpc_ops->mpo_policy_syscall != NULL) {
-				error = mpc->mpc_ops->mpo_policy_syscall(p,
-				    uap->call, uap->arg);
+			if (strcmp(mpc->mpc_name, target) == 0) {
+				found_policy = TRUE;
+				if (mpc->mpc_ops->mpo_policy_syscall != NULL)
+					error = mpc->mpc_ops->mpo_policy_syscall(p,
+					    uap->call, uap->arg);
 				break;
 			}
 		}
@@ -2156,6 +2159,8 @@ __mac_syscall(proc_t p, struct __mac_syscall_args *uap, int *retv __unused)
 	}
 
 done:
+	if (!found_policy && strcmp(target, "Sandbox") == 0)
+		error = mac_sandbox_compat(p, uap->call, uap->arg);
 	return (error);
 }
 

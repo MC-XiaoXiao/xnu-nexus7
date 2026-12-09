@@ -671,3 +671,21 @@ mac_thread_get_threadlabel(struct thread *thread)
 
 	return (mac_thread_get_uthreadlabel(uthread));
 }
+
+
+int
+mac_proc_check_proc_info(proc_t curp, proc_t target, int callnum, int flavor)
+{
+	kauth_cred_t cred;
+	int error = 0;
+
+	if (!mac_proc_enforce ||
+	    !mac_proc_check_enforce(curp, MAC_PROC_ENFORCE))
+		return (0);
+
+	cred = kauth_cred_proc_ref(curp);
+	MAC_CHECK(proc_check_proc_info, cred, target, callnum, flavor);
+	kauth_cred_unref(&cred);
+
+	return (error);
+}

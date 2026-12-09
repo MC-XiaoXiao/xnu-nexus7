@@ -32,6 +32,7 @@ _convert_task_to_port
 _cp_key_store_action
 _cp_register_wraps
 _cs_entitlements_blob_get
+_cs_register_cscsr
 _ctl_id_by_name
 _ctl_name_by_id
 _fd_rdwr

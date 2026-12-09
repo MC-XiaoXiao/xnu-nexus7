@@ -157,8 +157,8 @@ void	mac_bpfdesc_label_associate(kauth_cred_t cred, struct bpf_d *bpf_d);
 int	mac_cred_check_label_update(kauth_cred_t cred,
 	    struct label *newlabel);
 int	mac_cred_check_label_update_execve(vfs_context_t ctx,
-	    struct vnode *vp, struct label *scriptvnodelabel, 
-	    struct label *execlabel, proc_t proc);
+	    struct vnode *vp, struct vnode *scriptvp, struct label *scriptvnodelabel,
+	    struct label *execlabel, proc_t proc, void *macextensions);
 int	mac_cred_check_visible(kauth_cred_t u1, kauth_cred_t u2);
 struct label	*mac_cred_label_alloc(void);
 void	mac_cred_label_associate(kauth_cred_t cred_parent,
@@ -173,8 +173,8 @@ void	mac_cred_label_init(kauth_cred_t cred);
 int	mac_cred_label_compare(struct label *a, struct label *b);
 void	mac_cred_label_update(kauth_cred_t cred, struct label *newlabel);
 int	mac_cred_label_update_execve(vfs_context_t ctx, kauth_cred_t newcred,
-	    struct vnode *vp, struct label *scriptvnodelabel,
-	    struct label *execlabel);
+	    struct vnode *vp, struct vnode *scriptvp, struct label *scriptvnodelabel,
+	    struct label *execlabel, void *macextensions);
 void	mac_devfs_label_associate_device(dev_t dev, struct devnode *de,
 	    const char *fullpath);
 void	mac_devfs_label_associate_directory(const char *dirname, int dirnamelen,
@@ -334,6 +334,7 @@ int	mac_proc_check_fork(proc_t proc);
 int	mac_proc_check_suspend_resume(proc_t proc, int sr);
 int	mac_proc_check_get_task_name(kauth_cred_t cred, struct proc *p);
 int	mac_proc_check_get_task(kauth_cred_t cred, struct proc *p);
+int	mac_proc_check_proc_info(proc_t curp, proc_t target, int callnum, int flavor);
 int	mac_proc_check_getaudit(proc_t proc);
 int	mac_proc_check_getauid(proc_t proc);
 int     mac_proc_check_getlcid(proc_t proc1, proc_t proc2,
@@ -407,6 +408,7 @@ int	mac_system_check_sysctl(kauth_cred_t cred, int *name,
 	    u_int namelen, user_addr_t oldctl, user_addr_t oldlenp, int inkernel,
 	    user_addr_t newctl, size_t newlen);
 int	mac_system_check_kas_info(kauth_cred_t cred, int selector);
+int	mac_system_check_sysctlbyname(kauth_cred_t cred, const char *name);
 void	mac_sysvmsg_label_associate(kauth_cred_t cred,
 	    struct msqid_kernel *msqptr, struct msg *msgptr);
 void	mac_sysvmsg_label_init(struct msg *msgptr);
