@@ -31,8 +31,8 @@
 #include <IOKit/assert.h>
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
-#include <IOEthernetInterface.h>
-#include <IOEthernetController.h>
+#include "IOEthernetInterface.h"
+#include "IOEthernetController.h"
 #include "IONetworkUserClient.h"
 #include "IONetworkDebug.h"
 

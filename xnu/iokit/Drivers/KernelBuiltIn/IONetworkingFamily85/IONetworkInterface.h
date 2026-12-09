@@ -23,6 +23,7 @@
 
 #ifndef _IONETWORKINTERFACE_H
 #define _IONETWORKINTERFACE_H
+#include "NetworkTarget.h"
 
 /*! @defined kIONetworkInterfaceClass
     @abstract The name of the IONetworkInterface class. 

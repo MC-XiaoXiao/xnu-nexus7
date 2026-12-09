@@ -21,6 +21,7 @@ XNU = ROOT / "xnu"
 SUBSYSTEMS = ("bsd", "iokit", "libkern", "libsa", "osfmk", "pexpert", "security")
 ARCHES = ("arm", "arm64", "i386", "x86_64")
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".s", ".asm"}
+GENERATED_PAYLOADS = {ROOT / "xnu/iokit/Drivers/KernelBuiltIn/BrcmWLAN/BrcmFirmwarePayload.cpp"}
 SCAN_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".h", ".hpp", ".inc"}
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s*["<]([^">]+)[">]')
 LOCAL_ANGLE_PREFIXES = (
@@ -88,7 +89,7 @@ def manifest_check() -> tuple[int, list[str]]:
                    and not (Path(directory) == ROOT and name == "build")]
         for name in files:
             path = Path(directory) / name
-            if path == manifest_path or path.is_symlink() or name.endswith(".pyc"):
+            if path == manifest_path or path in GENERATED_PAYLOADS or path.is_symlink() or name.endswith(".pyc"):
                 continue
             if path == ROOT / "build-first.log":
                 continue

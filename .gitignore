@@ -2,3 +2,5 @@
 /build-first.log
 __pycache__/
 *.pyc
+# Generated, local firmware payload; regenerate through run-nexus7.sh.
+/xnu/iokit/Drivers/KernelBuiltIn/BrcmWLAN/BrcmFirmwarePayload.cpp

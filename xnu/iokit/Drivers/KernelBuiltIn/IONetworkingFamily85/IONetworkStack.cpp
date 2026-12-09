@@ -777,6 +777,8 @@ IOReturn IONetworkStack::setProperties( OSObject * properties )
         else
             cmdType = kIONetworkStackRegisterInterfaceWithLowestUnit;
 
+        setProperty("IONetworkLastNamingCommand", (UInt64) cmdType, 32);
+
         if (kIONetworkStackRegisterInterfaceAll == cmdType)
         {
             error = registerAllNetworkInterfaces();
@@ -869,6 +871,8 @@ IOReturn IONetworkStack::setProperties( OSObject * properties )
 
     if (netif)
         netif->release();
+
+    setProperty("IONetworkLastNamingStatus", (UInt64)(UInt32) error, 32);
 
     return error;
 }

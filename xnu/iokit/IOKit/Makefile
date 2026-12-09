@@ -15,6 +15,7 @@ include $(MakeInc_cmd)
 include $(MakeInc_def)
 
 INSTINC_SUBDIRS = \
+	network \
 	nvram \
 	platform \
 	power \

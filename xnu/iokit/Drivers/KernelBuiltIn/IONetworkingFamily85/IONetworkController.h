@@ -23,6 +23,7 @@
 
 #ifndef _IONETWORKCONTROLLER_H
 #define _IONETWORKCONTROLLER_H
+#include "NetworkTarget.h"
 
 /*! @defined kIONetworkControllerClass
     @abstract The name of the IONetworkController class. */

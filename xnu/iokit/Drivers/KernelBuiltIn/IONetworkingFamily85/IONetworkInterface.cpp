@@ -59,7 +59,7 @@ extern "C" {
 #include "IONetworkDebug.h"
 #include "IOMbufQueue.h"
 
-#include <TargetConditionals.h>
+#include "NetworkTarget.h"
 
 //------------------------------------------------------------------------------
 
@@ -1963,6 +1963,7 @@ IOReturn IONetworkInterface::attachToDataLinkLayer( IOOptionBits options,
 {
     ifnet_init_params       params;
     ifnet_init_eparams      eparams;
+    OSNumber *              subfamily;
 	struct sockaddr_dl *    ll_addr = 0;
 	char                    buffer[2 * sizeof(struct sockaddr_dl)];
     errno_t                 error;
@@ -2000,6 +2001,8 @@ IOReturn IONetworkInterface::attachToDataLinkLayer( IOOptionBits options,
     eparams.unit            = params.unit;
     eparams.family          = params.family;
     eparams.type            = params.type;
+    subfamily              = OSDynamicCast(OSNumber, getProperty("IOInterfaceSubFamily"));
+    eparams.subfamily       = subfamily ? subfamily->unsigned32BitValue() : IFNET_SUBFAMILY_ANY;
 
     eparams.demux           = params.demux;
     eparams.add_proto       = params.add_proto;
