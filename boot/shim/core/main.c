@@ -32,10 +32,11 @@ void shim_main(int argc, const char *const argv[])
         .source={address,size},
         .shim={(uint32_t)(uintptr_t)__shim_start,(uint32_t)(__shim_end-__shim_start)}
     };
-    if (ram_size < 0x1000000U || ram_size > 0x8000000U || (ram_size & 0xfffffU))
-        fail("RAM size must be 16..128 MiB, a multiple of 1 MiB");
-    /* Source is staged outside all memory handed to XNU. This also avoids
-     * destroying the file when kernel VM initialization starts using pages. */
+    if (!shim_ram_valid(&p,platform_ram_limit()))
+        fail("RAM size must be 16..1024 MiB, aligned and inside platform RAM");
+    /* Staging and shim may be inside the eventual XNU RAM pool. Segment and
+     * metadata overlap checks keep them intact until handoff; neither is used
+     * after jumping into XNU, when its allocator may reclaim these pages. */
     if (!shim_range_valid(p.source) || size > 0x2000000U ||
         address < p.phys_base+0x8000000U || address >= platform_ram_limit() ||
         size > platform_ram_limit()-address || shim_overlap(p.source,p.shim))

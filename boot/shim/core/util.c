@@ -22,6 +22,13 @@ bool shim_range_valid(struct shim_range r)
 {
     return r.size && r.base <= UINT32_MAX - r.size;
 }
+bool shim_ram_valid(const struct shim_policy *p, uint32_t physical_limit)
+{
+    return p->mem_size >= 0x1000000U && p->mem_size <= 0x40000000U &&
+           !(p->mem_size & 0xfffffU) && p->phys_base < physical_limit &&
+           p->mem_size <= physical_limit - p->phys_base &&
+           shim_range_valid((struct shim_range){p->virt_base,p->mem_size});
+}
 bool shim_overlap(struct shim_range a, struct shim_range b)
 {
     return a.size && b.size && (uint64_t)a.base < (uint64_t)b.base + b.size &&

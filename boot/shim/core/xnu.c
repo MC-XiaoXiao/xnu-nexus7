@@ -40,19 +40,22 @@ const char *xnu_build_args(shim_boot_args *a, const struct shim_policy *p,
     return NULL;
 }
 
-/* The framebuffer stays outside kernel-managed RAM; Video carries a PA. */
+/* Video carries a PA. An in-RAM framebuffer is reserved by the kernel from
+ * memory-map; it must still avoid every live loader/bootstrap allocation. */
 #include <pexpert/apple_dt.h>
 const char *xnu_set_framebuffer(shim_boot_args *a, void *tree,
     const struct shim_policy *p, const struct shim_framebuffer *f)
 {
     uint64_t bytes = (uint64_t)f->stride * f->height;
+    uint64_t bootstrap_end = (uint64_t)a->topOfKernelData + SHIM_VM_RESERVE;
     struct shim_range range = { f->base, (uint32_t)bytes };
     if (!f->base || (f->base & 3) || !f->width || !f->height ||
         f->width > 8192 || f->height > 8192 ||
         (f->depth != 16 && f->depth != 32) ||
         (f->stride & 3) || f->stride < f->width * (f->depth / 8) ||
         !bytes || bytes > 0x2000000 || !shim_range_valid(range) ||
-        shim_overlap(range, (struct shim_range){p->phys_base,p->mem_size}) ||
+        a->topOfKernelData < p->phys_base || bootstrap_end > (uint64_t)p->phys_base+p->mem_size ||
+        shim_overlap(range, (struct shim_range){p->phys_base,(uint32_t)(bootstrap_end-p->phys_base)}) ||
         shim_overlap(range,p->source) || shim_overlap(range,p->shim))
         return "invalid or overlapping framebuffer";
     uint32_t size;

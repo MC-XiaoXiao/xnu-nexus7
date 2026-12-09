@@ -7,7 +7,7 @@
 #define SHIM_MAX_SEGMENTS 32
 #define SHIM_CMDLINE_SIZE 256
 #define SHIM_DT_SIZE 8192
-#define SHIM_VM_RESERVE 0x200000U
+#define SHIM_VM_RESERVE 0x220000U
 struct shim_range { uint32_t base, size; };
 struct macho_segment { uint32_t va, pa, memsz, offset, filesz, prot; };
 struct macho_plan {
@@ -41,6 +41,7 @@ const char *xnu_set_framebuffer(shim_boot_args *, void *tree, const struct shim_
 struct shim_identity { const char *model, *compatible; uint32_t uart; };
 /* Core functions never access physical memory or MMIO. All sizes are bounded. */
 bool shim_range_valid(struct shim_range r);
+bool shim_ram_valid(const struct shim_policy *, uint32_t physical_limit);
 bool shim_overlap(struct shim_range a, struct shim_range b);
 bool shim_hex(const char *s, uint32_t *value);
 const char *macho_plan(const void *image, size_t size, const struct shim_policy *, struct macho_plan *);

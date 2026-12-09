@@ -27,6 +27,7 @@ def main():
     p.add_argument('--kernel-uart',choices=['UARTA','UARTD'],required=True,
                    help='UART compiled into the selected XNU image; mainline U-Boot uses UARTA')
     p.add_argument('--bootargs',default='debug=0x8 keepsyms=1')
+    p.add_argument('--memory-mib',type=int,choices=(64,128,256,512,768,1024),default=128)
     p.add_argument('--framebuffer', help='physical base,stride,width,height,depth (integers, decimal or 0x)')
     p.add_argument('--out',type=Path,default=ROOT/'build/uboot-xnu')
     a=p.parse_args()
@@ -75,7 +76,7 @@ if load ${{devtype}} ${{devnum}}:${{distro_bootpart}} 88000000 /xnu-shim.bin {le
                             if test "${{filesize}}" = "{len(tree):x}"; then
                                 if crc32 -v 91000000 {len(tree):x} {zlib.crc32(tree):08x}; then
                                     echo XNU: launching standalone shim
-                                    go 88000000 92000000 {len(kernel):x} 08000000 "${{xnu_bootargs}}" 91000000 {len(tree):x}{fb_arguments}
+                                    go 88000000 92000000 {len(kernel):x} {a.memory_mib*1024**2:08x} "${{xnu_bootargs}}" 91000000 {len(tree):x}{fb_arguments}
                                 fi
                             fi
                         fi
@@ -95,7 +96,7 @@ echo 'XNU: boot failed before handoff; returning to U-Boot'
                     'sha256':hashlib.sha256((a.out/name).read_bytes()).hexdigest(),
                     'crc32':f'{zlib.crc32((a.out/name).read_bytes()):08x}'}
               for name in ('xnu-shim.bin','xnu-kernel','xnu-device-tree.adt','xnu-boot.scr','boot.scr')}
-    (a.out/'manifest.json').write_text(json.dumps({'uart':a.kernel_uart,'bootargs':a.bootargs,'framebuffer':framebuffer,'files':manifest},indent=2)+'\n')
+    (a.out/'manifest.json').write_text(json.dumps({'uart':a.kernel_uart,'bootargs':a.bootargs,'memory_mib':a.memory_mib,'framebuffer':framebuffer,'files':manifest},indent=2)+'\n')
     (a.out/'SHA256SUMS').write_text(''.join(v['sha256']+'  '+k+'\n' for k,v in manifest.items()))
     print(f'Packaged {a.out}: UART={a.kernel_uart}, kernel={len(kernel)} bytes')
 if __name__=='__main__': main()
