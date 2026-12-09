@@ -79,6 +79,7 @@
 #include <kern/lock.h>
 #include <kern/ipc_kobject.h>
 #include <kern/thread.h>
+#include <kern/task.h>
 #include <kern/misc_protos.h>
 #include <kern/wait_queue.h>
 #include <ipc/ipc_entry.h>
@@ -156,11 +157,14 @@ ipc_port_request_alloc(
 	ipc_port_t			soright,
 	boolean_t			send_possible,
 	boolean_t			immediate,
-	ipc_port_request_index_t	*indexp)
+	ipc_port_request_index_t	*indexp,
+	boolean_t			*importantp)
 {
 	ipc_port_request_t ipr, table;
 	ipc_port_request_index_t index;
 	uintptr_t mask = 0;
+
+	*importantp = FALSE;
 
 	assert(ip_active(port));
 	assert(name != MACH_PORT_NULL);
@@ -185,7 +189,15 @@ ipc_port_request_alloc(
 		mask |= IPR_SOR_SPREQ_MASK;
 		if (immediate) {
 			mask |= IPR_SOR_SPARM_MASK;
-			port->ip_sprequests = TRUE;
+			if (port->ip_sprequests == 0) {
+				port->ip_sprequests = 1;
+				if (port->ip_impdonation != 0 &&
+				    port->ip_spimportant == 0 &&
+				    (task_is_importance_donor(current_task()))) {
+					port->ip_spimportant = 1;
+					*importantp = TRUE;
+				}
+			}
 		}
 	}
 	ipr->ipr_soright = IPR_SOR_MAKE(soright, mask);
@@ -321,17 +333,18 @@ ipc_port_request_grow(
  *		The port must be locked and active.
  */
 
-void
+boolean_t
 ipc_port_request_sparm(
 	ipc_port_t			port,
 	__assert_only mach_port_name_t	name,
-	ipc_port_request_index_t	index)
+	ipc_port_request_index_t	index,
+	mach_msg_option_t		option)
 {
 	if (index != IE_REQ_NONE) {
 		ipc_port_request_t ipr, table;
 
 		assert(ip_active(port));
-	
+
 		table = port->ip_requests;
 		assert(table != IPR_NULL);
 
@@ -340,9 +353,18 @@ ipc_port_request_sparm(
 
 		if (IPR_SOR_SPREQ(ipr->ipr_soright)) {
 			ipr->ipr_soright = IPR_SOR_MAKE(ipr->ipr_soright, IPR_SOR_SPARM_MASK);
-			port->ip_sprequests = TRUE;
+			port->ip_sprequests = 1;
+			if (((option & MACH_SEND_NOIMPORTANCE) == 0) &&
+			    (port->ip_impdonation != 0) &&
+			    (port->ip_spimportant == 0) &&
+			    (((option & MACH_SEND_IMPORTANCE) != 0) ||
+			     (task_is_importance_donor(current_task())))) {
+				port->ip_spimportant = 1;
+				return TRUE;
+			}
 		}
 	}
+	return FALSE;
 }
 
 /*
@@ -522,6 +544,7 @@ ipc_port_clear_receiver(
 	ipc_mqueue_changed(&port->ip_messages);
 	ipc_port_set_mscount(port, 0);
 	port->ip_messages.imq_seqno = 0;
+	port->ip_context = port->ip_guarded = port->ip_strict_guard = 0;
 	imq_unlock(&port->ip_messages);
 	splx(s);
 }
@@ -555,6 +578,14 @@ ipc_port_init(
 	port->ip_pset_count = 0;
 	port->ip_premsg = IKM_NULL;
 	port->ip_context = 0;
+	port->ip_tempowner = FALSE;
+	port->ip_impdonation = FALSE;
+	port->ip_spimportant = FALSE;
+	port->ip_taskptr = FALSE;
+	port->ip_impcount = 0;
+	port->ip_imp_task = TASK_NULL;
+	port->ip_guarded = FALSE;
+	port->ip_strict_guard = FALSE;
 
 	ipc_mqueue_init(&port->ip_messages, FALSE /* set */);
 }
@@ -673,6 +704,54 @@ ipc_port_alloc_name(
 	return KERN_SUCCESS;
 }
 
+/* Detach queue donations from the receiver while launchd assigns an owner. */
+task_t
+ipc_port_copyin_importance(ipc_port_t port)
+{
+	task_t task = TASK_NULL;
+
+	if (!port->ip_tempowner) {
+		assert(!port->ip_taskptr);
+		if (port->ip_impcount && port->ip_receiver_name != MACH_PORT_NULL &&
+		    port->ip_receiver->is_task != TASK_NULL) {
+			task = port->ip_receiver->is_task;
+			task_reference(task);
+			(void)task_importance_adjust_internal(task, -(int64_t)port->ip_impcount);
+		}
+		port->ip_tempowner = TRUE;
+	}
+	return task;
+}
+
+void
+ipc_port_set_tempowner(ipc_port_t port)
+{
+	task_t task = TASK_NULL;
+	natural_t assertions = port->ip_impcount;
+
+	assert(ip_active(port));
+	if (port->ip_tempowner) {
+		if (port->ip_taskptr) {
+			task = port->ip_imp_task;
+			port->ip_taskptr = FALSE;
+			port->ip_imp_task = TASK_NULL;
+		}
+	} else if (port->ip_receiver_name != MACH_PORT_NULL &&
+	    port->ip_receiver->is_task != TASK_NULL) {
+		task = port->ip_receiver->is_task;
+		task_reference(task);
+	}
+	port->ip_impdonation = TRUE;
+	port->ip_tempowner = TRUE;
+	if (task != TASK_NULL && assertions)
+		(void)task_importance_adjust_internal(task, -(int64_t)assertions);
+	ip_unlock(port);
+	if (task != TASK_NULL) {
+		task_importance_update(task);
+		task_deallocate(task);
+	}
+}
+
 /*
  * 	Routine:	ipc_port_spnotify
  *	Purpose:
@@ -686,22 +765,30 @@ ipc_port_spnotify(
 {
 	ipc_port_request_index_t index = 0;
 	ipc_table_elems_t size = 0;
+	task_t task = TASK_NULL;
 
 	/*
 	 * If the port has no send-possible request
 	 * armed, don't bother to lock the port.
 	 */
-	if (!port->ip_sprequests)
+	if (port->ip_sprequests == 0)
 		return;
 
 	ip_lock(port);
-	if (!port->ip_sprequests) {
-		ip_unlock(port);
-		return;
-	}
-	port->ip_sprequests = FALSE;
 
- revalidate:
+	if (port->ip_spimportant != 0) {
+		port->ip_spimportant = 0;
+		if (ipc_port_importance_delta_internal(port, -1, &task))
+			ip_lock(port);
+	}
+
+	if (port->ip_sprequests == 0) {
+		ip_unlock(port);
+		goto out;
+	}
+	port->ip_sprequests = 0;
+
+revalidate:
 	if (ip_active(port)) {
 		ipc_port_request_t requests;
 
@@ -736,6 +823,12 @@ ipc_port_spnotify(
 		}
 	}
 	ip_unlock(port);
+out:
+	if (task != TASK_NULL) {
+		task_importance_update(task);
+		task_deallocate(task);
+	}
+	return;
 }
 
 /*
@@ -794,15 +887,43 @@ ipc_port_destroy(
 	ipc_mqueue_t mqueue;
 	ipc_kmsg_t kmsg;
 
+	task_t release_imp_task = TASK_NULL;
+	thread_t self = current_thread();
+	boolean_t top = (self->ith_assertions == 0);
+	natural_t assertcnt = 0;
+
 	assert(ip_active(port));
-	/* port->ip_receiver_name is garbage */
-	/* port->ip_receiver/port->ip_destination is garbage */
+	/* clear_receiver retains the old space until its donations are detached. */
 	assert(port->ip_pset_count == 0);
 	assert(port->ip_mscount == 0);
 
-	/* first check for a backup port */
-
+	/* check for a backup port */
 	pdrequest = port->ip_pdrequest;
+
+	assertcnt = port->ip_impcount;
+	if (port->ip_tempowner) {
+		if (port->ip_taskptr) {
+			assert(top);
+			release_imp_task = port->ip_imp_task;
+			port->ip_imp_task = TASK_NULL;
+			port->ip_taskptr = FALSE;
+		}
+	} else if (port->ip_receiver_name != MACH_PORT_NULL) {
+		ipc_space_t space = port->ip_receiver;
+		if (space->is_task != TASK_NULL) {
+			release_imp_task = space->is_task;
+			task_reference(release_imp_task);
+		}
+	}
+	if (release_imp_task != TASK_NULL && assertcnt)
+		(void)task_importance_adjust_internal(release_imp_task, -(int64_t)assertcnt);
+	if (top)
+		self->ith_assertions = assertcnt;
+	else
+		assert(release_imp_task == TASK_NULL && assertcnt <= self->ith_assertions);
+	if (pdrequest != IP_NULL)
+		port->ip_tempowner = TRUE;
+
 	if (pdrequest != IP_NULL) {
 		/* we assume the ref for pdrequest */
 		port->ip_pdrequest = IP_NULL;
@@ -814,7 +935,8 @@ ipc_port_destroy(
 
 		/* consumes our refs for port and pdrequest */
 		ipc_notify_port_destroyed(pdrequest, port);
-		return;
+
+		goto drop_assertions;
 	}
 
 	/* once port is dead, we don't need to keep it locked */
@@ -860,6 +982,14 @@ ipc_port_destroy(
 	ipc_kobject_destroy(port);
 
 	ip_release(port); /* consume caller's ref */
+
+ drop_assertions:
+	if (top)
+		self->ith_assertions = 0;
+	if (release_imp_task != TASK_NULL) {
+		task_importance_update(release_imp_task);
+		task_deallocate(release_imp_task);
+	}
 }
 
 /*
@@ -884,6 +1014,10 @@ ipc_port_check_circularity(
 	ipc_port_t	dest)
 {
 	ipc_port_t base;
+
+	task_t task = TASK_NULL;
+	task_t release_task = TASK_NULL;
+	natural_t assertcnt = 0;
 
 	assert(port != IP_NULL);
 	assert(dest != IP_NULL);
@@ -977,31 +1111,227 @@ ipc_port_check_circularity(
 	ip_reference(dest);
 	port->ip_destination = dest;
 
+	/* must have been in limbo or still bound to a task */
+	assert(port->ip_tempowner != 0);
+
+	if (port->ip_taskptr != 0) {
+		/*
+		 * We delayed dropping assertions from a specific task.
+		 * Cache that info now (we'll drop assertions and the
+		 * task reference below).
+		 */
+		release_task = port->ip_imp_task;
+		port->ip_imp_task = TASK_NULL;
+		port->ip_taskptr = 0;
+	}
+	assertcnt = port->ip_impcount;
+
+	/* take the port out of limbo w.r.t. assertions */
+	port->ip_tempowner = 0;
+
+
 	/* now unlock chain */
 
-	while (port != base) {
-		ipc_port_t next;
+	ip_unlock(port);
+
+	for (;;) {
+
+		/* every port along chain track assertions behind it */
+		assert(assertcnt <= UINT32_MAX - dest->ip_impcount);
+		dest->ip_impcount += assertcnt;
+
+		if (dest == base)
+			break;
 
 		/* port is in transit */
 
-		assert(ip_active(port));
-		assert(port->ip_receiver_name == MACH_PORT_NULL);
-		assert(port->ip_destination != IP_NULL);
+		assert(ip_active(dest));
+		assert(dest->ip_receiver_name == MACH_PORT_NULL);
+		assert(dest->ip_destination != IP_NULL);
 
+		assert(dest->ip_tempowner == 0);
+
+		port = dest->ip_destination;
+		ip_unlock(dest);
+		dest = port;
+	}
+
+	/* base is not in transit */
+	assert(!ip_active(base) ||
+	       (base->ip_receiver_name != MACH_PORT_NULL) ||
+	       (base->ip_destination == IP_NULL));
+
+	/*
+	 * Find the task to boost (if any).
+	 * We will boost "through" ports that don't know
+	 * about inheritance to deliver receive rights that
+	 * do.
+	 */
+	if (ip_active(base) && (assertcnt > 0)) {
+		if (base->ip_tempowner != 0) {
+			if (base->ip_taskptr != 0)
+				/* specified tempowner task */
+				task = base->ip_imp_task;
+			/* otherwise don't boost current task */
+
+		} else if (base->ip_receiver_name != MACH_PORT_NULL) {
+			ipc_space_t space = base->ip_receiver;
+
+			if (space->is_task != TASK_NULL)
+				task = space->is_task;
+		}
+
+		/* take reference before unlocking base */
+		if (task != TASK_NULL) {
+			task_reference(task);
+		}
+	}
+
+	if (task != release_task) {
+		if (task != TASK_NULL)
+			(void)task_importance_adjust_internal(task, assertcnt);
+		if (release_task != TASK_NULL)
+			(void)task_importance_adjust_internal(release_task, -(int64_t)assertcnt);
+	}
+	ip_unlock(base);
+
+	/*
+	 * Transfer assertions now that the ports are unlocked.
+	 * Avoid extra overhead if transferring to/from the same task.
+	 */
+	boolean_t transfer_assertions = (task != release_task) ? TRUE : FALSE;
+
+	if (task != TASK_NULL) {
+		if (transfer_assertions)
+			task_importance_update(task);
+		task_deallocate(task);
+		task = TASK_NULL;
+	}
+
+	if (release_task != TASK_NULL) {
+		if (transfer_assertions)
+			task_importance_update(release_task);
+		task_deallocate(release_task);
+		release_task = TASK_NULL;
+	}
+
+	return FALSE;
+}
+
+/* Adjust queue donations through receive-right transit chains. */
+boolean_t
+ipc_port_importance_delta_internal(
+	ipc_port_t		port,
+	int64_t			delta,
+	task_t			*taskp)
+{
+	ipc_port_t next, base;
+	task_t task = TASK_NULL;
+	boolean_t dropped = FALSE;
+
+	*taskp = TASK_NULL;
+	if (delta == 0)
+		return FALSE;
+
+	base = port;
+
+	/* if port is in transit, have to search for end of chain */
+	if (ip_active(port) &&
+	    port->ip_destination != IP_NULL &&
+	    port->ip_receiver_name == MACH_PORT_NULL) {
+
+		dropped = TRUE;
+
+		ip_unlock(port);
+		ipc_port_multiple_lock(); /* massive serialization */
+		ip_lock(base);
+
+		while(ip_active(base) &&
+		      base->ip_destination != IP_NULL &&
+		      base->ip_receiver_name == MACH_PORT_NULL) {
+
+			base = base->ip_destination;
+			ip_lock(base);
+		}
+		ipc_port_multiple_unlock();
+	}
+
+	/* unlock down to the base, adding a boost at each level */
+	for (;;) {
+		assert(delta >= -(int64_t)port->ip_impcount &&
+		    delta <= (int64_t)UINT32_MAX - port->ip_impcount);
+		port->ip_impcount += delta;
+
+		if (port == base)
+			break;
+
+		/* port is in transit */
+		assert(port->ip_tempowner == 0);
 		next = port->ip_destination;
 		ip_unlock(port);
 		port = next;
 	}
 
-	/* base is not in transit */
+	/* find the task (if any) to boost according to the base */
+	if (ip_active(base)) {
+		if (base->ip_tempowner != 0) {
+			if (base->ip_taskptr != 0)
+				task = base->ip_imp_task;
+			/* otherwise don't boost */
 
-	assert(!ip_active(base) ||
-	       (base->ip_receiver_name != MACH_PORT_NULL) ||
-	       (base->ip_destination == IP_NULL));
-	ip_unlock(base);
+		} else if (base->ip_receiver_name != MACH_PORT_NULL) {
+			ipc_space_t space = base->ip_receiver;
 
-	return FALSE;
+			if (space->is_task != TASK_NULL)
+				task = space->is_task;
+		}
+	}
+
+	/*
+	 * Only the base is locked.  If we have to hold or drop task
+	 * importance assertions, we'll have to drop that lock as well.
+	 */
+	if (task != TASK_NULL) {
+		/* take a reference before unlocking base */
+		task_reference(task);
+		(void)task_importance_adjust_internal(task, delta);
+		*taskp = task;
+		ip_unlock(base);
+		dropped = TRUE;
+	} else if (dropped == TRUE) {
+		ip_unlock(base);
+	}
+
+	return dropped;
 }
+
+boolean_t
+ipc_port_importance_delta(ipc_port_t port, int64_t delta)
+{
+	task_t task;
+	boolean_t dropped = ipc_port_importance_delta_internal(port, delta, &task);
+	if (task != TASK_NULL) {
+		task_importance_update(task);
+		task_deallocate(task);
+	}
+	return dropped;
+}
+
+void
+ipc_port_importance_complete(struct ipc_importance_transfer *transfer)
+{
+	if (transfer->new_task != TASK_NULL) {
+		task_importance_update(transfer->new_task);
+		task_deallocate(transfer->new_task);
+	}
+	if (transfer->old_task != TASK_NULL) {
+		if (transfer->old_task != transfer->new_task)
+			task_importance_update(transfer->old_task);
+		task_deallocate(transfer->old_task);
+	}
+	transfer->old_task = transfer->new_task = TASK_NULL;
+}
+
 
 /*
  *	Routine:	ipc_port_lookup_notify
@@ -1290,21 +1620,36 @@ ipc_port_release_sonce(
  */
 
 void
-ipc_port_release_receive(
-	ipc_port_t	port)
+ipc_port_release_receive(ipc_port_t port)
 {
 	ipc_port_t dest;
+	task_t task = TASK_NULL;
+	natural_t assertions;
 
 	if (!IP_VALID(port))
 		return;
-
 	ip_lock(port);
 	assert(ip_active(port));
 	assert(port->ip_receiver_name == MACH_PORT_NULL);
 	dest = port->ip_destination;
-
-	ipc_port_destroy(port); /* consumes ref, unlocks */
-
+	assertions = port->ip_impcount;
+	if (dest != IP_NULL) {
+		/* Detach before unlocking, so later sends cannot donate through dest. */
+		port->ip_destination = IP_NULL;
+		port->ip_tempowner = TRUE;
+		if (assertions && current_thread()->ith_assertions == 0) {
+			ip_unlock(port);
+			ip_lock(dest);
+			if (!ipc_port_importance_delta_internal(dest, -(int64_t)assertions, &task))
+				ip_unlock(dest);
+			if (task != TASK_NULL) {
+				task_importance_update(task);
+				task_deallocate(task);
+			}
+			ip_lock(port);
+		}
+	}
+	ipc_port_destroy(port);
 	if (dest != IP_NULL)
 		ip_release(dest);
 }

@@ -123,11 +123,7 @@ const mach_trap_t	mach_trap_table[MACH_TRAP_TABLE_COUNT] = {
 /* 12 */	MACH_TRAP(_kernelrpc_mach_vm_deallocate_trap, 5, munge_wll, munge_ddd),
 /* 13 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
 /* 14 */	MACH_TRAP(_kernelrpc_mach_vm_protect_trap, 7, munge_wllww, munge_ddddd),
-#if IOS7_COMPAT_PLATFORM
-/* 15 */	MACH_TRAP(ios7lab_mach_vm_map_trap, 8, NULL, NULL),
-#else
-/* 15 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
-#endif
+/* 15 */ MACH_TRAP(_kernelrpc_mach_vm_map_trap, 8, NULL, NULL),
 /* 16 */	MACH_TRAP(_kernelrpc_mach_port_allocate_trap, 3, munge_www, munge_ddd),
 /* 17 */	MACH_TRAP(_kernelrpc_mach_port_destroy_trap, 2, munge_ww, munge_dd),
 /* 18 */	MACH_TRAP(_kernelrpc_mach_port_deallocate_trap, 2, munge_ww, munge_dd),
@@ -136,16 +132,8 @@ const mach_trap_t	mach_trap_table[MACH_TRAP_TABLE_COUNT] = {
 /* 21 */	MACH_TRAP(_kernelrpc_mach_port_insert_right_trap, 4, munge_wwww, munge_dddd),
 /* 22 */	MACH_TRAP(_kernelrpc_mach_port_insert_member_trap, 3, munge_www, munge_ddd),
 /* 23 */	MACH_TRAP(_kernelrpc_mach_port_extract_member_trap, 3, munge_www, munge_ddd),
-#if IOS7_COMPAT_PLATFORM
-/* 24 */	MACH_TRAP(ios7lab_mach_port_construct_trap, 5, NULL, NULL),
-#else
-/* 24 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
-#endif
-#if IOS7_COMPAT_PLATFORM
-/* 25 */	MACH_TRAP(ios7lab_mach_port_destruct_trap, 5, NULL, NULL),
-#else
-/* 25 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
-#endif
+/* 24 */ MACH_TRAP(_kernelrpc_mach_port_construct_trap, 5, NULL, NULL),
+/* 25 */ MACH_TRAP(_kernelrpc_mach_port_destruct_trap, 5, NULL, NULL),
 /* 26 */	MACH_TRAP(mach_reply_port, 0, NULL, NULL),
 /* 27 */	MACH_TRAP(thread_self_trap, 0, NULL, NULL),
 /* 28 */	MACH_TRAP(task_self_trap, 0, NULL, NULL),
@@ -161,13 +149,8 @@ const mach_trap_t	mach_trap_table[MACH_TRAP_TABLE_COUNT] = {
 /* 38 */	MACH_TRAP(semaphore_timedwait_trap, 3, munge_www, munge_ddd),
 /* 39 */	MACH_TRAP(semaphore_timedwait_signal_trap, 4, munge_wwww, munge_dddd),
 /* 40 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
-#if IOS7_COMPAT_PLATFORM
-/* 41 */	MACH_TRAP(ios7lab_mach_port_guard_trap, 5, NULL, NULL),
-/* 42 */	MACH_TRAP(ios7lab_mach_port_unguard_trap, 4, NULL, NULL),
-#else
-/* 41 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
-/* 42 */	MACH_TRAP(kern_invalid, 0, NULL, NULL),
-#endif
+/* 41 */ MACH_TRAP(_kernelrpc_mach_port_guard_trap, 5, NULL, NULL),
+/* 42 */ MACH_TRAP(_kernelrpc_mach_port_unguard_trap, 4, NULL, NULL),
 #if	!defined(CONFIG_EMBEDDED)
 /* 43 */	MACH_TRAP(map_fd, 5, munge_wwwww, munge_ddddd),
 #else

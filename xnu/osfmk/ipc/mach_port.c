@@ -95,6 +95,9 @@
 #include <ipc/ipc_port.h>
 #include <ipc/ipc_pset.h>
 #include <ipc/ipc_right.h>
+#include <kern/ast.h>
+#include <kern/exception.h>
+#include <mach/exception_types.h>
 #include <ipc/ipc_kmsg.h>
 #include <ipc/ipc_labelh.h>
 #include <kern/misc_protos.h>
@@ -1023,7 +1026,7 @@ mach_port_get_context(
 		return kr;
 
 	/* port is locked and active */
-	*context = port->ip_context;
+	*context = port->ip_strict_guard ? 0 : port->ip_context;
 
 	ip_unlock(port);
 	return KERN_SUCCESS;
@@ -1064,7 +1067,13 @@ mach_port_set_context(
 		return kr;
 
 	/* port is locked and active */
-	port->ip_context = context;
+	    if (port->ip_strict_guard) {
+        uint64_t guard = port->ip_context;
+        ip_unlock(port);
+        mach_port_guard_exception(name, context, guard, kGUARD_EXC_SET_CONTEXT);
+        return KERN_INVALID_ARGUMENT;
+    }
+    port->ip_context = context;
 
 	ip_unlock(port);
 	return KERN_SUCCESS;
@@ -1667,7 +1676,8 @@ mach_port_get_attributes(
                 statusp->mps_srights = port->ip_srights > 0;
                 statusp->mps_pdrequest = port->ip_pdrequest != IP_NULL;
                 statusp->mps_nsrequest = port->ip_nsrequest != IP_NULL;
-		statusp->mps_flags = 0;
+		statusp->mps_flags = port->ip_tempowner ?
+			MACH_PORT_STATUS_FLAG_TEMPOWNER : 0;
 
                 *count = MACH_PORT_RECEIVE_STATUS_COUNT;
                 ip_unlock(port);
@@ -1762,6 +1772,23 @@ mach_port_set_attributes(
 			return kr;
 		break;
 	}
+        case MACH_PORT_TEMPOWNER:
+                if (!MACH_PORT_VALID(name))
+                        return KERN_INVALID_RIGHT;
+                kr = ipc_port_translate_receive(space, name, &port);
+                if (kr != KERN_SUCCESS)
+                        return kr;
+                ipc_port_set_tempowner(port);
+                break;
+        case MACH_PORT_IMPORTANCE_RECEIVER:
+                if (!MACH_PORT_VALID(name))
+                        return KERN_INVALID_RIGHT;
+                kr = ipc_port_translate_receive(space, name, &port);
+                if (kr != KERN_SUCCESS)
+                        return kr;
+                port->ip_impdonation = TRUE;
+                ip_unlock(port);
+                break;
         default:
 		return KERN_INVALID_ARGUMENT;
                 /*NOTREACHED*/
@@ -2085,3 +2112,222 @@ mach_set_port_label(
 	return KERN_INVALID_ARGUMENT;
 }
 #endif
+
+
+kern_return_t
+mach_port_guard_exception(mach_port_name_t name, uint64_t inguard __unused,
+	uint64_t portguard, unsigned int reason)
+{
+	thread_t thread = current_thread();
+	if (!(thread->ast & AST_GUARD)) {
+		thread->guard_exc_info.code = ((uint64_t)GUARD_TYPE_MACH_PORT << 61) |
+			((uint64_t)reason << 32) | name;
+		thread->guard_exc_info.subcode = portguard;
+		act_set_astguard(thread);
+	}
+	return KERN_FAILURE;
+}
+
+void
+mach_port_guard_ast(thread_t thread)
+{
+	mach_exception_data_type_t code[EXCEPTION_CODE_MAX];
+	code[0] = thread->guard_exc_info.code;
+	code[1] = thread->guard_exc_info.subcode;
+	thread->guard_exc_info.code = thread->guard_exc_info.subcode = 0;
+	exception_triage(EXC_GUARD, code, EXCEPTION_CODE_MAX);
+	(void)task_terminate_internal(current_task());
+}
+
+static kern_return_t
+mach_port_guard_locked(
+	ipc_port_t		port,
+	uint64_t		guard,
+	boolean_t		strict)
+{
+	if (port->ip_context)
+		return KERN_INVALID_ARGUMENT;
+
+	port->ip_context = guard;
+	port->ip_guarded = 1;
+	port->ip_strict_guard = (strict)?1:0;
+	return KERN_SUCCESS;
+}
+
+static kern_return_t
+mach_port_unguard_locked(
+	ipc_port_t		port,
+	mach_port_name_t	name,
+	uint64_t		guard)
+{
+	/* Port locked and active */
+	if (!port->ip_guarded) {
+		/* Port already unguarded; Raise exception */
+		mach_port_guard_exception(name, guard, 0, kGUARD_EXC_UNGUARDED);
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	if (port->ip_context != guard) {
+		/* Incorrect guard; Raise exception */
+		mach_port_guard_exception(name, guard, port->ip_context, kGUARD_EXC_INCORRECT_GUARD);
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	port->ip_context = 0;
+	port->ip_guarded = port->ip_strict_guard = 0;
+	return KERN_SUCCESS;
+}
+
+kern_return_t
+mach_port_construct(
+	ipc_space_t		space,
+	mach_port_options_t	*options,
+	uint64_t		context,
+	mach_port_name_t	*name)
+{
+	kern_return_t		kr;
+	ipc_port_t		port;
+
+	if (space == IS_NULL)
+		return (KERN_INVALID_TASK);
+
+	if ((options->flags & ~0x3fU) || options->reserved[0] || options->reserved[1])
+		return KERN_INVALID_ARGUMENT;
+
+	/* Allocate a new port in the IPC space */
+	kr = ipc_port_alloc(space, name, &port);
+	if (kr != KERN_SUCCESS)
+		return kr;
+
+	/* Port locked and active */
+	if (options->flags & MPO_CONTEXT_AS_GUARD) {
+		kr = mach_port_guard_locked(port, (uint64_t) context, (options->flags & MPO_STRICT));
+		/* A newly allocated and locked port should always be guarded successfully */
+		assert(kr == KERN_SUCCESS);
+	} else {
+		port->ip_context = context;
+	}
+
+	/* Unlock port */
+	ip_unlock(port);
+
+	/* Set port attributes as requested */
+
+	if (options->flags & MPO_QLIMIT) {
+		kr = mach_port_set_attributes(space, *name, MACH_PORT_LIMITS_INFO,
+					      (mach_port_info_t)&options->mpl, sizeof(options->mpl)/sizeof(int));
+		if (kr != KERN_SUCCESS)
+			goto cleanup;
+	}
+
+	if (options->flags & MPO_TEMPOWNER) {
+		kr = mach_port_set_attributes(space, *name, MACH_PORT_TEMPOWNER, NULL, 0);
+		if (kr != KERN_SUCCESS)
+			goto cleanup;
+	}
+	if (options->flags & MPO_IMPORTANCE_RECEIVER) {
+		kr = mach_port_set_attributes(space, *name, MACH_PORT_IMPORTANCE_RECEIVER, NULL, 0);
+		if (kr != KERN_SUCCESS)
+			goto cleanup;
+	}
+
+	if (options->flags & MPO_INSERT_SEND_RIGHT) {
+		kr = ipc_object_copyin(space, *name, MACH_MSG_TYPE_MAKE_SEND, (ipc_object_t *)&port);
+		if (kr != KERN_SUCCESS)
+			goto cleanup;
+
+		kr = mach_port_insert_right(space, *name, port, MACH_MSG_TYPE_PORT_SEND);
+		if (kr != KERN_SUCCESS) {
+			ipc_port_release_send(port);
+			goto cleanup;
+		}
+	}
+
+	return KERN_SUCCESS;
+
+cleanup:
+	/* Attempt to destroy port. If its already destroyed by some other thread, we're done */
+	(void) mach_port_destruct(space, *name, 0, context);
+	return kr;
+}
+
+kern_return_t
+mach_port_destruct(
+	ipc_space_t		space,
+	mach_port_name_t	name,
+	mach_port_delta_t	srdelta,
+	uint64_t		guard)
+{
+	kern_return_t		kr;
+	ipc_entry_t		entry;
+
+	if (space == IS_NULL)
+		return KERN_INVALID_TASK;
+
+	if (!MACH_PORT_VALID(name))
+		return KERN_INVALID_NAME;
+
+	/* Remove reference for receive right */
+	kr = ipc_right_lookup_write(space, name, &entry);
+	if (kr != KERN_SUCCESS)
+		return kr;
+	/* space is write-locked and active */
+	kr = ipc_right_destruct(space, name, entry, srdelta, guard);	/* unlocks */
+
+	return kr;
+}
+
+kern_return_t
+mach_port_guard(
+	ipc_space_t		space,
+	mach_port_name_t	name,
+	uint64_t		guard,
+	boolean_t		strict)
+{
+	kern_return_t		kr;
+	ipc_port_t		port;
+
+	if (space == IS_NULL)
+		return KERN_INVALID_TASK;
+
+	if (!MACH_PORT_VALID(name))
+		return KERN_INVALID_NAME;
+
+	/* Guard can be applied only to receive rights */
+	kr = ipc_port_translate_receive(space, name, &port);
+	if (kr != KERN_SUCCESS)
+		return kr;
+
+	/* Port locked and active */
+	kr = mach_port_guard_locked(port, guard, strict);
+	ip_unlock(port);
+
+	return kr;
+
+}
+
+kern_return_t
+mach_port_unguard(
+	ipc_space_t		space,
+	mach_port_name_t	name,
+	uint64_t		guard)
+{
+
+	kern_return_t		kr;
+	ipc_port_t		port;
+
+	if (space == IS_NULL)
+		return KERN_INVALID_TASK;
+
+	if (!MACH_PORT_VALID(name))
+		return KERN_INVALID_NAME;
+
+	kr = ipc_port_translate_receive(space, name, &port);
+	if (kr != KERN_SUCCESS)
+		return kr;
+
+	/* Port locked and active */
+	kr = mach_port_unguard_locked(port, name, guard);
+	ip_unlock(port);
+	return kr;
+}

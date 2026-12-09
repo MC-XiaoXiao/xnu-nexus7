@@ -238,6 +238,20 @@ iokit_release_port_send( ipc_port_t port )
     ipc_port_release_send( port );
 }
 
+/* Caller retains the notification right. Keep IPC queue layout/locking in
+ * the Mach bridge rather than exposing private port fields to drivers. */
+EXTERN boolean_t
+iokit_notification_port_has_messages( ipc_port_t port )
+{
+    if (!IP_VALID(port)) return FALSE;
+    spl_t level = splsched();
+    imq_lock(&port->ip_messages);
+    boolean_t queued = port->ip_messages.imq_msgcount != 0;
+    imq_unlock(&port->ip_messages);
+    splx(level);
+    return queued;
+}
+
 extern lck_mtx_t iokit_obj_to_port_binding_lock;
 
 EXTERN void

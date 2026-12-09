@@ -141,6 +141,11 @@ extern kern_return_t ipc_right_destroy(
 	mach_port_name_t	name,
 	ipc_entry_t		entry);
 
+/* Destroy a receive right and adjust send references with its guard. */
+extern kern_return_t ipc_right_destruct(
+	ipc_space_t space, mach_port_name_t name, ipc_entry_t entry,
+	mach_port_delta_t srdelta, uint64_t guard);
+
 /* Release a send/send-once/dead-name user reference */
 extern kern_return_t ipc_right_dealloc(
 	ipc_space_t		space,
@@ -180,6 +185,7 @@ extern kern_return_t ipc_right_copyin(
 	ipc_object_t		*objectp,
 	ipc_port_t		*sorightp,
 	ipc_port_t		*releasep,
+	struct task		**importance_taskp,
 	queue_t			links);
 
 /* Undo the effects of an ipc_right_copyin */
@@ -201,13 +207,15 @@ extern kern_return_t ipc_right_copyin_two(
 	ipc_port_t		*releasep);
 
 /* Copyout a capability to a space */
+struct ipc_importance_transfer;
 extern kern_return_t ipc_right_copyout(
 	ipc_space_t		space,
 	mach_port_name_t	name,
 	ipc_entry_t		entry,
 	mach_msg_type_name_t	msgt_name,
 	boolean_t		overflow,
-	ipc_object_t		object);
+	ipc_object_t		object,
+	struct ipc_importance_transfer *transfer);
 
 /* Reanme a capability */
 extern kern_return_t ipc_right_rename(

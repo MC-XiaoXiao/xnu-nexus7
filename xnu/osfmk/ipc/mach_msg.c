@@ -359,13 +359,13 @@ mach_msg_send(
 	trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
 	trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
 	
-	mr = ipc_kmsg_copyin(kmsg, space, map, option & MACH_SEND_NOTIFY);
+	mr = ipc_kmsg_copyin(kmsg, space, map, &option);
 	if (mr != MACH_MSG_SUCCESS) {
 		ipc_kmsg_free(kmsg);
 		return mr;
 	}
 
-	mr = ipc_kmsg_send(kmsg, option & MACH_SEND_TIMEOUT, send_timeout);
+	mr = ipc_kmsg_send(kmsg, option, send_timeout);
 	if (mr != MACH_MSG_SUCCESS) {
 	    mr |= ipc_kmsg_copyout_pseudo(kmsg, space, map, MACH_MSG_BODY_NULL);
 	    (void) memcpy((void *) msg, (const void *) kmsg->ikm_header, 
@@ -411,6 +411,7 @@ mach_msg_receive_results(void)
 	ipc_kmsg_t        kmsg = self->ith_kmsg;
 	mach_port_seqno_t seqno = self->ith_seqno;
 	mach_msg_trailer_size_t trailer_size;
+	boolean_t importance = FALSE;
 #if BOARD_CONFIG_QSD8250_LEO
     uint32_t leo_rpc060_receive_seq=leo_rpc060_receive_begin(self,mr,mr==MACH_MSG_SUCCESS?kmsg->ikm_header:0);
 #endif
@@ -462,12 +463,15 @@ mach_msg_receive_results(void)
 	      goto out;
 	    }
 		  
+	    (void)ipc_kmsg_receive_importance(kmsg, current_task(), FALSE);
 	    if (msg_receive_error(kmsg, msg_addr, option, seqno, space)
 		== MACH_RCV_INVALID_DATA)
 	      mr = MACH_RCV_INVALID_DATA;
 	  }
 	  goto out;
 	}
+
+	importance = ipc_kmsg_receive_importance(kmsg, current_task(), TRUE);
 
 	trailer_size = ipc_kmsg_add_trailer(kmsg, space, option, self, seqno, FALSE, 
 			kmsg->ikm_header->msgh_remote_port->ip_context);
@@ -507,6 +511,8 @@ mach_msg_receive_results(void)
 				mr = MACH_RCV_INVALID_DATA;
 		} 
 		else {
+			if (importance)
+				kmsg->ikm_header->msgh_bits &= ~MACH_MSGH_BITS_RAISEIMP;
 			if (msg_receive_error(kmsg, msg_addr, option, seqno, space) 
 						== MACH_RCV_INVALID_DATA)
 				mr = MACH_RCV_INVALID_DATA;
@@ -518,6 +524,9 @@ mach_msg_receive_results(void)
 			  kmsg->ikm_header->msgh_size + 
 			  trailer_size);
  out:
+	if (importance && (mr == MACH_RCV_INVALID_DATA ||
+	    (mr & ~MACH_MSG_MASK) == MACH_RCV_HEADER_ERROR))
+		(void)task_importance_drop_external_assertion(current_task(), 1);
 #if BOARD_CONFIG_QSD8250_LEO
     leo_rpc060_note(leo_rpc060_receive_seq,LEO_RPC060_DONE,(uint32_t)mr,0);
 #endif
@@ -592,7 +601,8 @@ mach_msg_overwrite_trap(
 	struct mach_msg_overwrite_trap_args *args)
 {
   	mach_vm_address_t	msg_addr = args->msg;
-	mach_msg_option_t	option = args->option;
+	mach_msg_option_t	option = args->option &
+	    ~(MACH_SEND_ALWAYS | MACH_SEND_TRAILER | MACH_SEND_IMPORTANCE);
 	mach_msg_size_t		send_size = args->send_size;
 	mach_msg_size_t		rcv_size = args->rcv_size;
 	mach_port_name_t	rcv_name = args->rcv_name;
@@ -649,7 +659,7 @@ mach_msg_overwrite_trap(
                    proc_selfpid(), lab_send_id, kmsg->ikm_header->msgh_size,
                    (unsigned)kmsg->ikm_header->msgh_remote_port, kmsg->ikm_header->msgh_bits, option);
 #endif
-		mr = ipc_kmsg_copyin(kmsg, space, map, option & MACH_SEND_NOTIFY);
+		mr = ipc_kmsg_copyin(kmsg, space, map, &option);
 #if BOARD_CONFIG_QSD8250_LEO
         leo_rpc060_note(leo_rpc060_seq,mr==MACH_MSG_SUCCESS?LEO_RPC060_COPYIN:LEO_RPC060_DONE,(uint32_t)mr,0);
 #endif
@@ -682,7 +692,7 @@ mach_msg_overwrite_trap(
                    lab_send_id, receiver_task, receiver_name);
         }
 #endif
-		mr = ipc_kmsg_send(kmsg, option & MACH_SEND_TIMEOUT, msg_timeout);
+		mr = ipc_kmsg_send(kmsg, option, msg_timeout);
 #if BOARD_CONFIG_QSD8250_LEO
         leo_rpc060_note(leo_rpc060_seq,mr==MACH_MSG_SUCCESS?LEO_RPC060_SEND:LEO_RPC060_DONE,(uint32_t)mr,0);
 #endif

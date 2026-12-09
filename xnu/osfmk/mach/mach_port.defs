@@ -518,4 +518,25 @@ routine	mach_port_kobject(
 	out	object_addr	: mach_vm_address_t);
 
 
+/* Append only: preserve every older MIG routine number. */
+routine mach_port_construct(
+        task : ipc_space_t;
+        options : mach_port_options_ptr_t;
+        context : uint64_t;
+    out name : mach_port_name_t);
+routine mach_port_destruct(
+        task : ipc_space_t;
+        name : mach_port_name_t;
+        srdelta : mach_port_delta_t;
+        guard : uint64_t);
+routine mach_port_guard(
+        task : ipc_space_t;
+        name : mach_port_name_t;
+        guard : uint64_t;
+        strict : boolean_t);
+routine mach_port_unguard(
+        task : ipc_space_t;
+        name : mach_port_name_t;
+        guard : uint64_t);
+
 /* vim: set ft=c : */

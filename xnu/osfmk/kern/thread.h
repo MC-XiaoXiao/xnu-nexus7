@@ -332,6 +332,7 @@ struct thread {
 
 	/* IPC data structures */
 	struct ipc_kmsg_queue ith_messages;
+	natural_t ith_assertions;		/* recursive port destruction */
 	mach_port_t ith_rpc_reply;			/* reply port for kernel RPCs */
 
 	/* Ast/Halt data structures */
@@ -437,6 +438,11 @@ struct thread {
 	uint16_t			callout_woken_from_icontext:1,
 					callout_woken_from_platform_idle:1,
 					thread_bitfield_unused:14;
+	/* Deferred Mach port guard exception; retain existing field offsets. */
+	struct {
+		uint64_t code;
+		uint64_t subcode;
+	} guard_exc_info;
 
 };
 
@@ -746,6 +752,7 @@ extern	void	thread_yield_internal(
  */
 #define THREAD_CPULIMIT_BLOCK		0x1
 #define THREAD_CPULIMIT_EXCEPTION	0x2
+#define THREAD_CPULIMIT_DISABLE		0x3
 
 struct _thread_ledger_indices {
 	int cpu_time;

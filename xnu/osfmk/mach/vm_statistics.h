@@ -192,6 +192,19 @@ struct vm_extmod_statistics {
 typedef struct vm_extmod_statistics *vm_extmod_statistics_t;
 typedef struct vm_extmod_statistics vm_extmod_statistics_data_t;
 
+typedef struct vm_purgeable_stat {
+	uint64_t count;
+	uint64_t size;
+} vm_purgeable_stat_t;
+
+struct vm_purgeable_info {
+	vm_purgeable_stat_t fifo_data[8];
+	vm_purgeable_stat_t obsolete_data;
+	vm_purgeable_stat_t lifo_data[8];
+};
+
+typedef struct vm_purgeable_info *vm_purgeable_info_t;
+
 
 /* included for the vm_map_page_query call */
 
@@ -219,6 +232,18 @@ struct pmap_statistics {
 	integer_t	resident_count;	/* # of pages mapped (total)*/
 	integer_t	resident_max;	/* # of pages mapped (peak) */
 	integer_t	wired_count;	/* # of pages wired */
+
+	integer_t	device;
+	integer_t	device_peak;
+	integer_t	internal;
+	integer_t	internal_peak;
+	integer_t	external;
+	integer_t	external_peak;
+	integer_t	reusable;
+	integer_t	reusable_peak;
+	uint64_t	compressed;
+	uint64_t	compressed_peak;
+	uint64_t	compressed_lifetime;
 };
 
 typedef struct pmap_statistics	*pmap_statistics_t;

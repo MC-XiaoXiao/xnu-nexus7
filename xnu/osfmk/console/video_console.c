@@ -182,11 +182,13 @@ MACRO_END
 #else
 static hw_lock_data_t vcputc_lock;
 
-#define VCPUTC_LOCK_INIT()
+/* ARM now brings secondary CPUs online: cursor, attributes and glyph stores
+ * must share the same IRQ-safe lock, including early console takeover. */
+#define VCPUTC_LOCK_INIT() hw_lock_init(&vcputc_lock)
 
-#define VCPUTC_LOCK_LOCK()
+#define VCPUTC_LOCK_LOCK() hw_lock_lock(&vcputc_lock)
 
-#define VCPUTC_LOCK_UNLOCK()
+#define VCPUTC_LOCK_UNLOCK() hw_lock_unlock(&vcputc_lock)
 
 #endif
 

@@ -295,6 +295,38 @@ typedef struct mach_task_basic_info       *mach_task_basic_info_t;
 #define MACH_TASK_BASIC_INFO_COUNT   \
                 (sizeof(mach_task_basic_info_data_t) / sizeof(natural_t))
 
+#define TASK_VM_INFO		22
+#define TASK_VM_INFO_PURGEABLE	23
+struct task_vm_info {
+	uint64_t	virtual_size;	    /* virtual memory size (bytes) */
+	integer_t	region_count;	    /* number of memory regions */
+	integer_t	page_size;
+	uint64_t	resident_size;	    /* resident memory size (bytes) */
+	uint64_t	resident_size_peak; /* peak resident size (bytes) */
+
+	uint64_t	device;
+	uint64_t	device_peak;
+	uint64_t	internal;
+	uint64_t	internal_peak;
+	uint64_t	external;
+	uint64_t	external_peak;
+	uint64_t	reusable;
+	uint64_t	reusable_peak;
+	uint64_t	purgeable_volatile_pmap;
+	uint64_t	purgeable_volatile_resident;
+	uint64_t	purgeable_volatile_virtual;
+	uint64_t	compressed;
+	uint64_t	compressed_peak;
+	uint64_t	compressed_lifetime;
+};
+typedef struct task_vm_info	task_vm_info_data_t;
+typedef struct task_vm_info	*task_vm_info_t;
+#define TASK_VM_INFO_COUNT	((mach_msg_type_number_t) \
+		(sizeof (task_vm_info_data_t) / sizeof (natural_t)))
+
+
+typedef struct vm_purgeable_info task_purgable_info_t;
+
 /*
  * Obsolete interfaces.
  */

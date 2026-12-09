@@ -94,6 +94,8 @@
 #include <kern/queue.h>
 #include <kern/sched.h>
 #include <kern/sched_prim.h>
+
+int cpu_throttle_enabled = 1;
 #include <kern/syscall_subr.h>
 #include <kern/task.h>
 #include <kern/thread.h>
@@ -1944,7 +1946,7 @@ thread_select_idle(
 	/* Identify non-promoted threads which have requested a
 	 * "background" priority.
 	 */
-	else if ((thread->sched_pri <= MAXPRI_THROTTLE) &&
+	else if (cpu_throttle_enabled && (thread->sched_pri <= MAXPRI_THROTTLE) &&
 			 (thread->priority <= MAXPRI_THROTTLE))
 		thread_tell_urgency(THREAD_URGENCY_BACKGROUND, thread->sched_pri, thread->priority);
 	else
@@ -2503,7 +2505,7 @@ thread_dispatch(
 		/* Identify non-promoted threads which have requested a
 		 * "background" priority.
 		 */
-		else if ((self->sched_pri <= MAXPRI_THROTTLE) &&
+		else if (cpu_throttle_enabled && (self->sched_pri <= MAXPRI_THROTTLE) &&
 			(self->priority <= MAXPRI_THROTTLE))
 			thread_tell_urgency(THREAD_URGENCY_BACKGROUND, self->sched_pri, self->priority);
 		else
@@ -4054,6 +4056,15 @@ static thread_t	steal_thread_disabled(
 #endif /* CONFIG_SCHED_TRADITIONAL */
 
 
+void
+sys_override_cpu_throttle(int flag)
+{
+	if (flag == CPU_THROTTLE_ENABLE)
+		cpu_throttle_enabled = 1;
+	if (flag == CPU_THROTTLE_DISABLE)
+		cpu_throttle_enabled = 0;
+}
+
 int
 thread_get_urgency(uint64_t *rt_period, uint64_t *rt_deadline)
 {
@@ -4076,7 +4087,7 @@ thread_get_urgency(uint64_t *rt_period, uint64_t *rt_deadline)
 			    (thread->realtime.deadline >> 32), thread->realtime.deadline, 0);
 
 			return (THREAD_URGENCY_REAL_TIME);
-		} else if ((thread->sched_pri <= MAXPRI_THROTTLE) &&
+		} else if (cpu_throttle_enabled && (thread->sched_pri <= MAXPRI_THROTTLE) &&
 		    (thread->priority <= MAXPRI_THROTTLE)) {
 			KERNEL_DEBUG(MACHDBG_CODE(DBG_MACH_SCHED, MACH_SCHED_GET_URGENCY), THREAD_URGENCY_BACKGROUND, thread->sched_pri, thread->priority, 0, 0);
 			return (THREAD_URGENCY_BACKGROUND);

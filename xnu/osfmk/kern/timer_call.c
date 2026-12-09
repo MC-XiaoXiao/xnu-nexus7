@@ -340,7 +340,10 @@ timer_call_enter_internal(
 	if ((flags & TIMER_CALL_CRITICAL) == 0 &&
 	     mach_timer_coalescing_enabled) {
 		slop = timer_call_slop(deadline);
-		deadline += slop;
+		if (UINT64_MAX - deadline <= slop)
+			deadline = UINT64_MAX;
+		else
+			deadline += slop;
 	}
 
 #if	defined(__i386__) || defined(__x86_64__) || defined(__arm__)	

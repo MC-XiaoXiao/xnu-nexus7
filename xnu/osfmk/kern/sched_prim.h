@@ -336,6 +336,9 @@ extern void	active_rt_threads(
 __BEGIN_DECLS
 
 #ifdef	XNU_KERNEL_PRIVATE
+#define CPU_THROTTLE_DISABLE 0
+#define CPU_THROTTLE_ENABLE 1
+extern void sys_override_cpu_throttle(int flag);
 
 extern boolean_t		assert_wait_possible(void);
 

@@ -191,6 +191,11 @@ kernel_bootstrap(void)
 	kernel_bootstrap_kprintf("calling vm_mem_bootstrap\n");
 	vm_mem_bootstrap();
 
+#ifdef MACH_BSD
+	kernel_bootstrap_kprintf("calling cs_init\n");
+	cs_init();
+#endif
+
 	kernel_bootstrap_kprintf("calling vm_mem_init\n");
 	vm_mem_init();
 

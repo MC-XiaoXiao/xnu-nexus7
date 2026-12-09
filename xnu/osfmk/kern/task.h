@@ -161,6 +161,7 @@ The bit defns of the policy states
 #define TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_PASSIVE	0x02
 #define TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE	0x03
 #define TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_UTILITY	0x04
+#define TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_STANDARD	0x05
 #define TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_DEFAULT	TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS
 
 /* Hardware GPU access attributes */
@@ -261,6 +262,16 @@ struct task {
 
 	integer_t		priority;			/* base priority for threads */
 	integer_t		max_priority;		/* maximum priority for threads */
+	integer_t		importance;		/* BSD nice adjustment */
+	integer_t		requested_priority;
+	integer_t		requested_max_priority;
+	integer_t		task_apptype;
+	boolean_t		imp_receiver;
+	boolean_t		imp_donor;
+	boolean_t		imp_boosted;
+	decl_lck_spin_data(, task_imp_lock)
+	uint64_t		task_imp_assertcnt;
+	uint32_t		task_imp_externcnt;
 
 	/* Task security and audit tokens */
 	security_token_t sec_token;
@@ -277,6 +288,7 @@ struct task {
 	decl_lck_mtx_data(,itk_lock_data)
 	struct ipc_port *itk_self;	/* not a right, doesn't hold ref */
 	struct ipc_port *itk_nself;	/* not a right, doesn't hold ref */
+	struct ipc_port *itk_resume;	/* receive right for suspension tokens */
 	struct ipc_port *itk_sself;	/* a send right */
 	struct exception_action exc_actions[EXC_TYPES_COUNT];
 		 			/* a send right each valid element  */
@@ -343,6 +355,10 @@ struct task {
 
 	boolean_t pidsuspended; /* pid_suspend called; no threads can execute */
 	boolean_t frozen;       /* frozen; private resident pages committed to swap */
+	struct task_requested_policy requested_policy;
+	struct task_effective_policy effective_policy;
+	struct task_pended_policy    pended_policy;
+
 	process_policy_t ext_appliedstate;	/* externally applied actions */
 	process_policy_t ext_policystate;	/* externally defined process policy states*/
 	process_policy_t appliedstate;		/* self applied acions */
@@ -367,11 +383,13 @@ struct task {
 	/* Statistics accumulated for terminated threads from this task */
 	uint32_t	task_timer_wakeups_bin_1;
 	uint32_t	task_timer_wakeups_bin_2;
+	int		task_volatile_objects;	/* owned volatile VM objects */
 };
 
 #define task_lock(task)		lck_mtx_lock(&(task)->lock)
 #define task_lock_try(task)	lck_mtx_try_lock(&(task)->lock)
 #define task_unlock(task)	lck_mtx_unlock(&(task)->lock)
+#define task_lock_assert_owned(task) lck_mtx_assert(&(task)->lock, LCK_MTX_ASSERT_OWNED)
 
 #if CONFIG_MACF_MACH
 #define maclabel label->lh_label
@@ -535,6 +553,12 @@ extern vm_map_t get_task_map_reference(task_t);
 extern vm_map_t	swap_task_map(task_t, thread_t, vm_map_t, boolean_t);
 extern pmap_t	get_task_pmap(task_t);
 extern uint64_t	get_task_resident_size(task_t);
+extern uint64_t	get_task_phys_footprint(task_t);
+extern uint64_t	get_task_phys_footprint_max(task_t);
+extern kern_return_t task_set_phys_footprint_limit_internal(task_t, int, int *, boolean_t);
+extern kern_return_t task_set_phys_footprint_limit_internal_bytes(task_t, ledger_amount_t, boolean_t);
+extern kern_return_t task_get_phys_footprint_limit(task_t, int *);
+extern void task_power_info_locked(task_t, task_power_info_t);
 
 extern boolean_t	is_kerneltask(task_t task);
 
@@ -562,8 +586,75 @@ struct _task_ledger_indices {
 	int wired_mem;
 	int platform_idle_wakeups;
 	int interrupt_wakeups;
+	int iokit_mem;
+	int phys_footprint;
+	int phys_compressed;
 };
 extern struct _task_ledger_indices task_ledgers;
+
+/* Begin task_policy */
+
+/* value */
+#define TASK_POLICY_DISABLE             0x0
+#define TASK_POLICY_ENABLE              0x1
+
+/* category */
+#define TASK_POLICY_INTERNAL            0x0
+#define TASK_POLICY_EXTERNAL            0x1
+#define TASK_POLICY_ATTRIBUTE           0x2
+
+/* for tracing */
+#define TASK_POLICY_TASK                0x4
+#define TASK_POLICY_THREAD              0x8
+
+/* flavors (also DBG_IMPORTANCE subclasses  0x20 - 0x3F) */
+
+/* internal or external, thread or task */
+#define TASK_POLICY_DARWIN_BG           0x21
+#define TASK_POLICY_IOPOL               0x22
+#define TASK_POLICY_IO                  0x23
+#define TASK_POLICY_PASSIVE_IO          0x24
+
+/* internal or external, task only */
+#define TASK_POLICY_DARWIN_BG_AND_GPU   0x25
+#define TASK_POLICY_GPU_DENY            0x26
+
+/* internal, task only */
+#define TASK_POLICY_DARWIN_BG_IOPOL     0x27
+
+/* task-only attributes */
+#define TASK_POLICY_TAL                 0x28
+#define TASK_POLICY_BOOST               0x29
+#define TASK_POLICY_ROLE                0x2A
+#define TASK_POLICY_SUPPRESSED_CPU      0x2B
+#define TASK_POLICY_TERMINATED          0x2C
+#define TASK_POLICY_NEW_SOCKETS_BG      0x2D
+#define TASK_POLICY_LOWPRI_CPU          0x2E
+#define TASK_POLICY_LATENCY_QOS         0x2F
+#define TASK_POLICY_THROUGH_QOS         0x30
+#define TASK_POLICY_WATCHERS_BG         0x31
+
+/* thread-only attributes */
+#define TASK_POLICY_PIDBIND_BG          0x32
+#define TASK_POLICY_WORKQ_BG            0x33
+
+#define TASK_POLICY_MAX                 0x3F
+
+/* IO Throttle tiers */
+#define THROTTLE_LEVEL_NONE     -1
+#define	THROTTLE_LEVEL_TIER0     0      /* IOPOL_NORMAL, IOPOL_DEFAULT, IOPOL_PASSIVE */
+
+#define THROTTLE_LEVEL_THROTTLED 1
+#define THROTTLE_LEVEL_TIER1     1      /* IOPOL_STANDARD */
+#define THROTTLE_LEVEL_TIER2     2      /* IOPOL_UTILITY */
+#define THROTTLE_LEVEL_TIER3     3      /* IOPOL_THROTTLE */
+
+#define THROTTLE_LEVEL_START     0
+#define THROTTLE_LEVEL_END       3
+
+extern int proc_get_task_policy(task_t, thread_t, int, int);
+extern int proc_get_effective_task_policy(task_t, int);
+extern int proc_get_effective_thread_policy(thread_t, int);
 
 int proc_get_task_bg_policy(task_t task);
 int proc_get_thread_bg_policy(task_t task, uint64_t tid);
@@ -616,6 +707,14 @@ thread_t task_findtid(task_t, uint64_t);
 #define TASK_RUSECPU_FLAGS_PROC_LIMIT	0x1
 #define TASK_RUSECPU_FLAGS_PERTHR_LIMIT	0x2
 #define TASK_RUSECPU_FLAGS_DEADLINE		0x4
+#define TASK_RUSECPU_FLAGS_FATAL_CPUMON		0x8
+#define TASK_RUSECPU_FLAGS_FATAL_WAKEUPSMON	0x10
+#define TASK_RUSECPU_FLAGS_PHYS_FOOTPRINT_EXCEPTION 0x20
+
+extern kern_return_t task_cpu_usage_monitor_ctl(task_t task, uint32_t *flags);
+extern kern_return_t task_wakeups_monitor_ctl(task_t task, uint32_t *flags,
+    int32_t *rate_hz);
+extern int task_disable_cpumon(task_t task);
 
 #define PROC_POLICY_OSX_APPTYPE_NONE		0
 #if CONFIG_EMBEDDED
@@ -629,7 +728,21 @@ thread_t task_findtid(task_t, uint64_t);
 #define PROC_POLICY_OSX_APPTYPE_DBCLIENT	2	/* Not a bug, just rename of widget */
 #endif
 
-void proc_set_task_apptype(task_t task, int type, thread_t thread);
+void proc_set_task_apptype_legacy(task_t task, int type, thread_t thread);
+void proc_set_task_apptype(task_t task, int type);
+void task_importance_init(task_t task, task_t parent);
+void task_importance_mark_donor(task_t task, boolean_t donating);
+void task_importance_mark_receiver(task_t task, boolean_t receiving);
+boolean_t task_is_importance_donor(task_t task);
+boolean_t task_is_importance_receiver(task_t task);
+int task_importance_hold_internal_assertion(task_t task, uint32_t count);
+int task_importance_drop_internal_assertion(task_t task, uint32_t count);
+int task_importance_hold_external_assertion(task_t task, uint32_t count);
+int task_importance_drop_external_assertion(task_t task, uint32_t count);
+int task_importance_externalize_assertion(task_t task, uint32_t count, int sender_pid);
+int task_importance_adjust_internal(task_t task, int64_t delta);
+void task_importance_update(task_t task);
+void task_add_importance_watchport(task_t task, int pid, mach_port_t port, int *boostp);
 int proc_disable_task_apptype(task_t task, int policy_subtype);
 int proc_enable_task_apptype(task_t task, int policy_subtype);
 
@@ -675,6 +788,11 @@ extern boolean_t get_task_frozen(task_t);
 
 /* Convert from a task to a port */
 extern ipc_port_t convert_task_to_port(task_t);
+extern ipc_port_t convert_task_suspension_token_to_port(task_suspension_token_t);
+extern kern_return_t task_suspend_internal(task_t);
+extern kern_return_t task_resume_internal(task_suspension_token_t);
+extern void task_suspension_token_deallocate(task_suspension_token_t);
+extern boolean_t task_suspension_notify(mach_msg_header_t *);
 
 /* Convert from a task name to a port */
 extern ipc_port_t convert_task_name_to_port(task_name_t);

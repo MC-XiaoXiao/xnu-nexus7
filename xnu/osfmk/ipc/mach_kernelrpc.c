@@ -27,6 +27,9 @@
  */
 
 #include <mach/mach_types.h>
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+#include <pexpert/pexpert.h>
+#endif
 #include <mach/mach_traps.h>
 #include <mach/mach_vm_server.h>
 #include <mach/mach_port_server.h>
@@ -34,6 +37,7 @@
 #include <kern/task.h>
 #include <kern/ipc_tt.h>
 #include <vm/vm_protos.h>
+#include <mach/vm_statistics.h>
 
 #include <arm/ios7_compat.h>
 #if IOS7_COMPAT_PLATFORM
@@ -399,6 +403,10 @@ done:
 int
 _kernelrpc_mach_vm_allocate_trap(struct _kernelrpc_mach_vm_allocate_trap_args *args)
 {
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    typedef char allocate_wire_size[(sizeof(*args) == 20) ? 1 : -1];
+    typedef char allocate_wire_flags[(__builtin_offsetof(struct _kernelrpc_mach_vm_allocate_trap_args, flags) == 16) ? 1 : -1];
+#endif
 /* IOS7LEO_VM_BEGIN */
 #if BOARD_CONFIG_QSD8250_LEO
     return ios7leo_vm_allocate((struct ios7leo_vm_allocate_wire *)args);
@@ -421,6 +429,15 @@ _kernelrpc_mach_vm_allocate_trap(struct _kernelrpc_mach_vm_allocate_trap_args *a
 		goto done;
 
 	rv = mach_vm_allocate(task->map, &addr, args->size, args->flags);
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    static unsigned int logged;
+    int trace = 0;
+    if (logged < 16 && PE_parse_boot_argn("nexus7_trace_user", &trace, sizeof(trace)) && trace) {
+        ++logged;
+        printf("[nexus7-vm] allocate size=%llx flags=%x result=%d address=%llx\n",
+               args->size, args->flags, rv, addr);
+    }
+#endif
 	if (rv == KERN_SUCCESS)
 		rv = copyout(&addr, args->addr, sizeof (addr));
 	
@@ -619,4 +636,96 @@ done:
 	if (task)
 		task_deallocate(task);
 	return (rv);
+}
+
+int
+_kernelrpc_mach_vm_map_trap(struct _kernelrpc_mach_vm_map_trap_args *args)
+{
+	task_t task = port_name_to_task(args->target);
+	mach_vm_address_t addr;
+	int rv = MACH_SEND_INVALID_DEST;
+
+	if (task != current_task())
+		goto done;
+	if (copyin(args->addr, &addr, sizeof(addr)))
+		goto done;
+	if ((uint64_t)args->size > UINT32_MAX || (uint64_t)args->mask > UINT32_MAX ||
+	    (!(args->flags & VM_FLAGS_ANYWHERE) && (uint64_t)addr > UINT32_MAX)) {
+		rv = KERN_INVALID_ARGUMENT;
+		goto done;
+	}
+	if (args->flags & VM_FLAGS_ANYWHERE)
+		addr = 0;
+	rv = mach_vm_map(task->map, &addr, args->size, args->mask, args->flags,
+	    IPC_PORT_NULL, 0, FALSE, args->cur_protection, VM_PROT_ALL, VM_INHERIT_DEFAULT);
+	if (rv == KERN_SUCCESS)
+		rv = copyout(&addr, args->addr, sizeof(addr));
+done:
+	if (task)
+		task_deallocate(task);
+	return rv;
+}
+
+int
+_kernelrpc_mach_port_construct_trap(struct _kernelrpc_mach_port_construct_args *args)
+{
+	task_t task = port_name_to_task(args->target);
+	mach_port_options_t options;
+	mach_port_name_t name;
+	int rv = MACH_SEND_INVALID_DEST;
+
+	if (task != current_task())
+		goto done;
+	if (copyin(args->options, &options, sizeof(options)))
+		goto done;
+	rv = mach_port_construct(task->itk_space, &options, args->context, &name);
+	if (rv == KERN_SUCCESS) {
+		rv = copyout(&name, args->name, sizeof(name));
+		if (rv)
+			(void)mach_port_destruct(task->itk_space, name,
+			    (options.flags & MPO_INSERT_SEND_RIGHT) ? -1 : 0, args->context);
+	}
+done:
+	if (task)
+		task_deallocate(task);
+	return rv;
+}
+
+int
+_kernelrpc_mach_port_destruct_trap(struct _kernelrpc_mach_port_destruct_args *args)
+{
+	task_t task = port_name_to_task(args->target);
+	int rv = MACH_SEND_INVALID_DEST;
+
+	if (task == current_task())
+		rv = mach_port_destruct(task->itk_space, args->name, args->srdelta, args->guard);
+	if (task)
+		task_deallocate(task);
+	return rv;
+}
+
+int
+_kernelrpc_mach_port_guard_trap(struct _kernelrpc_mach_port_guard_args *args)
+{
+	task_t task = port_name_to_task(args->target);
+	int rv = MACH_SEND_INVALID_DEST;
+
+	if (task == current_task())
+		rv = mach_port_guard(task->itk_space, args->name, args->guard, args->strict);
+	if (task)
+		task_deallocate(task);
+	return rv;
+}
+
+int
+_kernelrpc_mach_port_unguard_trap(struct _kernelrpc_mach_port_unguard_args *args)
+{
+	task_t task = port_name_to_task(args->target);
+	int rv = MACH_SEND_INVALID_DEST;
+
+	if (task == current_task())
+		rv = mach_port_unguard(task->itk_space, args->name, args->guard);
+	if (task)
+		task_deallocate(task);
+	return rv;
 }

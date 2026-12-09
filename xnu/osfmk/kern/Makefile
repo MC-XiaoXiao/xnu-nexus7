@@ -19,6 +19,7 @@ EXPORT_ONLY_FILES = \
 	debug.h \
 	etimer.h \
 	extmod_statistics.h \
+	exc_resource.h \
 	ipc_mig.h \
 	ipc_misc.h \
 	kalloc.h \

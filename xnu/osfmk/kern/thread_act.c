@@ -964,6 +964,12 @@ act_set_astbsd(
 }
 
 void
+act_set_astguard(thread_t thread)
+{
+	act_set_ast(thread, AST_GUARD);
+}
+
+void
 act_set_apc(
 	thread_t	thread)
 {

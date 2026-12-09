@@ -185,6 +185,8 @@ mach_msg_send_from_kernel_with_options(
 		return mr;
 	}
 		
+	/* Legacy kernel messages do not carry user-task importance. */
+	option |= MACH_SEND_NOIMPORTANCE;
 	mr = ipc_kmsg_send(kmsg, option, timeout_val);
 	if (mr != MACH_MSG_SUCCESS) {
 		ipc_kmsg_destroy(kmsg);
@@ -454,14 +456,14 @@ mach_msg_overwrite(
 		max_trailer->msgh_trailer_type = MACH_MSG_TRAILER_FORMAT_0;
 		max_trailer->msgh_trailer_size = MACH_MSG_TRAILER_MINIMUM_SIZE;
 	
-		mr = ipc_kmsg_copyin(kmsg, space, map, FALSE);
+		mr = ipc_kmsg_copyin(kmsg, space, map, &option);
 		if (mr != MACH_MSG_SUCCESS) {
 			ipc_kmsg_free(kmsg);
 			return mr;
 		}
 
 		do
-			mr = ipc_kmsg_send(kmsg, MACH_MSG_OPTION_NONE,
+			mr = ipc_kmsg_send(kmsg, MACH_SEND_NOIMPORTANCE,
 					     MACH_MSG_TIMEOUT_NONE);
 		while (mr == MACH_SEND_INTERRUPTED);
 		assert(mr == MACH_MSG_SUCCESS);
@@ -496,6 +498,8 @@ mach_msg_overwrite(
 		if (mr != MACH_MSG_SUCCESS)
 			return mr;
 
+		/* Kernel receivers cannot acknowledge a userspace assertion. */
+		(void)ipc_kmsg_receive_importance(kmsg, current_task(), FALSE);
 
 		trailer_size = ipc_kmsg_add_trailer(kmsg, space, option, current_thread(), seqno, TRUE,
 				kmsg->ikm_header->msgh_remote_port->ip_context);

@@ -254,7 +254,7 @@ MACRO_END
  *	ipc_kmsg_send_always(ipc_kmsg_t);
  */
 #define	ipc_kmsg_send_always(kmsg)					\
-	ipc_kmsg_send((kmsg), MACH_SEND_ALWAYS, MACH_MSG_TIMEOUT_NONE)
+	ipc_kmsg_send((kmsg), MACH_SEND_KERNEL_DEFAULT, MACH_MSG_TIMEOUT_NONE)
 
 
 /* Allocate a kernel message */
@@ -324,14 +324,16 @@ extern void ipc_kmsg_put_to_kernel(
 extern mach_msg_return_t ipc_kmsg_copyin_header(
 	mach_msg_header_t	*msg,
 	ipc_space_t		space,
-	boolean_t		notify);
+	mach_msg_option_t	*optionp);
+extern boolean_t ipc_kmsg_receive_importance(ipc_kmsg_t kmsg,
+	struct task *task, boolean_t accept);
 
 /* Copyin port rights and out-of-line memory from a user message */
 extern mach_msg_return_t ipc_kmsg_copyin(
 	ipc_kmsg_t		kmsg,
 	ipc_space_t		space,
 	vm_map_t		map,
-	boolean_t		notify);
+	mach_msg_option_t	*optionp);
 
 /* Copyin port rights and out-of-line memory from a kernel message */
 extern mach_msg_return_t ipc_kmsg_copyin_from_kernel(

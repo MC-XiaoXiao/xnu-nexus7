@@ -129,7 +129,8 @@ typedef natural_t mach_msg_timeout_t;
 #define MACH_MSGH_BITS_USER             0x8000ffffU
 
 #define	MACH_MSGH_BITS_CIRCULAR		0x40000000	/* internal use only */
-#define	MACH_MSGH_BITS_USED		0xc000ffffU
+#define MACH_MSGH_BITS_RAISEIMP		0x20000000	/* kernel donation */
+#define	MACH_MSGH_BITS_USED		0xe000ffffU
 
 #define	MACH_MSGH_BITS_PORTS_MASK				\
 		(MACH_MSGH_BITS_REMOTE_MASK|MACH_MSGH_BITS_LOCAL_MASK)
@@ -595,6 +596,13 @@ typedef integer_t mach_msg_option_t;
 #define MACH_SEND_NOTIFY	0x00000080	/* arm send-possible notify */
 #define MACH_SEND_ALWAYS	0x00010000	/* internal use only */
 #define MACH_SEND_TRAILER	0x00020000	
+#define MACH_SEND_NOIMPORTANCE	0x00040000
+#define MACH_SEND_IMPORTANCE	0x00080000	/* kernel only */
+
+#ifdef MACH_KERNEL_PRIVATE
+#define MACH_SEND_KERNEL_DEFAULT \
+	(MACH_SEND_MSG | MACH_SEND_ALWAYS | MACH_SEND_NOIMPORTANCE)
+#endif
 
 #define MACH_RCV_TIMEOUT	0x00000100
 #define MACH_RCV_NOTIFY		0x00000200	/* reserved - legacy */

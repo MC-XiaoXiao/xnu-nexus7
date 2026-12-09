@@ -91,6 +91,7 @@
 #include <ipc/ipc_hash.h>
 #include <ipc/ipc_right.h>
 #include <ipc/ipc_notify.h>
+#include <kern/task.h>
 #include <ipc/ipc_port.h>
 #include <ipc/ipc_pset.h>
 #include <ipc/ipc_labelh.h>
@@ -509,6 +510,8 @@ ipc_object_copyin(
 	queue_t links = &links_data;
 	wait_queue_link_t wql;
 
+	task_t importance_task = TASK_NULL;
+
 	queue_init(links);
 
 	/*
@@ -527,6 +530,7 @@ ipc_object_copyin(
 			      msgt_name, TRUE,
 			      objectp, &soright,
 			      &release_port,
+			      &importance_task,
 			      links);
 	if (IE_BITS_TYPE(entry->ie_bits) == MACH_PORT_TYPE_NONE)
 		ipc_entry_dealloc(space, name, entry);
@@ -535,6 +539,11 @@ ipc_object_copyin(
 	while(!queue_empty(links)) {
 		wql = (wait_queue_link_t) dequeue(links);
 		wait_queue_link_free(wql);
+	}
+
+	if (importance_task != TASK_NULL) {
+		task_importance_update(importance_task);
+		task_deallocate(importance_task);
 	}
 
 	if (release_port != IP_NULL)
@@ -759,6 +768,7 @@ ipc_object_copyout(
 	mach_port_name_t name;
 	ipc_entry_t entry;
 	kern_return_t kr;
+	struct ipc_importance_transfer transfer = {TASK_NULL, TASK_NULL};
 
 	assert(IO_VALID(object));
 	assert(io_otype(object) == IOT_PORT);
@@ -809,9 +819,10 @@ ipc_object_copyout(
 	/* space is write-locked and active, object is locked and active */
 
 	kr = ipc_right_copyout(space, name, entry,
-			       msgt_name, overflow, object);
+			       msgt_name, overflow, object, &transfer);
 	/* object is unlocked */
 	is_write_unlock(space);
+	ipc_port_importance_complete(&transfer);
 
 	if (kr == KERN_SUCCESS)
 		*namep = name;
@@ -849,6 +860,7 @@ ipc_object_copyout_name(
 	ipc_entry_t oentry;
 	ipc_entry_t entry;
 	kern_return_t kr;
+	struct ipc_importance_transfer transfer = {TASK_NULL, TASK_NULL};
 
 	assert(IO_VALID(object));
 	assert(io_otype(object) == IOT_PORT);
@@ -895,9 +907,10 @@ ipc_object_copyout_name(
 	/* space is write-locked and active, object is locked and active */
 
 	kr = ipc_right_copyout(space, name, entry,
-			       msgt_name, overflow, object);
+			       msgt_name, overflow, object, &transfer);
 	/* object is unlocked */
 	is_write_unlock(space);
+	ipc_port_importance_complete(&transfer);
 	return kr;
 }
 

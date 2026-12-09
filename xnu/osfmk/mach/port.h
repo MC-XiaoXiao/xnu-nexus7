@@ -335,6 +335,9 @@ typedef int	mach_port_flavor_t;
 #define MACH_PORT_LIMITS_INFO		1	/* uses mach_port_status_t */
 #define MACH_PORT_RECEIVE_STATUS	2	/* uses mach_port_limits_t */
 #define MACH_PORT_DNREQUESTS_SIZE	3	/* info is int */
+#define MACH_PORT_TEMPOWNER		4	/* receive right will be reassigned */
+#define MACH_PORT_IMPORTANCE_RECEIVER	5	/* receive right accepts donation */
+#define MACH_PORT_STATUS_FLAG_TEMPOWNER	0x01
 
 #define MACH_PORT_LIMITS_INFO_COUNT	((natural_t) \
 	(sizeof(mach_port_limits_t)/sizeof(natural_t)))
@@ -369,5 +372,27 @@ typedef mach_port_name_t	*port_name_array_t;
 		((port_t)(name) != PORT_NULL && (port_t)(name) != PORT_DEAD)
 
 #endif	/* !__DARWIN_UNIX03 && !_NO_PORT_T_FROM_MACH */
+
+/* Attributes for mach_port_construct; 24 bytes on ARM32. */
+#define MPO_CONTEXT_AS_GUARD	0x01
+#define MPO_QLIMIT		0x02
+#define MPO_TEMPOWNER		0x04
+#define MPO_IMPORTANCE_RECEIVER	0x08
+#define MPO_INSERT_SEND_RIGHT	0x10
+#define MPO_STRICT		0x20
+typedef struct mach_port_options {
+	uint32_t		flags;
+	mach_port_limits_t	mpl;
+	uint64_t		reserved[2];
+} mach_port_options_t;
+typedef mach_port_options_t *mach_port_options_ptr_t;
+#define GUARD_TYPE_MACH_PORT	0x1
+enum mach_port_guard_exception_codes {
+	kGUARD_EXC_DESTROY		= 1u << 0,
+	kGUARD_EXC_MOD_REFS		= 1u << 1,
+	kGUARD_EXC_SET_CONTEXT		= 1u << 2,
+	kGUARD_EXC_UNGUARDED		= 1u << 3,
+	kGUARD_EXC_INCORRECT_GUARD	= 1u << 4
+};
 
 #endif	/* _MACH_PORT_H_ */

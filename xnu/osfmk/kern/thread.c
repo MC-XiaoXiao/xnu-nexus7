@@ -100,6 +100,10 @@
 #include <kern/cpu_data.h>
 #include <kern/counters.h>
 #include <kern/extmod_statistics.h>
+#include <kern/exc_resource.h>
+#if defined(__arm__) && ARM_USER_ABI
+#include <arm/user_abi.h>
+#endif
 #include <kern/ipc_mig.h>
 #include <kern/ipc_tt.h>
 #include <kern/mach_param.h>
@@ -1428,24 +1432,76 @@ thread_wire(
     return (thread_wire_internal(host_priv, thread, wired, NULL));
 }
 
+/* Compute a percentage without overflowing a 64-bit ledger value. */
+static uint32_t
+thread_cpulimit_percentage(uint64_t amount, uint64_t period)
+{
+	uint64_t whole, remainder, threshold;
+	uint32_t low = 0, high = 99, mid;
+
+	if (period == 0)
+		return (0);
+	whole = amount / period;
+	if (whole > 0xffffffffU / 100)
+		return (0xffffffffU);
+	remainder = amount % period;
+	while (low < high) {
+		mid = (low + high + 1) / 2;
+		threshold = (period / 100) * mid +
+		    ((period % 100) * mid + 99) / 100;
+		if (remainder >= threshold)
+			low = mid;
+		else
+			high = mid - 1;
+	}
+	whole = whole * 100 + low;
+	return (whole > 0xffffffffU ? 0xffffffffU : (uint32_t)whole);
+}
+
 static void
-thread_resource_exception(const void *arg0, __unused const void *arg1)
+thread_resource_exception(__unused int warning, const void *arg0,
+    __unused const void *arg1)
 {
 	thread_t thread = current_thread();
-	int code = (int)((uintptr_t)arg0 & ((int)-1));
-	
+	task_t task = thread->task;
+	boolean_t fatal;
+	struct ledger_entry_info lei;
+	uint64_t balance_ns, limit_ns;
+	mach_exception_data_type_t code = (int)(uintptr_t)arg0, subcode = 0;
+
 	assert(thread->t_threadledger != LEDGER_NULL);
+	/* Claim the task-wide monitor before dropping the task lock. */
+	task_lock(task);
+	if (!(task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_PERTHR_LIMIT)) {
+		task_unlock(task);
+		return;
+	}
+	fatal = (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_FATAL_CPUMON) != 0;
+	(void)task_disable_cpumon(task);
+	task_unlock(task);
 
-	/*
-	 * Disable the exception notification so we don't overwhelm
-	 * the listener with an endless stream of redundant exceptions.
-	 */
-	ledger_set_action(thread->t_threadledger, thread_ledgers.cpu_time,
-	    LEDGER_ACTION_IGNORE);
-	ledger_disable_callback(thread->t_threadledger, thread_ledgers.cpu_time);
-
-	/* XXX code should eventually be a user-exported namespace of resources */
-	(void) task_exception_notify(EXC_RESOURCE, code, 0); 
+#if defined(__arm__) && ARM_USER_ABI
+	if (arm_user_abi_is_ios7()) {
+		if (ledger_get_entry_info(thread->t_threadledger, thread_ledgers.cpu_time,
+		    &lei) != KERN_SUCCESS)
+			return;
+		absolutetime_to_nanoseconds(lei.lei_balance > 0 ? lei.lei_balance : 0,
+		    &balance_ns);
+		absolutetime_to_nanoseconds(lei.lei_limit, &limit_ns);
+		code = 0;
+		EXC_RESOURCE_ENCODE_TYPE(code, RESOURCE_TYPE_CPU);
+		EXC_RESOURCE_ENCODE_FLAVOR(code, FLAVOR_CPU_MONITOR);
+		EXC_RESOURCE_CPUMONITOR_ENCODE_INTERVAL(code,
+		    lei.lei_refill_period / NSEC_PER_SEC);
+		EXC_RESOURCE_CPUMONITOR_ENCODE_PERCENTAGE(code,
+		    thread_cpulimit_percentage(limit_ns, lei.lei_refill_period));
+		EXC_RESOURCE_CPUMONITOR_ENCODE_PERCENTAGE(subcode,
+		    thread_cpulimit_percentage(balance_ns, lei.lei_last_refill));
+	}
+#endif
+	(void)task_exception_notify(EXC_RESOURCE, code, subcode);
+	if (fatal)
+		(void)task_terminate_internal(task);
 }
 
 void
@@ -1474,7 +1530,7 @@ init_thread_ledgers(void) {
 /*
  * Set CPU usage limit on a thread.
  *
- * Calling with percentage of 0 will unset the limit for this thread.
+ * THREAD_CPULIMIT_DISABLE removes the limit; zero is a valid percentage.
  */
  
 int
@@ -1485,9 +1541,7 @@ thread_set_cpulimit(int action, uint8_t percentage, uint64_t interval_ns)
 	uint64_t 	limittime = 0;
 	uint64_t	abstime = 0;
 
-	assert(percentage <= 100);
-
-	if (percentage == 0) {
+	if (action == THREAD_CPULIMIT_DISABLE) {
 		/*
 		 * Remove CPU limit, if any exists.
 		 */
@@ -1496,13 +1550,20 @@ thread_set_cpulimit(int action, uint8_t percentage, uint64_t interval_ns)
 			 * The only way to get a per-thread ledger is via CPU limits.
 			 */
 			assert(thread->options & (TH_OPT_PROC_CPULIMIT | TH_OPT_PRVT_CPULIMIT));
-			ledger_dereference(thread->t_threadledger);
+			l = thread->t_threadledger;
 			thread->t_threadledger = LEDGER_NULL;
+			ledger_dereference(l);
 			thread->options &= ~(TH_OPT_PROC_CPULIMIT | TH_OPT_PRVT_CPULIMIT);
 		}
 
 		return (0);
 	}
+	if ((action != THREAD_CPULIMIT_BLOCK && action != THREAD_CPULIMIT_EXCEPTION) ||
+	    percentage > 100 || interval_ns < NSEC_PER_MSEC)
+		return (KERN_INVALID_ARGUMENT);
+	if (action == THREAD_CPULIMIT_EXCEPTION &&
+	    (thread->options & TH_OPT_PRVT_CPULIMIT))
+		return (KERN_INVALID_ARGUMENT);
 
  	l = thread->t_threadledger;
 	if (l == LEDGER_NULL) {
@@ -1523,9 +1584,10 @@ thread_set_cpulimit(int action, uint8_t percentage, uint64_t interval_ns)
 	 * The limit is specified as a percentage of CPU over an interval in nanoseconds.
 	 * Calculate the amount of CPU time that the thread needs to consume in order to hit the limit.
 	 */
-	limittime = (interval_ns * percentage) / 100;
+	limittime = (interval_ns / 100) * percentage +
+	    ((interval_ns % 100) * percentage) / 100;
 	nanoseconds_to_absolutetime(limittime, &abstime); 
-	ledger_set_limit(l, thread_ledgers.cpu_time, abstime);
+	ledger_set_limit(l, thread_ledgers.cpu_time, abstime, 0);
 	/*
 	 * Refill the thread's allotted CPU time every interval_ns nanoseconds.
 	 */
@@ -1540,6 +1602,7 @@ thread_set_cpulimit(int action, uint8_t percentage, uint64_t interval_ns)
 	}
 
 	if (action == THREAD_CPULIMIT_BLOCK) {
+		thread->options &= ~TH_OPT_PROC_CPULIMIT;
 		thread->options |= TH_OPT_PRVT_CPULIMIT;
 		/* The per-thread ledger template by default has a callback for CPU time */
 		ledger_disable_callback(l, thread_ledgers.cpu_time);

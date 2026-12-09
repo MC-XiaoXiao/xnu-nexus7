@@ -90,6 +90,7 @@
 #include <kern/zalloc.h>
 #include <kern/processor.h>
 #include <kern/thread.h>
+#include <kern/task.h>
 #include <kern/sched_prim.h>
 #include <kern/spl.h>
 #include <kern/misc_protos.h>
@@ -1353,6 +1354,53 @@ ipc_kmsg_get_from_kernel(
 	return MACH_MSG_SUCCESS;
 }
 
+/* Consume one queued donation. Failed receives never externalize a credit. */
+boolean_t
+ipc_kmsg_receive_importance(ipc_kmsg_t kmsg, task_t task, boolean_t accept)
+{
+	ipc_port_t port;
+	task_t previous = TASK_NULL;
+	boolean_t same_owner, external = FALSE;
+
+	if (!(kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_RAISEIMP))
+		return FALSE;
+	port = kmsg->ikm_header->msgh_remote_port;
+	ip_lock(port);
+	assert(port->ip_impcount != 0);
+	same_owner = ip_active(port) &&
+	    ((port->ip_tempowner && port->ip_taskptr && port->ip_imp_task == task) ||
+	    (!port->ip_tempowner && port->ip_receiver_name != MACH_PORT_NULL &&
+	    port->ip_receiver->is_task == task));
+	if (same_owner && task_is_importance_receiver(task)) {
+		port->ip_impcount--;
+		if (accept && !task_importance_externalize_assertion(task, 1, -1))
+			external = TRUE;
+		else
+			(void)task_importance_adjust_internal(task, -1);
+		ip_unlock(port);
+		if (!external)
+			task_importance_update(task);
+	} else {
+		/* A receive right may have moved since this message was dequeued. */
+		if (!ipc_port_importance_delta_internal(port, -1, &previous))
+			ip_unlock(port);
+		if (accept && task_is_importance_receiver(task) &&
+		    !task_importance_hold_internal_assertion(task, 1)) {
+			if (!task_importance_externalize_assertion(task, 1, -1))
+				external = TRUE;
+			else
+				(void)task_importance_drop_internal_assertion(task, 1);
+		}
+		if (previous != TASK_NULL) {
+			task_importance_update(previous);
+			task_deallocate(previous);
+		}
+	}
+	if (!external)
+		kmsg->ikm_header->msgh_bits &= ~MACH_MSGH_BITS_RAISEIMP;
+	return external;
+}
+
 /*
  *	Routine:	ipc_kmsg_send
  *	Purpose:
@@ -1381,9 +1429,16 @@ ipc_kmsg_send(
 	mach_msg_return_t error = MACH_MSG_SUCCESS;
 	spl_t s;
 
+	boolean_t did_importance = FALSE;
+
+	/* don't allow the creation of a circular loop */
+	if (kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_CIRCULAR) {
+		ipc_kmsg_destroy(kmsg);
+		return MACH_MSG_SUCCESS;
+	}
+
 	port = (ipc_port_t) kmsg->ikm_header->msgh_remote_port;
 	assert(IP_VALID(port));
-
 	ip_lock(port);
 
 	if (port->ip_receiver == ipc_space_kernel) {
@@ -1413,6 +1468,8 @@ ipc_kmsg_send(
 		/* fall thru with reply - same options */
 	}
 
+ retry:
+
 	/*
 	 *	Can't deliver to a dead port.
 	 *	However, we can pretend it got sent
@@ -1432,13 +1489,25 @@ ipc_kmsg_send(
 		return MACH_MSG_SUCCESS;
 	}
 
-	if (kmsg->ikm_header->msgh_bits & MACH_MSGH_BITS_CIRCULAR) {
-		ip_unlock(port);
+	/*
+	 * Need to see if this message needs importance donation and/or
+	 * propagation.  That routine can drop the port lock.  If it does
+	 * we'll have to revalidate the destination.
+	 */
+	if ((did_importance == FALSE) &&
+	    (port->ip_impdonation != 0) &&
+	    ((option & MACH_SEND_NOIMPORTANCE) == 0) &&
+	    (((option & MACH_SEND_IMPORTANCE) != 0) ||
+	     (task_is_importance_donor(current_task())))) {
 
-		/* don't allow the creation of a circular loop */
+		did_importance = TRUE;
+		kmsg->ikm_header->msgh_bits |= MACH_MSGH_BITS_RAISEIMP;
 
-		ipc_kmsg_destroy(kmsg);
-		return MACH_MSG_SUCCESS;
+
+		if (ipc_port_importance_delta(port, 1) == TRUE) {
+			ip_lock(port);
+			goto retry;
+		}
 	}
 
 	/*
@@ -1449,8 +1518,53 @@ ipc_kmsg_send(
 	s = splsched();
 	imq_lock(&port->ip_messages);
 	ip_unlock(port);
-	error = ipc_mqueue_send(&port->ip_messages, kmsg, option, 
+
+	error = ipc_mqueue_send(&port->ip_messages, kmsg, option,
 			send_timeout, s);
+
+	if (did_importance == TRUE) {
+		__unused int importance_cleared = 0;
+		switch (error) {
+			case MACH_SEND_TIMED_OUT:
+			case MACH_SEND_NO_BUFFER:
+			case MACH_SEND_INTERRUPTED:
+				/*
+				 * We still have the kmsg and its
+				 * reference on the port.  But we
+				 * have to back out the importance
+				 * boost.
+				 *
+				 * The port could have changed hands,
+				 * be inflight to another destination,
+				 * etc...  But in those cases our
+				 * back-out will find the new owner
+				 * (and all the operations that
+				 * transferred the right should have
+				 * applied their own boost adjustments
+				 * to the old owner(s)).
+				 */
+				importance_cleared = 1;
+				ip_lock(port);
+				if (ipc_port_importance_delta(port, -1) == FALSE)
+					ip_unlock(port);
+				kmsg->ikm_header->msgh_bits &= ~MACH_MSGH_BITS_RAISEIMP;
+				break;
+
+			case MACH_SEND_INVALID_DEST:
+				/*
+				 * In the case that the receive right has
+				 * gone away, the assertion count for the
+				 * message we were trying to enqueue was
+				 * already subtracted from the destination
+				 * task (as part of port destruction).
+				 */
+				break;
+
+			case MACH_MSG_SUCCESS:
+			default:
+				break;
+		}
+	}
 
 	/*
 	 * If the port has been destroyed while we wait, treat the message
@@ -1593,7 +1707,7 @@ mach_msg_return_t
 ipc_kmsg_copyin_header(
 	mach_msg_header_t	*msg,
 	ipc_space_t		space,
-	boolean_t		notify)
+	mach_msg_option_t	*optionp)
 {
 	mach_msg_bits_t mbits = msg->msgh_bits & MACH_MSGH_BITS_USER;
 	mach_port_name_t dest_name = CAST_MACH_PORT_TO_NAME(msg->msgh_remote_port);
@@ -1606,6 +1720,9 @@ ipc_kmsg_copyin_header(
 	ipc_entry_t dest_entry, reply_entry;
 	ipc_port_t dest_soright, reply_soright;
 	ipc_port_t release_port = IP_NULL;
+
+	task_t importance_task = TASK_NULL;
+	boolean_t needboost = FALSE;
 
 	queue_head_t links_data;
 	queue_t links = &links_data;
@@ -1698,11 +1815,15 @@ ipc_kmsg_copyin_header(
 			   (dest_type == MACH_MSG_TYPE_MAKE_SEND_ONCE) ||
 			   (reply_type == MACH_MSG_TYPE_MAKE_SEND) ||
 			   (reply_type == MACH_MSG_TYPE_MAKE_SEND_ONCE)) {
+
 			kr = ipc_right_copyin(space, name, dest_entry,
 					      dest_type, FALSE,
 					      &dest_port, &dest_soright,
 					      &release_port,
+					      &importance_task,
 					      links);
+			assert(importance_task == TASK_NULL);
+
 			if (kr != KERN_SUCCESS)
 				goto invalid_dest;
 
@@ -1723,7 +1844,9 @@ ipc_kmsg_copyin_header(
 					      reply_type, TRUE,
 					      &reply_port, &reply_soright,
 					      &release_port,
+					      &importance_task,
 					      links);
+			assert(importance_task == TASK_NULL);
 
 			assert(kr == KERN_SUCCESS);
 			assert(reply_port == dest_port);
@@ -1740,7 +1863,10 @@ ipc_kmsg_copyin_header(
 					      dest_type, FALSE,
 					      &dest_port, &dest_soright,
 					      &release_port,
+					      &importance_task,
 					      links);
+			assert(importance_task == TASK_NULL);
+
 			if (kr != KERN_SUCCESS)
 				goto invalid_dest;
 
@@ -1795,7 +1921,10 @@ ipc_kmsg_copyin_header(
 					      MACH_MSG_TYPE_MOVE_SEND, FALSE,
 					      &dest_port, &soright,
 					      &release_port,
+					      &importance_task,
 					      links);
+			assert(importance_task == TASK_NULL);
+
 			if (kr != KERN_SUCCESS)
 				goto invalid_dest;
 
@@ -1837,7 +1966,10 @@ ipc_kmsg_copyin_header(
 				      dest_type, FALSE,
 				      &dest_port, &dest_soright,
 				      &release_port,
+				      &importance_task,
 				      links);
+		assert(importance_task == TASK_NULL);
+
 		if (kr != KERN_SUCCESS)
 			goto invalid_dest;
 
@@ -1904,7 +2036,10 @@ ipc_kmsg_copyin_header(
 				      dest_type, FALSE,
 				      &dest_port, &dest_soright,
 				      &release_port,
+				      &importance_task,
 				      links);
+		assert(importance_task == TASK_NULL);
+
 		if (kr != KERN_SUCCESS)
 			goto invalid_dest;
 
@@ -1914,7 +2049,10 @@ ipc_kmsg_copyin_header(
 				      reply_type, TRUE,
 				      &reply_port, &reply_soright,
 				      &release_port,
+				      &importance_task,
 				      links);
+		assert(importance_task == TASK_NULL);
+
 		assert(kr == KERN_SUCCESS);
 
 		/* the entries might need to be deallocated */
@@ -1936,22 +2074,46 @@ ipc_kmsg_copyin_header(
 	/*
 	 * JMM - Without rdar://problem/6275821, this is the last place we can
 	 * re-arm the send-possible notifications.  It may trigger unexpectedly
-	 * early (send may NOT have failed), but better than missing.
+	 * early (send may NOT have failed), but better than missing.  We assure
+	 * we won't miss by forcing MACH_SEND_ALWAYS if we got past arming.
 	 */
-	if (notify && dest_type != MACH_MSG_TYPE_PORT_SEND_ONCE &&
+	if (((*optionp & MACH_SEND_NOTIFY) != 0) &&
+	    dest_type != MACH_MSG_TYPE_PORT_SEND_ONCE &&
 	    dest_entry != IE_NULL && dest_entry->ie_request != IE_REQ_NONE) {
 		ipc_port_t dport = (ipc_port_t)dest_port;
 
 		assert(dport != IP_NULL);
 		ip_lock(dport);
-		if (ip_active(dport) &&
-		    dport->ip_receiver != ipc_space_kernel && ip_full(dport)) {
-			ipc_port_request_sparm(dport, dest_name, dest_entry->ie_request);
+		if (ip_active(dport) && dport->ip_receiver != ipc_space_kernel) {
+			if (ip_full(dport)) {
+				needboost = ipc_port_request_sparm(dport, dest_name,
+							dest_entry->ie_request,
+							(*optionp & MACH_SEND_NOIMPORTANCE));
+				if (needboost == FALSE)
+					ip_unlock(dport);
+			} else {
+				*optionp |= MACH_SEND_ALWAYS;
+				ip_unlock(dport);
+			}
+		} else {
+			ip_unlock(dport);
 		}
-		ip_unlock(dport);
 	}
 
 	is_write_unlock(space);
+
+	/*
+	 * If our request is the first boosting send-possible
+	 * notification this cycle, push the boost down the
+	 * destination port.
+	 */
+	if (needboost == TRUE) {
+		ipc_port_t dport = (ipc_port_t)dest_port;
+
+		/* dport still locked from above */
+		if (ipc_port_importance_delta(dport, 1) == FALSE)
+			ip_unlock(dport);
+	}
 
 	if (dest_soright != IP_NULL)
 		ipc_notify_port_deleted(dest_soright, dest_name);
@@ -1971,6 +2133,7 @@ ipc_kmsg_copyin_header(
 
 	if (release_port != IP_NULL)
 		ip_release(release_port);
+
 
 	return MACH_MSG_SUCCESS;
 
@@ -2545,11 +2708,11 @@ ipc_kmsg_copyin(
 	ipc_kmsg_t		kmsg,
 	ipc_space_t		space,
 	vm_map_t		map,
-	boolean_t		notify)
+	mach_msg_option_t	*optionp)
 {
     mach_msg_return_t 		mr;
     
-    mr = ipc_kmsg_copyin_header(kmsg->ikm_header, space, notify);
+    mr = ipc_kmsg_copyin_header(kmsg->ikm_header, space, optionp);
     if (mr != MACH_MSG_SUCCESS)
 	return mr;
     
@@ -3019,7 +3182,7 @@ ipc_kmsg_copyout_header(
 		ip_reference(reply);	/* hold onto the reply port */
 
 		kr = ipc_right_copyout(space, reply_name, entry,
-				       reply_type, TRUE, (ipc_object_t) reply);
+				       reply_type, TRUE, (ipc_object_t) reply, NULL);
 		/* reply port is unlocked */
 		assert(kr == KERN_SUCCESS);
 

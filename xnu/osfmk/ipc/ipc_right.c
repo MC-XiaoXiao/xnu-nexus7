@@ -76,6 +76,7 @@
 #include <mach/port.h>
 #include <mach/message.h>
 #include <kern/assert.h>
+#include <kern/task.h>
 #include <kern/misc_protos.h>
 #include <ipc/port.h>
 #include <ipc/ipc_entry.h>
@@ -85,6 +86,7 @@
 #include <ipc/ipc_port.h>
 #include <ipc/ipc_pset.h>
 #include <ipc/ipc_right.h>
+
 #include <ipc/ipc_notify.h>
 #include <ipc/ipc_table.h>
 #include <security/mac_mach_internal.h>
@@ -273,6 +275,8 @@ ipc_right_request_alloc(
 	ipc_entry_t entry;
 	kern_return_t kr;
 
+	boolean_t needboost = FALSE;
+
 	for (;;) {
 		ipc_port_t port = IP_NULL;
 
@@ -339,7 +343,7 @@ ipc_right_request_alloc(
 
 				kr = ipc_port_request_alloc(port, name, notify,
 							    send_possible, immediate,
-							    &new_request);
+							    &new_request, &needboost);
 				if (kr != KERN_SUCCESS) {
 					assert(previous == IP_NULL);
 					is_write_unlock(space);
@@ -354,10 +358,15 @@ ipc_right_request_alloc(
 				}
 
 				assert(new_request != IE_REQ_NONE);
-				ip_unlock(port);
 				entry->ie_request = new_request;
 				ipc_entry_modified(space, name, entry);
 				is_write_unlock(space);
+				if (needboost) {
+					if (!ipc_port_importance_delta(port, 1))
+						ip_unlock(port);
+				} else {
+					ip_unlock(port);
+				}
 				break;
 			}
 			/* entry may have changed to dead-name by ipc_right_check() */
@@ -745,6 +754,14 @@ ipc_right_destroy(
 			break;
 		}
 
+        if ((type & MACH_PORT_TYPE_RECEIVE) && port->ip_guarded && port->ip_context) {
+            uint64_t guard = port->ip_context;
+            entry->ie_bits = bits; /* rejection must leave the right intact */
+            ip_unlock(port);
+            is_write_unlock(space);
+            mach_port_guard_exception(name, 0, guard, kGUARD_EXC_DESTROY);
+            return KERN_INVALID_RIGHT;
+        }
 		request = ipc_right_request_cancel_macro(space, port, name, entry);
 
 		entry->ie_object = IO_NULL;
@@ -1095,6 +1112,13 @@ ipc_right_delta(
 		assert(port->ip_receiver_name == name);
 		assert(port->ip_receiver == space);
 
+        if (port->ip_guarded) {
+            uint64_t guard = port->ip_context;
+            ip_unlock(port);
+            is_write_unlock(space);
+            mach_port_guard_exception(name, 0, guard, kGUARD_EXC_MOD_REFS);
+            return KERN_INVALID_ARGUMENT;
+        }
 		if (bits & MACH_PORT_TYPE_SEND) {
 			assert(IE_BITS_TYPE(bits) ==
 					MACH_PORT_TYPE_SEND_RECEIVE);
@@ -1589,6 +1613,7 @@ ipc_right_copyin(
 	ipc_object_t		*objectp,
 	ipc_port_t		*sorightp,
 	ipc_port_t		*releasep,
+	task_t			*importance_taskp,
 	queue_t			links)
 {
 	ipc_entry_bits_t bits;
@@ -1599,6 +1624,8 @@ ipc_right_copyin(
 #endif
 	
 	*releasep = IP_NULL;
+
+	*importance_taskp = TASK_NULL;
 
 	bits = entry->ie_bits;
 
@@ -1716,8 +1743,10 @@ ipc_right_copyin(
 		ipc_entry_modified(space, name, entry);
 
 		ipc_port_clear_receiver(port, links);
+		*importance_taskp = ipc_port_copyin_importance(port);
 		port->ip_receiver_name = MACH_PORT_NULL;
 		port->ip_destination = IP_NULL;
+
 		ip_unlock(port);
 
 		*objectp = (ipc_object_t) port;
@@ -2169,7 +2198,8 @@ ipc_right_copyout(
 	ipc_entry_t		entry,
 	mach_msg_type_name_t	msgt_name,
 	boolean_t		overflow,
-	ipc_object_t		object)
+	ipc_object_t		object,
+	struct ipc_importance_transfer *transfer)
 {
 	ipc_entry_bits_t bits;
 	ipc_port_t port;
@@ -2281,6 +2311,8 @@ ipc_right_copyout(
 	    case MACH_MSG_TYPE_PORT_RECEIVE: {
 		ipc_port_t dest;
 
+		natural_t assertcnt = port->ip_impcount;
+
 		assert(port->ip_mscount == 0);
 		assert(port->ip_receiver_name == MACH_PORT_NULL);
 		dest = port->ip_destination;
@@ -2299,8 +2331,22 @@ ipc_right_copyout(
 		}
 #endif
 
+		assert(transfer != NULL);
+		if (assertcnt && space->is_task != TASK_NULL) {
+			transfer->new_task = space->is_task;
+			task_reference(transfer->new_task);
+			(void)task_importance_adjust_internal(transfer->new_task, assertcnt);
+		}
+		if (port->ip_taskptr) {
+			assert(port->ip_tempowner && dest == IP_NULL);
+			transfer->old_task = port->ip_imp_task;
+			port->ip_imp_task = TASK_NULL;
+			port->ip_taskptr = FALSE;
+			(void)task_importance_adjust_internal(transfer->old_task, -(int64_t)assertcnt);
+		}
 		port->ip_receiver_name = name;
 		port->ip_receiver = space;
+		port->ip_tempowner = FALSE;
 
 		assert((bits & MACH_PORT_TYPE_RECEIVE) == 0);
 
@@ -2326,8 +2372,12 @@ ipc_right_copyout(
 		entry->ie_bits = bits | MACH_PORT_TYPE_RECEIVE;
 		ipc_entry_modified(space, name, entry);
 
-		if (dest != IP_NULL)
+		if (dest != IP_NULL) {
+			ip_lock(dest);
+			if (!ipc_port_importance_delta_internal(dest, -(int64_t)assertcnt, &transfer->old_task))
+				ip_unlock(dest);
 			ip_release(dest);
+		}
 		break;
 	    }
 
@@ -2469,4 +2519,170 @@ ipc_right_rename(
 		ip_release(release_port);
 
 	return KERN_SUCCESS;
+}
+
+
+kern_return_t
+ipc_right_destruct(
+	ipc_space_t		space,
+	mach_port_name_t	name,
+	ipc_entry_t		entry,
+	mach_port_delta_t	srdelta,
+	uint64_t		guard)
+{
+	ipc_port_t port = IP_NULL;
+	ipc_entry_bits_t bits;
+
+	queue_head_t links_data;
+	queue_t links = &links_data;
+	wait_queue_link_t wql;
+
+	mach_port_urefs_t urefs;
+	ipc_port_t request = IP_NULL;
+	ipc_port_t nsrequest = IP_NULL;
+	mach_port_mscount_t mscount = 0;
+
+	bits = entry->ie_bits;
+
+	assert(is_active(space));
+
+	if (((bits & MACH_PORT_TYPE_RECEIVE) == 0) ||
+	    (srdelta && ((bits & MACH_PORT_TYPE_SEND) == 0))) {
+		is_write_unlock(space);
+		return KERN_INVALID_RIGHT;
+	}
+
+	if (srdelta > 0)
+		goto invalid_value;
+
+	port = (ipc_port_t) entry->ie_object;
+	assert(port != IP_NULL);
+
+	ip_lock(port);
+	assert(ip_active(port));
+	assert(port->ip_receiver_name == name);
+	assert(port->ip_receiver == space);
+
+	/* Mach Port Guard Checking */
+	if(port->ip_guarded && (guard != port->ip_context)) {
+		uint64_t portguard = port->ip_context;
+		ip_unlock(port);
+		is_write_unlock(space);
+		mach_port_guard_exception(name, 0, portguard, kGUARD_EXC_DESTROY);
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	/*
+	 * First reduce the send rights as requested and
+	 * adjust the entry->ie_bits accordingly. The
+	 * ipc_entry_modified() call is made once the receive
+	 * right is destroyed too.
+	 */
+
+	if (srdelta) {
+
+		assert(port->ip_srights > 0);
+
+		urefs = IE_BITS_UREFS(bits);
+		/*
+		 * Since we made sure that srdelta is negative,
+		 * the check for urefs overflow is not required.
+		 */
+		if (MACH_PORT_UREFS_UNDERFLOW(urefs, srdelta)) {
+			ip_unlock(port);
+			goto invalid_value;
+		}
+		if ((urefs + srdelta) == 0) {
+			if (--port->ip_srights == 0) {
+				nsrequest = port->ip_nsrequest;
+				if (nsrequest != IP_NULL) {
+					port->ip_nsrequest = IP_NULL;
+					mscount = port->ip_mscount;
+				}
+			}
+			assert(IE_BITS_TYPE(bits) == MACH_PORT_TYPE_SEND_RECEIVE);
+			entry->ie_bits = bits &~ (IE_BITS_UREFS_MASK|
+					       MACH_PORT_TYPE_SEND);
+		} else {
+			entry->ie_bits = bits + srdelta;
+		}
+	}
+
+	/*
+	 * Now destroy the receive right. Update space and
+	 * entry accordingly.
+	 */
+
+	bits = entry->ie_bits;
+	if (bits & MACH_PORT_TYPE_SEND) {
+		assert(IE_BITS_UREFS(bits) > 0);
+		assert(IE_BITS_UREFS(bits) < MACH_PORT_UREFS_MAX);
+
+		if (port->ip_pdrequest != NULL) {
+			/*
+			 * Since another task has requested a
+			 * destroy notification for this port, it
+			 * isn't actually being destroyed - the receive
+			 * right is just being moved to another task.
+			 * Since we still have one or more send rights,
+			 * we need to record the loss of the receive
+			 * right and enter the remaining send right
+			 * into the hash table.
+			 */
+			ipc_entry_modified(space, name, entry);
+			entry->ie_bits &= ~MACH_PORT_TYPE_RECEIVE;
+			ipc_hash_insert(space, (ipc_object_t) port,
+			    name, entry);
+			ip_reference(port);
+		} else {
+			/*
+			 *	The remaining send right turns into a
+			 *	dead name.  Notice we don't decrement
+			 *	ip_srights, generate a no-senders notif,
+			 *	or use ipc_right_dncancel, because the
+			 *	port is destroyed "first".
+			 */
+			bits &= ~IE_BITS_TYPE_MASK;
+			bits |= MACH_PORT_TYPE_DEAD_NAME;
+			if (entry->ie_request) {
+				entry->ie_request = IE_REQ_NONE;
+				bits++;
+			}
+			entry->ie_bits = bits;
+			entry->ie_object = IO_NULL;
+			ipc_entry_modified(space, name, entry);
+		}
+	} else {
+		assert(IE_BITS_TYPE(bits) == MACH_PORT_TYPE_RECEIVE);
+		assert(IE_BITS_UREFS(bits) == 0);
+		request = ipc_right_request_cancel_macro(space, port,
+						     name, entry);
+		entry->ie_object = IO_NULL;
+		ipc_entry_dealloc(space, name, entry);
+	}
+
+	/* Unlock space */
+	is_write_unlock(space);
+
+	if (nsrequest != IP_NULL)
+		ipc_notify_no_senders(nsrequest, mscount);
+
+	queue_init(links);
+	ipc_port_clear_receiver(port, links);
+	ipc_port_destroy(port);	/* consumes ref, unlocks */
+
+	while(!queue_empty(links)) {
+		wql = (wait_queue_link_t) dequeue(links);
+		wait_queue_link_free(wql);
+	}
+
+	if (request != IP_NULL)
+		ipc_notify_port_deleted(request, name);
+
+	return KERN_SUCCESS;
+
+    invalid_value:
+	is_write_unlock(space);
+	return KERN_INVALID_VALUE;
+
 }

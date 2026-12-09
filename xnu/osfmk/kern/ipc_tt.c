@@ -143,6 +143,7 @@ ipc_task_init(
 	itk_lock_init(task);
 	task->itk_self = kport;
 	task->itk_nself = nport;
+	task->itk_resume = IP_NULL;
 	task->itk_sself = ipc_port_make_send(kport);
 	task->itk_space = space;
 
@@ -252,6 +253,7 @@ ipc_task_disable(
 {
 	ipc_port_t kport;
 	ipc_port_t nport;
+	ipc_port_t rport;
 
 	itk_lock(task);
 	kport = task->itk_self;
@@ -260,6 +262,9 @@ ipc_task_disable(
 	nport = task->itk_nself;
 	if (nport != IP_NULL)
 		ipc_kobject_set(nport, IKO_NULL, IKOT_NONE);
+	rport = task->itk_resume;
+	if (rport != IP_NULL)
+		ipc_kobject_set(rport, IKO_NULL, IKOT_NONE);
 	itk_unlock(task);
 }
 
@@ -278,6 +283,7 @@ ipc_task_terminate(
 {
 	ipc_port_t kport;
 	ipc_port_t nport;
+	ipc_port_t rport;
 	int i;
 
 	itk_lock(task);
@@ -293,6 +299,8 @@ ipc_task_terminate(
 	nport = task->itk_nself;
 	assert(nport != IP_NULL);
 	task->itk_nself = IP_NULL;
+	rport = task->itk_resume;
+	task->itk_resume = IP_NULL;
 
 	itk_unlock(task);
 
@@ -329,6 +337,8 @@ ipc_task_terminate(
 	/* destroy the kernel ports */
 	ipc_port_dealloc_kernel(kport);
 	ipc_port_dealloc_kernel(nport);
+	if (rport != IP_NULL)
+		ipc_port_dealloc_kernel(rport);
 
 	itk_lock_destroy(task);
 }
@@ -1350,6 +1360,48 @@ port_name_to_task(
 			ipc_port_release_send(kern_port);
 	}
 	return task;
+}
+
+/* Convert a resume port into a referenced task suspension token. */
+task_suspension_token_t
+convert_port_to_task_suspension_token(ipc_port_t port)
+{
+	task_suspension_token_t task = TASK_NULL;
+
+	if (IP_VALID(port)) {
+		ip_lock(port);
+		if (ip_active(port) && ip_kotype(port) == IKOT_TASK_RESUME) {
+			task = (task_suspension_token_t)port->ip_kobject;
+			assert(task != TASK_NULL);
+			task_reference_internal(task);
+		}
+		ip_unlock(port);
+	}
+	return (task);
+}
+
+/* Consume the token reference and produce a naked send-once right. */
+ipc_port_t
+convert_task_suspension_token_to_port(task_suspension_token_t task)
+{
+	ipc_port_t port;
+
+	task_lock(task);
+	if (task->active) {
+		if (task->itk_resume == IP_NULL) {
+			task->itk_resume = ipc_port_alloc_kernel();
+			if (!IP_VALID(task->itk_resume))
+				panic("failed to create resume port");
+			ipc_kobject_set(task->itk_resume, (ipc_kobject_t)task, IKOT_TASK_RESUME);
+		}
+		port = ipc_port_make_sonce(task->itk_resume);
+		assert(IP_VALID(port));
+	} else {
+		port = IP_NULL;
+	}
+	task_unlock(task);
+	task_suspension_token_deallocate(task);
+	return (port);
 }
 
 /*

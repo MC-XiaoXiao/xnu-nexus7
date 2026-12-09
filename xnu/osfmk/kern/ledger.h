@@ -80,7 +80,10 @@ typedef struct ledger_template *ledger_template_t;
 #define	LEDGER_ACTION_CALLBACK	0x0040
 #define	LEDGER_ACTION_MASK	0x00f0
 
-typedef void (*ledger_callback_t)(const void * param0, const void *param1);
+#define LEDGER_WARNING_ROSE_ABOVE	1
+#define LEDGER_WARNING_DIPPED_BELOW	2
+
+typedef void (*ledger_callback_t)(int warning, const void *param0, const void *param1);
 
 extern void ledger_init(void);
 
@@ -90,6 +93,8 @@ extern int ledger_entry_add(ledger_template_t template, const char *key,
     const char *group, const char *units);
 extern kern_return_t ledger_set_callback(ledger_template_t template, int entry,
 	ledger_callback_t callback, const void *param0, const void *param1);
+extern kern_return_t ledger_track_maximum(ledger_template_t template, int entry,
+    int period_in_secs);
 extern int ledger_key_lookup(ledger_template_t template, const char *key);
 
 /* value of entry type */
@@ -99,10 +104,19 @@ extern ledger_t ledger_instantiate(ledger_template_t template, int entry_type);
 extern kern_return_t ledger_disable_callback(ledger_t ledger, int entry);
 extern kern_return_t ledger_reset_callback(ledger_t ledger, int entry);
 extern kern_return_t ledger_set_limit(ledger_t ledger, int entry,
-	ledger_amount_t limit);
+	ledger_amount_t limit, uint8_t warn_level_percentage);
+extern kern_return_t ledger_get_maximum(ledger_t ledger, int entry,
+    ledger_amount_t *max_observed_balance);
 extern kern_return_t ledger_set_action(ledger_t ledger, int entry, int action);
 extern kern_return_t ledger_set_period(ledger_t ledger, int entry,
     uint64_t period);
+extern kern_return_t ledger_get_limit(ledger_t ledger, int entry,
+    ledger_amount_t *limit);
+extern kern_return_t ledger_get_period(ledger_t ledger, int entry,
+    uint64_t *period);
+extern kern_return_t ledger_disable_refill(ledger_t ledger, int entry);
+extern kern_return_t ledger_get_entry_info(ledger_t ledger, int entry,
+    struct ledger_entry_info *info);
 extern kern_return_t ledger_entry_setactive(ledger_t ledger, int entry);
 extern kern_return_t ledger_credit(ledger_t ledger, int entry,
 	ledger_amount_t amount);
@@ -110,6 +124,8 @@ extern kern_return_t ledger_debit(ledger_t ledger, int entry,
 	ledger_amount_t amount);
 extern kern_return_t ledger_get_entries(ledger_t ledger, int entry,
 	ledger_amount_t *credit, ledger_amount_t *debit);
+extern kern_return_t ledger_get_balance(ledger_t ledger, int entry,
+	ledger_amount_t *balance);
 
 extern void ledger_ast(thread_t thread);
 extern void set_astledger(thread_t thread);

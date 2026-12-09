@@ -43,6 +43,7 @@
 #include <sys/errno.h>
 #endif /* CONFIG_EMBEDDED */
 #include <sys/kdebug.h>
+#include <ipc/ipc_port.h>
 
 #if CONFIG_MEMORYSTATUS
 extern void memorystatus_on_suspend(int pid);
@@ -56,6 +57,8 @@ int task_set_cpuusage(task_t task, uint64_t percentage, uint64_t interval, uint6
 static int task_clear_cpuusage_locked(task_t task);
 static int task_apply_resource_actions(task_t task, int type);
 static void task_priority(task_t task, integer_t priority, integer_t max_priority);
+static boolean_t task_importance_background(task_t task);
+static int task_policy_io_tier(uint32_t);
 static kern_return_t task_role_default_handler(task_t task, task_role_t role);
 void task_action_cpuusage(thread_call_param_t param0, thread_call_param_t param1);
 static int proc_apply_bgthreadpolicy_locked(thread_t thread, int selfset);
@@ -119,6 +122,618 @@ process_policy_t default_task_null_policy = {0,
 			
 
 
+
+int proc_standard_daemon_tier = THROTTLE_LEVEL_TIER1;
+int proc_suppressed_disk_tier = THROTTLE_LEVEL_TIER1;
+int proc_tal_disk_tier = THROTTLE_LEVEL_TIER1;
+int proc_graphics_timer_qos = LATENCY_QOS_TIER_0 & 0xff;
+const struct task_requested_policy default_task_requested_policy = { .bg_iotier = THROTTLE_LEVEL_TIER2 };
+const struct task_effective_policy default_task_effective_policy = {};
+const struct task_pended_policy default_task_pended_policy = {};
+
+static int
+task_policy_priority(int base, int importance)
+{
+	int64_t priority = (int64_t)base + importance;
+	return priority > INT_MAX ? INT_MAX : (priority < INT_MIN ? INT_MIN : (int)priority);
+}
+
+static kern_return_t
+task_qos_policy_validate(task_qos_policy_t qosinfo, mach_msg_type_number_t count) {
+	if (count < TASK_QOS_POLICY_COUNT)
+		return KERN_INVALID_ARGUMENT;
+
+	task_latency_qos_t ltier = qosinfo->task_latency_qos_tier;
+	task_throughput_qos_t ttier = qosinfo->task_throughput_qos_tier;
+
+	if ((ltier != LATENCY_QOS_TIER_UNSPECIFIED) &&
+	    ((ltier > LATENCY_QOS_TIER_5) || (ltier < LATENCY_QOS_TIER_0)))
+		return KERN_INVALID_ARGUMENT;
+
+	if ((ttier != THROUGHPUT_QOS_TIER_UNSPECIFIED) &&
+	    ((ttier > THROUGHPUT_QOS_TIER_5) || (ttier < THROUGHPUT_QOS_TIER_0)))
+		return KERN_INVALID_ARGUMENT;
+
+	return KERN_SUCCESS;
+}
+
+static uint32_t
+task_qos_extract(uint32_t qv) {
+	return (qv & 0xFF);
+}
+
+static uint32_t
+task_qos_latency_package(uint32_t qv) {
+	return (qv == LATENCY_QOS_TIER_UNSPECIFIED) ? LATENCY_QOS_TIER_UNSPECIFIED : ((0xFF << 16) | qv);
+}
+
+static uint32_t
+task_qos_throughput_package(uint32_t qv) {
+	return (qv == THROUGHPUT_QOS_TIER_UNSPECIFIED) ? THROUGHPUT_QOS_TIER_UNSPECIFIED : ((0xFE << 16) | qv);
+}
+
+static uint64_t
+task_requested_bitfield(task_t task, thread_t thread __unused)
+{
+	uint64_t bits = 0;
+	struct task_requested_policy requested =
+	        task->requested_policy;
+
+	bits |= (requested.int_darwinbg         ? POLICY_REQ_INT_DARWIN_BG  : 0);
+	bits |= (requested.ext_darwinbg         ? POLICY_REQ_EXT_DARWIN_BG  : 0);
+	bits |= (requested.int_iotier           ? (((uint64_t)requested.int_iotier) << POLICY_REQ_INT_IO_TIER_SHIFT) : 0);
+	bits |= (requested.ext_iotier           ? (((uint64_t)requested.ext_iotier) << POLICY_REQ_EXT_IO_TIER_SHIFT) : 0);
+	bits |= (requested.int_iopassive        ? POLICY_REQ_INT_PASSIVE_IO : 0);
+	bits |= (requested.ext_iopassive        ? POLICY_REQ_EXT_PASSIVE_IO : 0);
+	bits |= (requested.bg_iotier            ? (((uint64_t)requested.bg_iotier)  << POLICY_REQ_BG_IOTIER_SHIFT)   : 0);
+	bits |= (requested.terminated           ? POLICY_REQ_TERMINATED     : 0);
+
+	bits |= (requested.th_pidbind_bg        ? POLICY_REQ_PIDBIND_BG     : 0);
+	bits |= (requested.th_workq_bg          ? POLICY_REQ_WORKQ_BG       : 0);
+
+	bits |= (requested.t_boosted            ? POLICY_REQ_BOOSTED        : 0);
+	bits |= (requested.t_tal_enabled        ? POLICY_REQ_TAL_ENABLED    : 0);
+	bits |= (requested.t_int_gpu_deny       ? POLICY_REQ_INT_GPU_DENY   : 0);
+	bits |= (requested.t_ext_gpu_deny       ? POLICY_REQ_EXT_GPU_DENY   : 0);
+	bits |= (requested.t_apptype            ? (((uint64_t)requested.t_apptype)    << POLICY_REQ_APPTYPE_SHIFT)  : 0);
+	bits |= (requested.t_role               ? (((uint64_t)requested.t_role)       << POLICY_REQ_ROLE_SHIFT)     : 0);
+
+	bits |= (requested.t_sup_active         ? POLICY_REQ_SUP_ACTIVE         : 0);
+	bits |= (requested.t_sup_lowpri_cpu     ? POLICY_REQ_SUP_LOWPRI_CPU     : 0);
+	bits |= (requested.t_sup_cpu            ? POLICY_REQ_SUP_CPU            : 0);
+	bits |= (requested.t_sup_timer          ? (((uint64_t)requested.t_sup_timer)  << POLICY_REQ_SUP_TIMER_THROTTLE_SHIFT) : 0);
+	bits |= (requested.t_sup_throughput     ? (((uint64_t)requested.t_sup_throughput)   << POLICY_REQ_SUP_THROUGHPUT_SHIFT)   : 0);
+	bits |= (requested.t_sup_disk           ? POLICY_REQ_SUP_DISK_THROTTLE  : 0);
+	bits |= (requested.t_sup_cpu_limit      ? POLICY_REQ_SUP_CPU_LIMIT      : 0);
+	bits |= (requested.t_sup_suspend        ? POLICY_REQ_SUP_SUSPEND        : 0);
+	bits |= (requested.t_base_latency_qos   ? (((uint64_t)requested.t_base_latency_qos) << POLICY_REQ_BASE_LATENCY_QOS_SHIFT) : 0);
+	bits |= (requested.t_over_latency_qos   ? (((uint64_t)requested.t_over_latency_qos) << POLICY_REQ_OVER_LATENCY_QOS_SHIFT) : 0);
+	bits |= (requested.t_base_through_qos   ? (((uint64_t)requested.t_base_through_qos) << POLICY_REQ_BASE_THROUGH_QOS_SHIFT) : 0);
+	bits |= (requested.t_over_through_qos   ? (((uint64_t)requested.t_over_through_qos) << POLICY_REQ_OVER_THROUGH_QOS_SHIFT) : 0);
+
+	return bits;
+}
+
+static uint64_t
+task_effective_bitfield(task_t task, thread_t thread __unused)
+{
+	uint64_t bits = 0;
+	struct task_effective_policy effective =
+	        task->effective_policy;
+
+	bits |= (effective.io_tier              ? (((uint64_t)effective.io_tier) << POLICY_EFF_IO_TIER_SHIFT) : 0);
+	bits |= (effective.io_passive           ? POLICY_EFF_IO_PASSIVE     : 0);
+	bits |= (effective.darwinbg             ? POLICY_EFF_DARWIN_BG      : 0);
+	bits |= (effective.lowpri_cpu           ? POLICY_EFF_LOWPRI_CPU     : 0);
+	bits |= (effective.terminated           ? POLICY_EFF_TERMINATED     : 0);
+	bits |= (effective.all_sockets_bg       ? POLICY_EFF_ALL_SOCKETS_BG : 0);
+	bits |= (effective.new_sockets_bg       ? POLICY_EFF_NEW_SOCKETS_BG : 0);
+	bits |= (effective.bg_iotier            ? (((uint64_t)effective.bg_iotier) << POLICY_EFF_BG_IOTIER_SHIFT) : 0);
+
+	bits |= (effective.t_gpu_deny           ? POLICY_EFF_GPU_DENY       : 0);
+	bits |= (effective.t_tal_engaged        ? POLICY_EFF_TAL_ENGAGED    : 0);
+	bits |= (effective.t_suspended          ? POLICY_EFF_SUSPENDED      : 0);
+	bits |= (effective.t_watchers_bg        ? POLICY_EFF_WATCHERS_BG    : 0);
+	bits |= (effective.t_sup_active         ? POLICY_EFF_SUP_ACTIVE     : 0);
+	bits |= (effective.t_suppressed_cpu     ? POLICY_EFF_SUP_CPU        : 0);
+	bits |= (effective.t_role               ? (((uint64_t)effective.t_role)        << POLICY_EFF_ROLE_SHIFT)        : 0);
+	bits |= (effective.t_latency_qos        ? (((uint64_t)effective.t_latency_qos) << POLICY_EFF_LATENCY_QOS_SHIFT) : 0);
+	bits |= (effective.t_through_qos        ? (((uint64_t)effective.t_through_qos) << POLICY_EFF_THROUGH_QOS_SHIFT) : 0);
+
+	return bits;
+}
+
+static uint64_t
+task_pending_bitfield(task_t task, thread_t thread __unused)
+{
+	uint64_t bits = 0;
+	struct task_pended_policy pended =
+	        task->pended_policy;
+
+	bits |= (pended.t_updating_policy    ? POLICY_PEND_UPDATING   : 0);
+	bits |= (pended.update_sockets       ? POLICY_PEND_SOCKETS    : 0);
+
+	bits |= (pended.t_update_timers      ? POLICY_PEND_TIMERS     : 0);
+	bits |= (pended.t_update_watchers    ? POLICY_PEND_WATCHERS   : 0);
+
+	return bits;
+}
+
+
+static int
+proc_tier_to_iopol(int tier, int passive)
+{
+	switch (tier) {
+	case THROTTLE_LEVEL_TIER0:
+		return passive ? IOPOL_PASSIVE : IOPOL_IMPORTANT;
+	case THROTTLE_LEVEL_TIER1:
+		return IOPOL_STANDARD;
+	case THROTTLE_LEVEL_TIER2:
+		return IOPOL_UTILITY;
+	case THROTTLE_LEVEL_TIER3:
+		return IOPOL_THROTTLE;
+	default:
+		panic("invalid I/O throttle tier %d", tier);
+		return IOPOL_IMPORTANT;
+	}
+}
+
+/* The legacy process/thread requests remain the setters' source of truth. */
+static void
+task_policy_get_io(task_t task, thread_t thread, int *tier, int *passive)
+{
+	int level = MAX(task_policy_io_tier(task->appliedstate.hw_disk),
+	    task_policy_io_tier(task->ext_appliedstate.hw_disk));
+	int bg_tier = task->requested_policy.bg_iotier;
+	boolean_t tal = task->task_apptype == TASK_APPTYPE_APP_TAL &&
+	    task->requested_policy.t_tal_enabled &&
+	    (task->role == TASK_BACKGROUND_APPLICATION ||
+	    (task->role == TASK_RENICED &&
+	    task->requested_policy.t_role == TASK_BACKGROUND_APPLICATION));
+
+	*passive = task->appliedstate.hw_disk == IOPOL_PASSIVE ||
+	    task->ext_appliedstate.hw_disk == IOPOL_PASSIVE;
+	if ((task->appliedstate.hw_bg | task->ext_appliedstate.hw_bg) &
+	    TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE)
+		level = MAX(level, bg_tier);
+	if (task->task_apptype == TASK_APPTYPE_DAEMON_STANDARD)
+		level = MAX(level, proc_standard_daemon_tier);
+	if (tal)
+		level = MAX(level, proc_tal_disk_tier);
+	if (task->requested_policy.t_sup_disk && !task->imp_boosted)
+		level = MAX(level, proc_suppressed_disk_tier);
+	if (task->task_apptype == TASK_APPTYPE_DAEMON_BACKGROUND ||
+	    (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE && !task->imp_boosted))
+		level = MAX(level, bg_tier);
+	if (thread != THREAD_NULL) {
+		level = MAX(level, task_policy_io_tier(thread->appliedstate.hw_disk));
+		level = MAX(level, task_policy_io_tier(thread->ext_appliedstate.hw_disk));
+		if ((thread->appliedstate.hw_bg | thread->ext_appliedstate.hw_bg) &
+		    TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE)
+			level = MAX(level, bg_tier);
+		*passive |= thread->appliedstate.hw_disk == IOPOL_PASSIVE ||
+		    thread->ext_appliedstate.hw_disk == IOPOL_PASSIVE;
+	}
+	*tier = task->proc_terminate ? THROTTLE_LEVEL_TIER0 :
+	    MIN(MAX(level, THROTTLE_LEVEL_TIER0), THROTTLE_LEVEL_END);
+}
+
+/* Effective queries are interrupt safe and never acquire the task mutex. */
+static int
+proc_get_effective_policy(task_t task, thread_t thread, int flavor)
+{
+	int tier, passive;
+	boolean_t bg, thread_bg = FALSE, tal;
+
+	if (task == TASK_NULL)
+		return 0;
+	bg = task->appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL ||
+	    task->ext_appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL ||
+	    task->task_apptype == TASK_APPTYPE_DAEMON_BACKGROUND ||
+	    (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE && !task->imp_boosted);
+	if (thread != THREAD_NULL)
+		thread_bg = thread->appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL ||
+		    thread->ext_appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL;
+	switch (flavor) {
+	case TASK_POLICY_IO:
+	case TASK_POLICY_PASSIVE_IO:
+		task_policy_get_io(task, thread, &tier, &passive);
+		return flavor == TASK_POLICY_IO ? tier : passive;
+	case TASK_POLICY_DARWIN_BG:
+		return !task->proc_terminate && (bg || thread_bg);
+	case TASK_POLICY_NEW_SOCKETS_BG:
+		return bg || thread_bg;
+	case TASK_POLICY_LOWPRI_CPU:
+		tal = task->task_apptype == TASK_APPTYPE_APP_TAL &&
+		    task->requested_policy.t_tal_enabled &&
+		    (task->role == TASK_BACKGROUND_APPLICATION ||
+		    (task->role == TASK_RENICED && task->requested_policy.t_role == TASK_BACKGROUND_APPLICATION));
+		return !task->proc_terminate && (bg || thread_bg || tal ||
+		    (task->requested_policy.t_sup_lowpri_cpu && !task->imp_boosted));
+	case TASK_POLICY_GPU_DENY:
+		assert(thread == THREAD_NULL);
+		return task->appliedstate.hw_gpu == TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS ||
+		    task->ext_appliedstate.hw_gpu == TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS ||
+		    ((task->appliedstate.hw_bg | task->ext_appliedstate.hw_bg) & TASK_POLICY_BACKGROUND_ATTRIBUTE_NOGPU) ||
+		    task->task_apptype == TASK_APPTYPE_DAEMON_BACKGROUND ||
+		    (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE && !task->imp_boosted);
+	case TASK_POLICY_LATENCY_QOS:
+		assert(thread == THREAD_NULL);
+		return task->effective_policy.t_latency_qos;
+	case TASK_POLICY_THROUGH_QOS:
+		assert(thread == THREAD_NULL);
+		return task->effective_policy.t_through_qos;
+	case TASK_POLICY_SUPPRESSED_CPU:
+		assert(thread == THREAD_NULL);
+		return !task->proc_terminate && task->requested_policy.t_sup_cpu && !task->imp_boosted;
+	case TASK_POLICY_ROLE:
+		assert(thread == THREAD_NULL);
+		return task->proc_terminate ? TASK_UNSPECIFIED :
+		    (task->role == TASK_RENICED ? task->requested_policy.t_role : task->role);
+	case TASK_POLICY_WATCHERS_BG:
+		assert(thread == THREAD_NULL);
+		return task->appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL ||
+		    task->ext_appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL;
+	default:
+		panic("unknown policy_flavor %d", flavor);
+		return 0;
+	}
+}
+
+int
+proc_get_effective_task_policy(task_t task, int flavor)
+{
+	return proc_get_effective_policy(task, THREAD_NULL, flavor);
+}
+
+int
+proc_get_effective_thread_policy(thread_t thread, int flavor)
+{
+	return proc_get_effective_policy(thread->task, thread, flavor);
+}
+
+int
+proc_get_task_policy(task_t task, thread_t thread, int category, int flavor)
+{
+	process_policy_t policy;
+	int value = 0;
+
+	task_lock(task);
+	if (thread == THREAD_NULL)
+		policy = category == TASK_POLICY_EXTERNAL ? task->ext_appliedstate : task->appliedstate;
+	else
+		policy = category == TASK_POLICY_EXTERNAL ? thread->ext_appliedstate : thread->appliedstate;
+	switch (flavor) {
+	case TASK_POLICY_IOPOL:
+		value = proc_tier_to_iopol(task_policy_io_tier(policy.hw_disk), policy.hw_disk == IOPOL_PASSIVE);
+		break;
+	case TASK_POLICY_IO:
+		value = task_policy_io_tier(policy.hw_disk);
+		break;
+	case TASK_POLICY_PASSIVE_IO:
+		value = policy.hw_disk == IOPOL_PASSIVE;
+		break;
+	case TASK_POLICY_DARWIN_BG:
+		value = policy.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL;
+		break;
+	case TASK_POLICY_GPU_DENY:
+		assert(thread == THREAD_NULL);
+		value = policy.hw_gpu == TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS ||
+		    (policy.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_NOGPU) != 0;
+		break;
+	case TASK_POLICY_DARWIN_BG_IOPOL:
+		assert(thread == THREAD_NULL && category == TASK_POLICY_ATTRIBUTE);
+		value = proc_tier_to_iopol(task->requested_policy.bg_iotier, 0);
+		break;
+	case TASK_POLICY_ROLE:
+		assert(thread == THREAD_NULL && category == TASK_POLICY_ATTRIBUTE);
+		value = task->role == TASK_RENICED ? task->requested_policy.t_role : task->role;
+		break;
+	default:
+		panic("unknown policy_flavor %d", flavor);
+		break;
+	}
+	task_unlock(task);
+	return value;
+}
+
+/* Translate existing process-policy requests without replacing their APIs. */
+static int
+task_policy_io_tier(uint32_t policy)
+{
+	if (policy == TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE)
+		return THROTTLE_LEVEL_TIER3;
+	if (policy == TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_UTILITY)
+		return THROTTLE_LEVEL_TIER2;
+	if (policy == TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_STANDARD)
+		return THROTTLE_LEVEL_TIER1;
+	return THROTTLE_LEVEL_TIER0;
+}
+
+static void
+task_policy_import_legacy_locked(task_t task)
+{
+	struct task_requested_policy *requested = &task->requested_policy;
+
+	requested->int_darwinbg = task->appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL;
+	requested->ext_darwinbg = task->ext_appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL;
+	requested->int_iotier = task_policy_io_tier(task->appliedstate.hw_disk);
+	requested->ext_iotier = task_policy_io_tier(task->ext_appliedstate.hw_disk);
+	if (task->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE)
+		requested->int_iotier = MAX(requested->int_iotier, requested->bg_iotier);
+	if (task->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE)
+		requested->ext_iotier = MAX(requested->ext_iotier, requested->bg_iotier);
+	requested->int_iopassive = task->appliedstate.hw_disk == TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_PASSIVE;
+	requested->ext_iopassive = task->ext_appliedstate.hw_disk == TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_PASSIVE;
+	requested->terminated = task->proc_terminate != 0;
+	requested->t_apptype = task->task_apptype;
+	requested->t_boosted = task->imp_boosted;
+	if (task->role >= TASK_UNSPECIFIED)
+		requested->t_role = task->role;
+	requested->t_int_gpu_deny = task->appliedstate.hw_gpu == TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS ||
+	    (task->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_NOGPU) != 0;
+	requested->t_ext_gpu_deny = task->ext_appliedstate.hw_gpu == TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS ||
+	    (task->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_NOGPU) != 0;
+}
+
+/*
+ * One state update function TO RULE THEM ALL
+ *
+ * This function updates the task or thread effective policy fields
+ * and pushes the results to the relevant subsystems.
+ *
+ * Must call update_complete after unlocking the task,
+ * as some subsystems cannot be updated while holding the task lock.
+ *
+ * Called with task locked, not thread
+ */
+static void
+task_policy_update_internal_locked(task_t task, thread_t thread, boolean_t in_create)
+{
+	boolean_t on_task = TRUE;
+
+	assert(thread == THREAD_NULL);
+
+	/*
+	 * Step 1:
+	 *  Gather requested policy
+	 */
+
+	struct task_requested_policy requested =
+	        task->requested_policy;
+
+	/*
+	 * Step 2:
+	 *  Calculate new effective policies from requested policy and task state
+	 *  Rules:
+	 *      If in an 'on_task' block, must only look at and set fields starting with t_
+	 *      If operating on a task, don't touch anything starting with th_
+	 *      If operating on a thread, don't touch anything starting with t_
+	 *      Don't change requested, it won't take effect
+	 */
+
+	struct task_effective_policy next = {};
+
+	/* Calculate DARWIN_BG */
+	boolean_t wants_darwinbg        = FALSE;
+	boolean_t wants_all_sockets_bg  = FALSE; /* Do I want my existing sockets to be bg */
+	boolean_t wants_watchersbg      = FALSE; /* Do I want my pidbound threads to be bg */
+	boolean_t wants_tal             = FALSE; /* Do I want the effects of TAL mode */
+	/*
+	 * If DARWIN_BG has been requested at either level, it's engaged.
+	 * Only true DARWIN_BG changes cause watchers to transition.
+	 */
+	if (requested.int_darwinbg || requested.ext_darwinbg)
+		wants_watchersbg = wants_all_sockets_bg = wants_darwinbg = TRUE;
+
+	if (on_task) {
+		/* Background TAL apps are throttled when TAL is enabled */
+		if (requested.t_apptype      == TASK_APPTYPE_APP_TAL &&
+		    requested.t_role         == TASK_BACKGROUND_APPLICATION &&
+		    requested.t_tal_enabled  == 1) {
+			wants_tal = TRUE;
+			next.t_tal_engaged = 1;
+		}
+
+		/* Adaptive daemons are DARWIN_BG unless boosted, and don't get network throttled. */
+		if (requested.t_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE &&
+		    requested.t_boosted == 0)
+			wants_darwinbg = TRUE;
+
+		/* Background daemons are always DARWIN_BG, no exceptions, and don't get network throttled. */
+		if (requested.t_apptype == TASK_APPTYPE_DAEMON_BACKGROUND)
+			wants_darwinbg = TRUE;
+	} else {
+		if (requested.th_pidbind_bg)
+			wants_all_sockets_bg = wants_darwinbg = TRUE;
+
+		if (requested.th_workq_bg)
+			wants_darwinbg = TRUE;
+	}
+
+	/* Calculate side effects of DARWIN_BG */
+
+	if (wants_darwinbg) {
+		next.darwinbg = 1;
+		/* darwinbg threads/tasks always create bg sockets, but we don't always loop over all sockets */
+		next.new_sockets_bg = 1;
+		next.lowpri_cpu = 1;
+	}
+
+	if (wants_all_sockets_bg)
+		next.all_sockets_bg = 1;
+
+	if (on_task && wants_watchersbg)
+		next.t_watchers_bg = 1;
+
+	/* Calculate low CPU priority */
+
+	boolean_t wants_lowpri_cpu = FALSE;
+
+	if (wants_darwinbg || wants_tal)
+		wants_lowpri_cpu = TRUE;
+
+	if (on_task && requested.t_sup_lowpri_cpu && requested.t_boosted == 0)
+		wants_lowpri_cpu = TRUE;
+
+	if (wants_lowpri_cpu)
+		next.lowpri_cpu = 1;
+
+	/* Calculate IO policy */
+
+	/* Update BG IO policy (so we can see if it has changed) */
+	next.bg_iotier = requested.bg_iotier;
+
+	int iopol = THROTTLE_LEVEL_TIER0;
+
+	if (wants_darwinbg)
+		iopol = MAX(iopol, requested.bg_iotier);
+
+	if (on_task) {
+		if (requested.t_apptype == TASK_APPTYPE_DAEMON_STANDARD)
+			iopol = MAX(iopol, proc_standard_daemon_tier);
+
+		if (requested.t_sup_disk && requested.t_boosted == 0)
+			iopol = MAX(iopol, proc_suppressed_disk_tier);
+
+		if (wants_tal)
+			iopol = MAX(iopol, proc_tal_disk_tier);
+	}
+
+	iopol = MAX(iopol, requested.int_iotier);
+	iopol = MAX(iopol, requested.ext_iotier);
+
+	next.io_tier = iopol;
+
+	/* Calculate Passive IO policy */
+
+	if (requested.ext_iopassive || requested.int_iopassive)
+		next.io_passive = 1;
+
+	/* Calculate miscellaneous policy */
+
+	if (on_task) {
+		/* Update role */
+		next.t_role = requested.t_role;
+
+		/* Calculate suppression-active flag */
+		if (requested.t_sup_active && requested.t_boosted == 0)
+			next.t_sup_active = 1;
+
+		/* Calculate suspend policy */
+		if (requested.t_sup_suspend && requested.t_boosted == 0)
+			next.t_suspended = 1;
+
+		/* Calculate GPU Access policy */
+		if (requested.t_int_gpu_deny || requested.t_ext_gpu_deny
+#if CONFIG_EMBEDDED
+		    || requested.t_apptype == TASK_APPTYPE_DAEMON_BACKGROUND ||
+		    (requested.t_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE && !requested.t_boosted)
+#endif
+		    )
+			next.t_gpu_deny = 1;
+
+
+		/* Calculate timer QOS */
+		int latency_qos = requested.t_base_latency_qos;
+
+		if (requested.t_sup_timer && requested.t_boosted == 0)
+			latency_qos = requested.t_sup_timer;
+
+		if (requested.t_over_latency_qos != 0)
+			latency_qos = requested.t_over_latency_qos;
+
+		/* Treat the windowserver special */
+		if (requested.t_role == TASK_GRAPHICS_SERVER)
+			latency_qos = proc_graphics_timer_qos;
+
+		next.t_latency_qos = latency_qos;
+
+		/* Calculate throughput QOS */
+		int through_qos = requested.t_base_through_qos;
+
+		if (requested.t_sup_throughput && requested.t_boosted == 0)
+			through_qos = requested.t_sup_throughput;
+
+		if (requested.t_over_through_qos != 0)
+			through_qos = requested.t_over_through_qos;
+
+		next.t_through_qos = through_qos;
+
+		/* Calculate suppressed CPU priority */
+		if (requested.t_sup_cpu && requested.t_boosted == 0)
+			next.t_suppressed_cpu = 1;
+	}
+
+	if (requested.terminated) {
+		/*
+		 * Shoot down the throttles that slow down exit or response to SIGTERM
+		 * We don't need to shoot down:
+		 * passive        (don't want to cause others to throttle)
+		 * all_sockets_bg (don't need to iterate FDs on every exit)
+		 * new_sockets_bg (doesn't matter for exiting process)
+		 * gpu deny       (doesn't matter for exiting process)
+		 * pidsuspend     (jetsam-ed BG process shouldn't run again)
+		 * watchers_bg    (watcher threads don't need to be unthrottled)
+		 * t_latency_qos  (affects userspace timers only)
+		 */
+
+		next.terminated         = 1;
+		next.darwinbg           = 0;
+		next.lowpri_cpu         = 0;
+		next.io_tier            = THROTTLE_LEVEL_TIER0;
+		if (on_task) {
+			next.t_tal_engaged = 0;
+			next.t_role = TASK_UNSPECIFIED;
+			next.t_suppressed_cpu = 0;
+
+			/* TODO: This should only be shot down on SIGTERM, not exit */
+			next.t_suspended   = 0;
+		}
+	}
+
+	/*
+	 * Step 3:
+	 *  Swap out old policy for new policy
+	 */
+
+	struct task_effective_policy prev =
+	        task->effective_policy;
+
+	/*
+	 * Check for invalid transitions here for easier debugging
+	 * TODO: dump the structs as hex in the panic string
+	 */
+	if (task == kernel_task && prev.all_sockets_bg != next.all_sockets_bg)
+		panic("unexpected network change for kernel task");
+
+	/* This is the point where the new values become visible to other threads */
+	task->effective_policy = next;
+
+	/* Don't do anything further to a half-formed task or thread */
+	if (in_create)
+		return;
+
+	/* The existing kernel owns thread nice/background and disk overrides. */
+	if (prev.lowpri_cpu != next.lowpri_cpu ||
+	    prev.t_tal_engaged != next.t_tal_engaged)
+		task_priority(task, task->requested_priority, task->requested_max_priority);
+	if (prev.io_tier != next.io_tier) {
+		thread_t act;
+		queue_iterate(&task->threads, act, thread_t, task_threads) {
+			if (act->uthread != NULL)
+				unthrottle_thread(act->uthread);
+		}
+	}
+}
+
+static void
+task_policy_update_locked(task_t task, thread_t thread)
+{
+	task_policy_import_legacy_locked(task);
+	task_policy_update_internal_locked(task, thread, FALSE);
+}
+
 /*
  * This routine should always be called with the task lock held.
  * This routine handles Default operations for TASK_FOREGROUND_APPLICATION 
@@ -133,19 +748,19 @@ task_role_default_handler(task_t task, task_role_t role)
 		case TASK_FOREGROUND_APPLICATION:
 		case TASK_BACKGROUND_APPLICATION:
 		case TASK_UNSPECIFIED:
+		case TASK_RENICED:
 			/* if there are no process wide backgrounding ... */
 			if ((task->ext_appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_NONE) &&
 				(task->appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_NONE)) {
 					task_priority(task,
-						((role == TASK_FOREGROUND_APPLICATION)?
-						BASEPRI_FOREGROUND: BASEPRI_BACKGROUND),
-						task->max_priority);
+						task_policy_priority(role == TASK_FOREGROUND_APPLICATION ?
+						BASEPRI_FOREGROUND : BASEPRI_BACKGROUND, task->importance),
+						task->requested_max_priority);
 			}
 			task->role = role;
 			break;
 
 		case TASK_CONTROL_APPLICATION:
-		case TASK_RENICED:
 			/* else fail silently */
 			break;
 
@@ -172,6 +787,25 @@ task_policy_set(
 		return (KERN_INVALID_ARGUMENT);
 
 	switch (flavor) {
+
+	case TASK_BASE_QOS_POLICY:
+	case TASK_OVERRIDE_QOS_POLICY:
+	{
+		task_qos_policy_t info = (task_qos_policy_t)policy_info;
+		if (info == NULL || task_qos_policy_validate(info, count) != KERN_SUCCESS)
+			return KERN_INVALID_ARGUMENT;
+		task_lock(task);
+		if (flavor == TASK_BASE_QOS_POLICY) {
+			task->requested_policy.t_base_latency_qos = task_qos_extract(info->task_latency_qos_tier);
+			task->requested_policy.t_base_through_qos = task_qos_extract(info->task_throughput_qos_tier);
+		} else {
+			task->requested_policy.t_over_latency_qos = task_qos_extract(info->task_latency_qos_tier);
+			task->requested_policy.t_over_through_qos = task_qos_extract(info->task_throughput_qos_tier);
+		}
+		task_policy_update_locked(task, THREAD_NULL);
+		task_unlock(task);
+		break;
+	}
 
 	case TASK_CATEGORY_POLICY:
 	{
@@ -213,7 +847,7 @@ task_policy_set(
 
 						default:
 						/* the app types cannot be in CONTROL, GRAPHICS STATE, so it will de default state here */
-							task_priority(task, BASEPRI_FOREGROUND, task->max_priority);
+							task_priority(task, task_policy_priority(BASEPRI_FOREGROUND, task->importance), task->requested_max_priority);
 							break;
 
 					} /* switch (task->ext_appliedstate.apptype) */
@@ -238,7 +872,7 @@ task_policy_set(
 							break;
 #endif /* !CONFIG_EMBEDDED */
 						default:
-							task_priority(task, BASEPRI_BACKGROUND, task->max_priority);
+							task_priority(task, task_policy_priority(BASEPRI_BACKGROUND, task->importance), task->requested_max_priority);
 							break;
 					} /* switch (task->ext_appliedstate.apptype) */
 					task->role = TASK_BACKGROUND_APPLICATION;
@@ -251,7 +885,7 @@ task_policy_set(
 					task->sec_token.val[0] != 0)
 				result = KERN_INVALID_ARGUMENT;
 			else {
-				task_priority(task, BASEPRI_CONTROL, task->max_priority);
+				task_priority(task, task_policy_priority(BASEPRI_CONTROL, task->importance), task->requested_max_priority);
 				task->role = info->role;
 			}
 			break;
@@ -261,12 +895,12 @@ task_policy_set(
 					task->sec_token.val[0] != 0)
 				result = KERN_INVALID_ARGUMENT;
 			else {
-				task_priority(task, MAXPRI_RESERVED - 3, MAXPRI_RESERVED);
+				task_priority(task, task_policy_priority(MAXPRI_RESERVED - 3, task->importance), MAXPRI_RESERVED);
 				task->role = info->role;
 			}
 			break;
 		case TASK_DEFAULT_APPLICATION:
-			task_priority(task, BASEPRI_DEFAULT, MAXPRI_USER);
+			task_priority(task, task_policy_priority(BASEPRI_DEFAULT, task->importance), MAXPRI_USER);
 			task->role = info->role;
 			break;
 
@@ -274,6 +908,8 @@ task_policy_set(
 			result = KERN_INVALID_ARGUMENT;
 			break;
 		} /* switch (info->role) */
+		if (result == KERN_SUCCESS)
+			task_policy_update_locked(task, THREAD_NULL);
 
 		task_unlock(task);
 
@@ -300,6 +936,14 @@ task_priority(
 {
 	thread_t		thread;
 
+	task->requested_priority = priority;
+	task->requested_max_priority = max_priority;
+	if (!task->proc_terminate && (task->effective_policy.lowpri_cpu ||
+	    (task->task_apptype == TASK_APPTYPE_DAEMON_BACKGROUND ||
+	    (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE && !task->imp_boosted)))) {
+		max_priority = MIN(max_priority, MAXPRI_THROTTLE);
+		priority = MIN(priority, MAXPRI_THROTTLE);
+	}
 	task->max_priority = max_priority;
 
 	if (priority > task->max_priority)
@@ -342,7 +986,13 @@ task_importance(
 		return (KERN_INVALID_ARGUMENT);
 	}
 
-	task_priority(task, importance + BASEPRI_DEFAULT, task->max_priority);
+	task->importance = importance;
+	int base = BASEPRI_DEFAULT;
+	if (task->requested_policy.t_role == TASK_FOREGROUND_APPLICATION)
+		base = BASEPRI_FOREGROUND;
+	else if (task->requested_policy.t_role == TASK_BACKGROUND_APPLICATION)
+		base = BASEPRI_BACKGROUND;
+	task_priority(task, task_policy_priority(base, importance), task->requested_max_priority);
 	task->role = TASK_RENICED;
 
 	task_unlock(task);
@@ -362,6 +1012,76 @@ task_policy_get(
 		return (KERN_INVALID_ARGUMENT);
 
 	switch (flavor) {
+
+	case TASK_BASE_QOS_POLICY:
+	case TASK_OVERRIDE_QOS_POLICY:
+	{
+		task_qos_policy_t info = (task_qos_policy_t)policy_info;
+		if (*count < TASK_QOS_POLICY_COUNT || info == NULL)
+			return KERN_INVALID_ARGUMENT;
+		/* The MIG capacity remains in/out; initialize unused output words. */
+		bzero(policy_info, MIN(*count, 16U) * sizeof(integer_t));
+		if (!*get_default) {
+			task_lock(task);
+			if (flavor == TASK_BASE_QOS_POLICY) {
+				info->task_latency_qos_tier = task_qos_latency_package(task->requested_policy.t_base_latency_qos);
+				info->task_throughput_qos_tier = task_qos_throughput_package(task->requested_policy.t_base_through_qos);
+			} else {
+				info->task_latency_qos_tier = task_qos_latency_package(task->requested_policy.t_over_latency_qos);
+				info->task_throughput_qos_tier = task_qos_throughput_package(task->requested_policy.t_over_through_qos);
+			}
+			task_unlock(task);
+		}
+		break;
+	}
+	case TASK_SUPPRESSION_POLICY:
+	{
+		task_suppression_policy_t info = (task_suppression_policy_t)policy_info;
+		if (*count < TASK_SUPPRESSION_POLICY_COUNT || info == NULL)
+			return KERN_INVALID_ARGUMENT;
+		bzero(info, sizeof(*info));
+		if (!*get_default) {
+			task_lock(task);
+			info->active = task->requested_policy.t_sup_active;
+			info->lowpri_cpu = task->requested_policy.t_sup_lowpri_cpu;
+			info->timer_throttle = task_qos_latency_package(task->requested_policy.t_sup_timer);
+			info->disk_throttle = task->requested_policy.t_sup_disk;
+			info->cpu_limit = task->requested_policy.t_sup_cpu_limit;
+			info->suspend = task->requested_policy.t_sup_suspend;
+			info->throughput_qos = task_qos_throughput_package(task->requested_policy.t_sup_throughput);
+			info->suppressed_cpu = task->requested_policy.t_sup_cpu;
+			task_unlock(task);
+		}
+		break;
+	}
+	case TASK_POLICY_STATE:
+	{
+		task_policy_state_t info = (task_policy_state_t)policy_info;
+		if (*count < TASK_POLICY_STATE_COUNT || info == NULL)
+			return KERN_INVALID_ARGUMENT;
+		if (current_task()->sec_token.val[0] != 0)
+			return KERN_PROTECTION_FAILURE;
+		bzero(info, sizeof(*info));
+		if (!*get_default) {
+			struct task_effective_policy previous;
+			task_lock(task);
+			previous = task->effective_policy;
+			task_policy_import_legacy_locked(task);
+			task_policy_update_internal_locked(task, THREAD_NULL, TRUE);
+			info->requested = task_requested_bitfield(task, THREAD_NULL);
+			info->effective = task_effective_bitfield(task, THREAD_NULL);
+			info->pending = task_pending_bitfield(task, THREAD_NULL);
+			lck_spin_lock(&task->task_imp_lock);
+			info->imp_assertcnt = task->task_imp_assertcnt > UINT32_MAX ? UINT32_MAX : (uint32_t)task->task_imp_assertcnt;
+			info->imp_externcnt = task->task_imp_externcnt;
+			info->flags = (task->imp_receiver ? TASK_IMP_RECEIVER : 0) |
+			    (task->imp_donor ? TASK_IMP_DONOR : 0);
+			lck_spin_unlock(&task->task_imp_lock);
+			task->effective_policy = previous;
+			task_unlock(task);
+		}
+		break;
+	}
 
 	case TASK_CATEGORY_POLICY:
 	{
@@ -993,9 +1713,9 @@ restore_bgthreadpolicy_locked(thread_t thread, int selfset, int importance)
 
 void 
 #if CONFIG_EMBEDDED
-proc_set_task_apptype(task_t task, int type, thread_t thread)
+proc_set_task_apptype_legacy(task_t task, int type, thread_t thread)
 #else
-proc_set_task_apptype(task_t task, int type, __unused thread_t thread)
+proc_set_task_apptype_legacy(task_t task, int type, __unused thread_t thread)
 #endif
 {
 #if CONFIG_EMBEDDED
@@ -1063,13 +1783,22 @@ proc_set_task_apptype(task_t task, int type, __unused thread_t thread)
 }
 
 /* update the darwin backdground action state in the flags field for libproc */
-#define PROC_FLAG_DARWINBG      0x8000  /* process in darwin background */
-#define PROC_FLAG_EXT_DARWINBG  0x10000 /* process in darwin background - external enforcement */
-#define PROC_FLAG_IOS_APPLEDAEMON  0x20000 /* process is apple ios daemon */
 
 int
 proc_get_darwinbgstate(task_t task, uint32_t * flagsp)
 {
+	if (task_importance_background(task))
+		*flagsp |= PROC_FLAG_DARWINBG;
+	if (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE) {
+		*flagsp |= PROC_FLAG_ADAPTIVE;
+		if (task->imp_boosted)
+			*flagsp |= PROC_FLAG_ADAPTIVE_IMPORTANT;
+	}
+	if (task_is_importance_donor(task))
+		*flagsp |= PROC_FLAG_IMPORTANCE_DONOR;
+	if (task->task_apptype == TASK_APPTYPE_APP_DEFAULT ||
+	    task->task_apptype == TASK_APPTYPE_APP_TAL)
+		*flagsp |= PROC_FLAG_IOS_APPLICATION;
 	if (task->ext_appliedstate.hw_bg == TASK_POLICY_BACKGROUND_ATTRIBUTE_ALL){
 		*flagsp |= PROC_FLAG_EXT_DARWINBG;
 	}
@@ -1090,83 +1819,26 @@ proc_get_darwinbgstate(task_t task, uint32_t * flagsp)
  * IOPOL_XXX equivalents for spec_xxx/throttle updates.
  */
 
-int 
-proc_get_task_disacc(task_t task)
-{
-#if CONFIG_EMBEDDED
-	if ((task->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0)
-		return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-#else /* CONFIG_EMBEDDED */
-	if ((task->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0) {
-		/* if it is a TAL or DBClient and not self throttled, return Utility */
-		if ((task->ext_appliedstate.apptype == PROC_POLICY_OSX_APPTYPE_TAL) || (task->ext_appliedstate.apptype == PROC_POLICY_OSX_APPTYPE_DBCLIENT)) {
-			/* any setting for DBG, we need to honor that */
-			if ((task->ext_appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE) &&
-				((task->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE)!= 0) &&
-				(task->appliedstate.hw_disk !=  TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE)) {
-				return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_UTILITY);
-			}  else
-				return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-		 } else 
-			return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-	}
-#endif /* CONFIG_EMBEDDED */
-	if (task->ext_appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS)
-		return(task->ext_appliedstate.hw_disk);
-	if ((task->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0)
-		return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-	if (task->appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS)
-		return(task->appliedstate.hw_disk);
-	return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS);
-}
+
+
+
 
 int
+proc_get_task_disacc(task_t task)
+{
+	return proc_tier_to_iopol(proc_get_effective_task_policy(task, TASK_POLICY_IO),
+	    proc_get_effective_task_policy(task, TASK_POLICY_PASSIVE_IO));
+}
+
+
+
+
+static int
 proc_get_task_selfdiskacc_internal(task_t task, thread_t thread)
 {
-	/* if the task is marked for proc_terminate, no throttling for it */
-	if (task->proc_terminate != 0)
-		goto out;
-	/* 
-	 * As per defined iopolicysys behavior, thread trumps task. 
-	 * Do we need to follow that for external enforcements of BG or hw access?
-	 * Status quo for now..
-	 */
-		
-	if((thread->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0)
-		return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-	if (thread->ext_appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS)
-		return(thread->ext_appliedstate.hw_disk);
-	if((thread->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0)
-		return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-	if (thread->appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS)
-		return(thread->appliedstate.hw_disk);
-
-#if CONFIG_EMBEDDED
-	if ((task->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0)
-		return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-#else /* CONFIG_EMBEDDED */
-	if ((task->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0) {
-		/* if it is a TAL or DBClient and not self throttled, return Utility */
-		if ((task->ext_appliedstate.apptype == PROC_POLICY_OSX_APPTYPE_TAL) || (task->ext_appliedstate.apptype == PROC_POLICY_OSX_APPTYPE_DBCLIENT)) {
-			/* any setting for DBG, we need to honor that */
-			if ((task->ext_appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE) &&
-				((task->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE)!= 0) &&
-				(task->appliedstate.hw_disk !=  TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE)) {
-				return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_UTILITY);
-			}  else
-				return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-		 } else 
-			return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-	}
-#endif /* CONFIG_EMBEDDED */
-	if (task->ext_appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS)
-		return(task->ext_appliedstate.hw_disk);
-	if ((task->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_DISKTHROTTLE) != 0)
-		return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_THROTTLE);
-	if (task->appliedstate.hw_disk != TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS)
-		return(task->appliedstate.hw_disk);
-out:
-	return(TASK_POLICY_HWACCESS_DISK_ATTRIBUTE_FULLACCESS);
+	int tier, passive;
+	task_policy_get_io(task, thread, &tier, &passive);
+	return proc_tier_to_iopol(tier, passive);
 }
 
 
@@ -1213,6 +1885,7 @@ proc_apply_task_diskacc(task_t task, int policy)
 		task->ext_appliedstate.hw_disk = policy;
 		task->ext_policystate.hw_disk = policy;
 	}
+	task_policy_update_locked(task, THREAD_NULL);
 	task_unlock(task);
 	return(0);
 }
@@ -1231,6 +1904,8 @@ proc_apply_thread_diskacc(task_t task, uint64_t tid, int policy)
 		if (thread != NULL) {
 			thread->ext_appliedstate.hw_disk = policy;
 			thread->ext_policystate.hw_disk = policy;
+			if (thread->uthread != NULL)
+				unthrottle_thread(thread->uthread);
 		}
 		task_unlock(task);
 	}
@@ -1293,6 +1968,8 @@ proc_apply_thread_selfdiskacc(int policy)
 	task_lock(task);
 	thread->appliedstate.hw_disk = policy;
 	thread->policystate.hw_disk = policy;
+	if (thread->uthread != NULL)
+		unthrottle_thread(thread->uthread);
 	task_unlock(task);
 	return(0);
 }
@@ -1318,6 +1995,11 @@ proc_get_task_selfgpuacc_deny(void)
 	thread_t thread = current_thread();
 #endif /* NOTYET */
 
+#if CONFIG_EMBEDDED
+	if (task->task_apptype == TASK_APPTYPE_DAEMON_BACKGROUND ||
+	    (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE && !task->imp_boosted))
+		return TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS;
+#endif
 	if (((task->ext_appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_NOGPU) != 0) || (task->ext_appliedstate.hw_gpu == TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS))
 		return(TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS);
 	if (((task->appliedstate.hw_bg & TASK_POLICY_BACKGROUND_ATTRIBUTE_NOGPU) != 0) || (task->appliedstate.hw_gpu == TASK_POLICY_HWACCESS_GPU_ATTRIBUTE_NOACCESS))
@@ -1537,6 +2219,24 @@ task_get_cpuusage(task_t task, uint32_t * percentagep, uint64_t * intervalp, uin
 }
 
 int
+task_disable_cpumon(task_t task)
+{
+	thread_t thread;
+
+	lck_mtx_assert(&task->lock, LCK_MTX_ASSERT_OWNED);
+	if (!(task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_PERTHR_LIMIT))
+		return (KERN_INVALID_ARGUMENT);
+	task->rusage_cpu_flags &= ~(TASK_RUSECPU_FLAGS_PERTHR_LIMIT |
+	    TASK_RUSECPU_FLAGS_FATAL_CPUMON);
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		set_astledger(thread);
+	}
+	task->rusage_cpu_perthr_percentage = 0;
+	task->rusage_cpu_perthr_interval = 0;
+	return (KERN_SUCCESS);
+}
+
+int
 task_set_cpuusage(task_t task, uint64_t percentage, uint64_t interval, uint64_t deadline, int scope)
 {
 	uint64_t abstime = 0;
@@ -1549,11 +2249,15 @@ task_set_cpuusage(task_t task, uint64_t percentage, uint64_t interval, uint64_t 
 	/* By default, refill once per second */
 	if (interval == 0)
 		interval = NSEC_PER_SEC;
+	if (percentage && scope == TASK_RUSECPU_FLAGS_PERTHR_LIMIT &&
+	    interval < NSEC_PER_MSEC)
+		return (EINVAL);
 
 	if (percentage != 0) {
 		if (percentage > 100)
 			percentage = 100;
-		limittime = (interval * percentage)/ 100;
+		limittime = (interval / 100) * percentage +
+		    ((interval % 100) * percentage) / 100;
 		nanoseconds_to_absolutetime(limittime, &abstime);
 		if (scope == TASK_RUSECPU_FLAGS_PERTHR_LIMIT) {
 			/*
@@ -1576,7 +2280,7 @@ task_set_cpuusage(task_t task, uint64_t percentage, uint64_t interval, uint64_t 
 			task->rusage_cpu_percentage = percentage;
 			task->rusage_cpu_interval = interval;
 
-			ledger_set_limit(task->ledger, task_ledgers.cpu_time, abstime);
+			ledger_set_limit(task->ledger, task_ledgers.cpu_time, abstime, 0);
 			ledger_set_period(task->ledger, task_ledgers.cpu_time, interval);
 			ledger_set_action(task->ledger, task_ledgers.cpu_time, LEDGER_ACTION_BLOCK);
 		}
@@ -1625,24 +2329,17 @@ int
 task_clear_cpuusage_locked(task_t task)
 {
 	thread_call_t savecallt;
-	thread_t thread;
 
 	/* cancel percentage handling if set */
 	if (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_PROC_LIMIT) {
 		task->rusage_cpu_flags &= ~TASK_RUSECPU_FLAGS_PROC_LIMIT;		
-		ledger_set_limit(task->ledger, task_ledgers.cpu_time, LEDGER_LIMIT_INFINITY);
+		ledger_set_limit(task->ledger, task_ledgers.cpu_time, LEDGER_LIMIT_INFINITY, 0);
 		task->rusage_cpu_percentage = 0;
 		task->rusage_cpu_interval = 0;
 	}
 
 	if (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_PERTHR_LIMIT) {
-		task->rusage_cpu_flags &= ~TASK_RUSECPU_FLAGS_PERTHR_LIMIT;		
-		queue_iterate(&task->threads, thread, thread_t, task_threads) {
-			set_astledger(thread);
-		}
-		task->rusage_cpu_perthr_percentage = 0;
-		task->rusage_cpu_perthr_interval = 0;
-
+		(void)task_disable_cpumon(task);
 	}
 
 	/* cancel deadline handling if set */
@@ -2303,3 +3000,304 @@ proc_setthread_saved_importance(thread_t thread, int importance)
 		return(0);
 }
 #endif /* CONFIG_EMBEDDED */
+
+/* Importance assertions are independent of the legacy nice/task_importance API. */
+static boolean_t
+task_importance_background(task_t task)
+{
+	return !task->proc_terminate &&
+	    (task->task_apptype == TASK_APPTYPE_DAEMON_BACKGROUND ||
+	    (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE && !task->imp_boosted));
+}
+
+static void
+task_update_boost_locked(task_t task, boolean_t boosted)
+{
+	thread_t thread;
+
+	if (task->imp_boosted == boosted)
+		return;
+	task->imp_boosted = boosted;
+	task_policy_update_locked(task, THREAD_NULL);
+	task_priority(task, task->requested_priority, task->requested_max_priority);
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		if (thread->uthread != NULL)
+			unthrottle_thread(thread->uthread);
+	}
+}
+
+void
+task_importance_mark_donor(task_t task, boolean_t donating)
+{
+	lck_spin_lock(&task->task_imp_lock);
+	task->imp_donor = donating != FALSE;
+	lck_spin_unlock(&task->task_imp_lock);
+}
+
+void
+task_importance_mark_receiver(task_t task, boolean_t receiving)
+{
+	lck_spin_lock(&task->task_imp_lock);
+	task->imp_receiver = receiving != FALSE;
+	lck_spin_unlock(&task->task_imp_lock);
+}
+
+boolean_t
+task_is_importance_donor(task_t task)
+{
+	boolean_t donating;
+	lck_spin_lock(&task->task_imp_lock);
+	donating = task->imp_donor ||
+	    (task->imp_receiver && task->task_imp_assertcnt != 0);
+	lck_spin_unlock(&task->task_imp_lock);
+	return donating;
+}
+
+boolean_t
+task_is_importance_receiver(task_t task)
+{
+	boolean_t receiving;
+	lck_spin_lock(&task->task_imp_lock);
+	receiving = task->imp_receiver;
+	lck_spin_unlock(&task->task_imp_lock);
+	return receiving;
+}
+
+void
+proc_set_task_apptype(task_t task, int type)
+{
+	boolean_t donor, receiver;
+	thread_t thread;
+
+	switch (type) {
+	case TASK_APPTYPE_APP_DEFAULT:
+	case TASK_APPTYPE_APP_TAL:
+	case TASK_APPTYPE_DAEMON_INTERACTIVE:
+		donor = receiver = TRUE;
+		break;
+	case TASK_APPTYPE_DAEMON_STANDARD:
+		donor = TRUE;
+		receiver = FALSE;
+		break;
+	case TASK_APPTYPE_DAEMON_ADAPTIVE:
+		donor = FALSE;
+		receiver = TRUE;
+		break;
+	case TASK_APPTYPE_DAEMON_BACKGROUND:
+	case TASK_APPTYPE_NONE:
+		donor = receiver = FALSE;
+		break;
+	default:
+		return;
+	}
+	task_lock(task);
+	task->task_apptype = type;
+	task->requested_policy.t_tal_enabled = type == TASK_APPTYPE_APP_TAL;
+	task_importance_mark_donor(task, donor);
+	task_importance_mark_receiver(task, receiver);
+	lck_spin_lock(&task->task_imp_lock);
+	task->imp_boosted = receiver && task->task_imp_assertcnt != 0;
+	lck_spin_unlock(&task->task_imp_lock);
+	task_policy_update_locked(task, THREAD_NULL);
+	task_priority(task, task->requested_priority, task->requested_max_priority);
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		if (thread->uthread != NULL)
+			unthrottle_thread(thread->uthread);
+	}
+	task_unlock(task);
+}
+
+void
+task_importance_init(task_t task, task_t parent)
+{
+	task->requested_policy = default_task_requested_policy;
+	task->effective_policy = default_task_effective_policy;
+	task->pended_policy = default_task_pended_policy;
+	task->importance = 0;
+	task->requested_priority = task->priority;
+	task->requested_max_priority = task->max_priority;
+	task->task_apptype = TASK_APPTYPE_NONE;
+	task->imp_receiver = task->imp_donor = task->imp_boosted = FALSE;
+	task->task_imp_assertcnt = task->task_imp_externcnt = 0;
+	if (parent != TASK_NULL) {
+		task_lock(parent);
+		task->requested_policy = parent->requested_policy;
+		lck_spin_lock(&parent->task_imp_lock);
+		task->task_apptype = parent->task_apptype;
+		task->imp_donor = parent->imp_donor;
+		task->imp_receiver = parent->imp_receiver;
+		if (task->task_apptype == TASK_APPTYPE_DAEMON_ADAPTIVE) {
+			if (parent->task_imp_assertcnt != 0) {
+				task->task_apptype = TASK_APPTYPE_DAEMON_INTERACTIVE;
+				task->imp_donor = TRUE;
+			} else {
+				task->task_apptype = TASK_APPTYPE_DAEMON_BACKGROUND;
+				task->imp_receiver = FALSE;
+			}
+		}
+		lck_spin_unlock(&parent->task_imp_lock);
+		task_unlock(parent);
+	}
+	task_policy_import_legacy_locked(task);
+	task_policy_update_internal_locked(task, THREAD_NULL, TRUE);
+	task_priority(task, task->requested_priority, task->requested_max_priority);
+}
+
+static int
+task_importance_hold_assertion_locked(task_t task, boolean_t external, uint32_t count)
+{
+	if (external && !task->imp_receiver)
+		return EINVAL;
+	if ((external && (task->task_imp_externcnt == 0 ||
+	    count > UINT32_MAX - task->task_imp_externcnt)) ||
+	    count > UINT64_MAX - task->task_imp_assertcnt)
+		return EOVERFLOW;
+	task->task_imp_assertcnt += count;
+	if (external)
+		task->task_imp_externcnt += count;
+	return 0;
+}
+
+static int
+task_importance_drop_assertion_locked(task_t task, boolean_t external, uint32_t count)
+{
+	if ((external && count > task->task_imp_externcnt) ||
+	    (!external && count > task->task_imp_assertcnt - task->task_imp_externcnt))
+		return EOVERFLOW;
+	task->task_imp_assertcnt -= count;
+	if (external)
+		task->task_imp_externcnt -= count;
+	return 0;
+}
+
+int
+task_importance_hold_internal_assertion(task_t task, uint32_t count)
+{
+	int error;
+	lck_spin_lock(&task->task_imp_lock);
+	error = task_importance_hold_assertion_locked(task, FALSE, count);
+	lck_spin_unlock(&task->task_imp_lock);
+	if (!error)
+		task_importance_update(task);
+	return error;
+}
+
+int
+task_importance_hold_external_assertion(task_t task, uint32_t count)
+{
+	int error;
+	lck_spin_lock(&task->task_imp_lock);
+	error = task_importance_hold_assertion_locked(task, TRUE, count);
+	lck_spin_unlock(&task->task_imp_lock);
+	if (!error)
+		task_importance_update(task);
+	return error;
+}
+
+int
+task_importance_drop_internal_assertion(task_t task, uint32_t count)
+{
+	int error;
+	lck_spin_lock(&task->task_imp_lock);
+	error = task_importance_drop_assertion_locked(task, FALSE, count);
+	lck_spin_unlock(&task->task_imp_lock);
+	if (!error)
+		task_importance_update(task);
+	return error;
+}
+
+int
+task_importance_drop_external_assertion(task_t task, uint32_t count)
+{
+	int error;
+	lck_spin_lock(&task->task_imp_lock);
+	error = task_importance_drop_assertion_locked(task, TRUE, count);
+	lck_spin_unlock(&task->task_imp_lock);
+	if (!error)
+		task_importance_update(task);
+	return error;
+}
+
+int
+task_importance_externalize_assertion(task_t task, uint32_t count, int sender_pid __unused)
+{
+	int error = 0;
+	lck_spin_lock(&task->task_imp_lock);
+	if (!task->imp_receiver)
+		error = EINVAL;
+	else if (count > task->task_imp_assertcnt - task->task_imp_externcnt ||
+	    count > UINT32_MAX - task->task_imp_externcnt)
+		error = EOVERFLOW;
+	else
+		task->task_imp_externcnt += count;
+	lck_spin_unlock(&task->task_imp_lock);
+	return error;
+}
+
+void
+task_add_importance_watchport(task_t task, int pid __unused, mach_port_t port, int *boostp)
+{
+	task_t previous = TASK_NULL;
+	uint32_t count = 0;
+
+	if (task_is_importance_receiver(task) && IP_VALID(port)) {
+		ip_lock(port);
+		if (ip_active(port) && port->ip_tempowner) {
+			if (port->ip_taskptr && port->ip_imp_task == task) {
+				ip_unlock(port);
+				*boostp = 0;
+				return;
+			}
+			count = port->ip_impcount;
+			if (port->ip_taskptr)
+				previous = port->ip_imp_task;
+			port->ip_impdonation = TRUE;
+			port->ip_taskptr = TRUE;
+			port->ip_imp_task = task;
+			task_reference(task);
+			(void)task_importance_adjust_internal(task, count);
+			if (previous != TASK_NULL)
+				(void)task_importance_adjust_internal(previous, -(int64_t)count);
+		}
+		ip_unlock(port);
+		task_importance_update(task);
+		if (previous != TASK_NULL) {
+			if (count)
+				task_importance_update(previous);
+			task_deallocate(previous);
+		}
+	}
+	*boostp = count;
+}
+
+/*
+ * Track queued donations even while the owner is not a receiver. Exec can
+ * change the process type without replacing its IPC space. A leaf lock
+ * permits count changes under IPC locks; scheduling follows after unlock.
+ */
+int
+task_importance_adjust_internal(task_t task, int64_t delta)
+{
+	int error;
+	if (delta > UINT32_MAX || delta < -(int64_t)UINT32_MAX)
+		return EINVAL;
+	lck_spin_lock(&task->task_imp_lock);
+	if (delta >= 0)
+		error = task_importance_hold_assertion_locked(task, FALSE, (uint32_t)delta);
+	else
+		error = task_importance_drop_assertion_locked(task, FALSE, (uint32_t)-delta);
+	lck_spin_unlock(&task->task_imp_lock);
+	return error;
+}
+
+void
+task_importance_update(task_t task)
+{
+	boolean_t boosted;
+	task_lock(task);
+	lck_spin_lock(&task->task_imp_lock);
+	boosted = task->imp_receiver && task->task_imp_assertcnt != 0;
+	lck_spin_unlock(&task->task_imp_lock);
+	task_update_boost_locked(task, boosted);
+	task_unlock(task);
+}

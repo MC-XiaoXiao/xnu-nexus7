@@ -23,6 +23,11 @@ MIG_TYPES = \
 	mach_types.defs \
 	std_types.defs
 
+ifeq ($(ARCH_CONFIG),ARM)
+# Imported wire types must also invalidate already-generated MIG stubs.
+MIG_IMPORTED_TYPES = ${SRCROOT}/osfmk/mach/arm/machine_types.defs
+endif
+
 MIG_DEFS =	\
 	audit_triggers.defs \
 	clock.defs \
@@ -177,7 +182,7 @@ EXPORT_MI_DIR = mach
 
 .ORDER: ${MIGINCLUDES}
 
-${MIGINCLUDES} : ${MIG_TYPES}
+${MIGINCLUDES} : ${MIG_TYPES} ${MIG_IMPORTED_TYPES}
 
 .ORDER: ${MIG_UUHDRS}
 
@@ -315,7 +320,7 @@ MIG_KSSRC = \
 #
 COMP_FILES = ${MIG_KUSRC} ${MIG_KSSRC}
 
-${COMP_FILES} : ${MIG_TYPES}
+${COMP_FILES} : ${MIG_TYPES} ${MIG_IMPORTED_TYPES}
         
 .ORDER: ${MIG_KUSRC}                           
 

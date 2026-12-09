@@ -146,6 +146,9 @@ extern void			clock_adjtime(
 extern void			clock_initialize_calendar(void);
 
 extern void			clock_wakeup_calendar(void);
+/* Platforms with a stopped uptime counter and no persistent RTC calendar
+ * driver supply the elapsed sleep time before the normal wake notification. */
+extern void clock_account_platform_sleep(uint64_t nanoseconds);
 
 extern void			clock_gettimeofday(
 						clock_sec_t			*secs,

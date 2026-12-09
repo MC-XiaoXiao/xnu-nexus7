@@ -759,6 +759,8 @@ ipc_kobject_notify(
                 return iokit_notify(request_header);
 		}
 #endif
+		case IKOT_TASK_RESUME:
+			return task_suspension_notify(request_header);
 		default:
                 return FALSE;
         }

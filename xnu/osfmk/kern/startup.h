@@ -65,6 +65,7 @@ extern void	device_service_create(void);
 
 /* BSD subsystem initialization */
 extern void	bsd_init(void);
+extern void	cs_init(void);
 
 #endif	/* MACH_BSD */
 

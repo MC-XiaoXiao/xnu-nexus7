@@ -30,6 +30,7 @@
 #include <mach/machine/vm_param.h>
 
 #include <kern/kern_types.h>
+#include <sys/resource.h>
 #include <kern/processor.h>
 #include <kern/thread.h>
 #include <kern/task.h>
@@ -59,6 +60,7 @@ void task_act_iterate_wth_args(task_t, void(*)(thread_t, void *), void *);
 kern_return_t get_signalact(task_t , thread_t *, int);
 int get_vmsubmap_entries(vm_map_t, vm_object_offset_t, vm_object_offset_t);
 void syscall_exit_funnelcheck(void);
+int fill_task_rusage_v2(task_t, struct rusage_info_v2 *);
 
 
 /*
@@ -335,6 +337,33 @@ uint64_t get_task_resident_size(task_t task)
 	
 	map = (task == kernel_task) ? kernel_map: task->map;
 	return((uint64_t)pmap_resident_count(map->pmap) * PAGE_SIZE_64);
+}
+
+/*
+ *
+ */
+uint64_t get_task_phys_footprint(task_t task)
+{
+	kern_return_t ret;
+	ledger_amount_t credit, debit;
+
+	ret = ledger_get_entries(task->ledger, task_ledgers.phys_footprint,
+	    &credit, &debit);
+	if (KERN_SUCCESS == ret) {
+		return (credit - debit);
+	}
+
+	return 0;
+}
+
+uint64_t get_task_phys_footprint_max(task_t task)
+{
+	ledger_amount_t maximum;
+
+	if (ledger_get_maximum(task->ledger, task_ledgers.phys_footprint,
+	    &maximum) == KERN_SUCCESS)
+		return maximum;
+	return 0;
 }
 
 /*
@@ -728,4 +757,32 @@ syscall_exit_funnelcheck(void)
 
         if (thread->funnel_lock)
 		panic("syscall exit with funnel held\n");
+}
+
+
+int
+fill_task_rusage_v2(task_t task, struct rusage_info_v2 *ri)
+{
+	struct task_power_info powerinfo;
+
+	assert(task != TASK_NULL);
+	task_lock(task);
+
+	task_power_info_locked(task, &powerinfo);
+	ri->ri_pkg_idle_wkups = powerinfo.task_platform_idle_wakeups;
+	ri->ri_interrupt_wkups = powerinfo.task_interrupt_wakeups;
+	ri->ri_user_time = powerinfo.total_user;
+	ri->ri_system_time = powerinfo.total_system;
+
+	ledger_get_balance(task->ledger, task_ledgers.phys_footprint,
+	                   (ledger_amount_t *)&ri->ri_phys_footprint);
+	ledger_get_balance(task->ledger, task_ledgers.phys_mem,
+	                   (ledger_amount_t *)&ri->ri_resident_size);
+	ledger_get_balance(task->ledger, task_ledgers.wired_mem,
+	                   (ledger_amount_t *)&ri->ri_wired_size);
+
+	ri->ri_pageins = task->pageins;
+
+	task_unlock(task);
+	return (0);
 }

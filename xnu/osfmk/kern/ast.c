@@ -93,7 +93,7 @@ ast_init(void)
 {
 }
 
-extern void chudxnu_thread_ast(thread_t); // XXX this should probably be in a header...
+#include <chud/chud_thread.h>
 
 /*
  * Called at splsched.
@@ -151,6 +151,12 @@ ast_taken(
 		 */
 		if (!preempt_trap) {
 			ml_set_interrupts_enabled(enable);
+
+			if (reasons & AST_GUARD) {
+				extern void mach_port_guard_ast(thread_t);
+				thread_ast_clear(thread, AST_GUARD);
+				mach_port_guard_ast(thread);
+			}
 
 #ifdef	MACH_BSD
 			/*

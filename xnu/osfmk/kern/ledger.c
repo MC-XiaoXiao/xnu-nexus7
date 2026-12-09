@@ -38,6 +38,7 @@
 #include <kern/processor.h>
 #include <kern/machine.h>
 #include <kern/queue.h>
+#include <kern/sched_prim.h>
 #include <sys/errno.h>
 
 #include <libkern/OSAtomic.h>
@@ -53,6 +54,9 @@
 #define	REFILL_SCHEDULED	0x0400	/* a refill timer has been set */
 #define	REFILL_INPROGRESS	0x0800	/* the ledger is being refilled */
 #define	CALLED_BACK		0x1000	/* callback has already been called */
+#define WARNED			0x2000	/* warning callback has been called */
+#define TRACKING_MAX		0x4000	/* track recent maximum balance */
+#define MAX_INPROGRESS		0x8000	/* serializes peak observations */
 
 /* Determine whether a ledger entry exists and has been initialized and active */
 #define	ENTRY_VALID(l, e)					\
@@ -113,7 +117,7 @@ struct ledger_template {
 
 #define TEMPLATE_INUSE(s, t) { 					\
 	s = splsched();						\
-	while (OSCompareAndSwap(0, 1, &((t)->lt_inuse)))	\
+	while (!OSCompareAndSwap(0, 1, &((t)->lt_inuse)))	\
 		;						\
 }
 
@@ -122,21 +126,29 @@ struct ledger_template {
 	splx(s);						\
 }
 
-/*
- * The explicit alignment is to ensure that atomic operations don't panic
- * on ARM.
- */
+/* Two 2.5-second windows retain the recent maximum balance. */
+#define NTOCKS 2
+#define SCHED_TICKS_PER_TOCK ((25 * (1 << SCHED_TICK_SHIFT)) / 10)
+#define CURRENT_TOCKSTAMP() (sched_tick / SCHED_TICKS_PER_TOCK)
+#define TOCKSTAMP_IS_STALE(now, stamp) ((uint32_t)((now) - (stamp)) >= NTOCKS)
+
+/* The explicit alignment is required by atomic operations on ARM. */
 struct ledger_entry {
 	volatile uint32_t		le_flags;
         ledger_amount_t			le_limit;
+        ledger_amount_t			le_warn_level;
         volatile ledger_amount_t	le_credit __attribute__((aligned(8)));
         volatile ledger_amount_t	le_debit __attribute__((aligned(8)));
-	/*
-	 * XXX - the following two fields can go away if we move all of
-	 * the refill logic into process policy
-	 */
-	uint64_t			le_refill_period;
-	uint64_t			le_last_refill;
+	union {
+		struct {
+			uint64_t le_refill_period;
+			uint64_t le_last_refill;
+		} le_refill;
+		struct _le_peak {
+			ledger_amount_t le_max;
+			uint32_t le_time;
+		} le_peaks[NTOCKS];
+	} _le;
 } __attribute__((aligned(8)));
 
 struct ledger {
@@ -372,7 +384,8 @@ ledger_instantiate(ledger_template_t template, int entry_type)
 		le->le_credit = 0;
 		le->le_debit = 0;
 		le->le_limit = LEDGER_LIMIT_INFINITY;
-		le->le_refill_period = 0;
+		le->le_warn_level = LEDGER_LIMIT_INFINITY;
+		bzero(&le->_le, sizeof(le->_le));
 	}
 	template_unlock(template);
 
@@ -467,6 +480,13 @@ entry_get_callback(ledger_t ledger, int entry)
 	return (callback);
 }
 
+static inline int
+warn_level_exceeded(struct ledger_entry *le)
+{
+	return le->le_warn_level != LEDGER_LIMIT_INFINITY &&
+	    le->le_credit - le->le_debit > le->le_warn_level;
+}
+
 /*
  * If the ledger value is positive, wake up anybody waiting on it.
  */
@@ -515,9 +535,11 @@ ledger_refill(uint64_t now, ledger_t ledger, int entry)
 	 * See how many refill periods have passed since we last
 	 * did a refill.
 	 */
-	period = le->le_refill_period;
-	elapsed = now - le->le_last_refill;
-	if ((period == 0) || (elapsed < period)) {
+	period = le->_le.le_refill.le_refill_period;
+	elapsed = now - le->_le.le_refill.le_last_refill;
+	if (!(le->le_flags & REFILL_SCHEDULED) || now < le->_le.le_refill.le_last_refill ||
+	    (period == 0) || (elapsed < period) || le->le_limit < 0 ||
+	    le->le_limit == LEDGER_LIMIT_INFINITY) {
 		flag_clear(&le->le_flags, REFILL_INPROGRESS);
 		return;
 	}
@@ -526,23 +548,16 @@ ledger_refill(uint64_t now, ledger_t ledger, int entry)
 	 * Optimize for the most common case of only one or two
 	 * periods elapsing.
 	 */
-	periods = 0;
-	while ((periods < 2) && (elapsed > 0)) {
-		periods++;
-		elapsed -= period;
-	}
-
-	/*
-	 * OK, it's been a long time.  Do a divide to figure out
-	 * how long.
-	 */
-	if (elapsed > 0)
-		periods = (now - le->le_last_refill) / period;
+	periods = elapsed / period;
 
 	balance = le->le_credit - le->le_debit;
-	due = periods * le->le_limit;
-	if (balance - due < 0)
+	/* Bound the multiplication by the outstanding balance. */
+	if (balance <= 0)
+		due = 0;
+	else if (le->le_limit && periods > (uint64_t)balance / le->le_limit)
 		due = balance;
+	else
+		due = periods * le->le_limit;
 	OSAddAtomic64(due, &le->le_debit);
 
 	/*
@@ -551,9 +566,9 @@ ledger_refill(uint64_t now, ledger_t ledger, int entry)
 	 * fully refilled.
 	 */
 	if (balance == due)
-		le->le_last_refill = now;
+		le->_le.le_refill.le_last_refill = now;
 	else
-		le->le_last_refill += (le->le_refill_period * periods);
+		le->_le.le_refill.le_last_refill += (le->_le.le_refill.le_refill_period * periods);
 
 	flag_clear(&le->le_flags, REFILL_INPROGRESS);
 
@@ -569,11 +584,30 @@ ledger_check_new_balance(ledger_t ledger, int entry)
 	uint64_t now;
 
 	le = &ledger->l_entries[entry];
+	if (le->le_flags & TRACKING_MAX) {
+		struct _le_peak *peak;
+		ledger_amount_t balance;
+		uint32_t stamp;
+		spl_t s = splsched();
+
+		while (flag_set(&le->le_flags, MAX_INPROGRESS) & MAX_INPROGRESS)
+			;
+		stamp = CURRENT_TOCKSTAMP();
+		balance = le->le_credit - le->le_debit;
+		peak = &le->_le.le_peaks[stamp % NTOCKS];
+		if (TOCKSTAMP_IS_STALE(stamp, peak->le_time) || balance > peak->le_max) {
+			peak->le_max = balance;
+			peak->le_time = stamp;
+		}
+		flag_clear(&le->le_flags, MAX_INPROGRESS);
+		splx(s);
+	}
 
 	/* Check to see whether we're due a refill */
-	if (le->le_refill_period) {
+	if (le->le_flags & REFILL_SCHEDULED) {
 		now = mach_absolute_time();
-		if ((now - le->le_last_refill) > le->le_refill_period)
+		if (now >= le->_le.le_refill.le_last_refill &&
+		    (now - le->_le.le_refill.le_last_refill) >= le->_le.le_refill.le_refill_period)
 			ledger_refill(now, ledger, entry);
 	}
 
@@ -589,7 +623,8 @@ ledger_check_new_balance(ledger_t ledger, int entry)
 		 * again until it gets rearmed.
 		 */
 		if ((le->le_flags & LEDGER_ACTION_BLOCK) ||
-		    (!(le->le_flags & CALLED_BACK) &&
+		    ((le->le_flags & LEDGER_ACTION_CALLBACK) &&
+		    !(le->le_flags & CALLED_BACK) &&
 		    entry_get_callback(ledger, entry))) {
 			set_astledger(current_thread());
 		}
@@ -599,8 +634,11 @@ ledger_check_new_balance(ledger_t ledger, int entry)
 		 * there are any threads blocked on this entry, now would
 		 * be a good time to wake them up.
 		 */
-		if (le->le_flags & WAKE_NEEDED)
+		if (le->le_flags & (WAKE_NEEDED | CALLED_BACK))
 			ledger_limit_entry_wakeup(le);
+		if ((le->le_flags & LEDGER_ACTION_CALLBACK) &&
+		    (warn_level_exceeded(le) != !!(le->le_flags & WARNED)))
+			set_astledger(current_thread());
 	}
 }
 
@@ -636,20 +674,75 @@ ledger_credit(ledger_t ledger, int entry, ledger_amount_t amount)
  * next refill.
  */
 kern_return_t
-ledger_set_limit(ledger_t ledger, int entry, ledger_amount_t limit)
+ledger_set_limit(ledger_t ledger, int entry, ledger_amount_t limit,
+    uint8_t warn_level_percentage)
 {
 	struct ledger_entry *le;
 
-	if (!ENTRY_VALID(ledger, entry))
+	if (!ENTRY_VALID(ledger, entry) || warn_level_percentage > 100 ||
+	    (warn_level_percentage && limit == LEDGER_LIMIT_INFINITY))
 		return (KERN_INVALID_VALUE);
 
 	lprintf(("ledger_set_limit: %x\n", (uint32_t)limit));
 	le = &ledger->l_entries[entry];
+	if (limit == LEDGER_LIMIT_INFINITY)
+		ledger_disable_refill(ledger, entry);
 	le->le_limit = limit;
-	le->le_last_refill = 0;
-	flag_clear(&le->le_flags, CALLED_BACK);
+	if (!(le->le_flags & TRACKING_MAX))
+		le->_le.le_refill.le_last_refill = 0;
+	/* Split the percentage calculation so large limits cannot overflow. */
+	le->le_warn_level = warn_level_percentage ?
+	    (limit / 100) * warn_level_percentage +
+	    ((limit % 100) * warn_level_percentage) / 100 : LEDGER_LIMIT_INFINITY;
+	flag_clear(&le->le_flags, CALLED_BACK | WARNED);
 	ledger_limit_entry_wakeup(le);
 
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+ledger_get_maximum(ledger_t ledger, int entry, ledger_amount_t *max_observed_balance)
+{
+	struct ledger_entry *le;
+	uint32_t stamp;
+	int i;
+	spl_t s;
+
+	if (!ENTRY_VALID(ledger, entry) || max_observed_balance == NULL)
+		return (KERN_INVALID_VALUE);
+	le = &ledger->l_entries[entry];
+	if (!(le->le_flags & TRACKING_MAX))
+		return (KERN_INVALID_VALUE);
+
+	s = splsched();
+	while (flag_set(&le->le_flags, MAX_INPROGRESS) & MAX_INPROGRESS)
+		;
+	stamp = CURRENT_TOCKSTAMP();
+	*max_observed_balance = le->le_credit - le->le_debit;
+	for (i = 0; i < NTOCKS; i++) {
+		struct _le_peak *peak = &le->_le.le_peaks[i];
+		if (!TOCKSTAMP_IS_STALE(stamp, peak->le_time) &&
+		    peak->le_max > *max_observed_balance)
+			*max_observed_balance = peak->le_max;
+	}
+	flag_clear(&le->le_flags, MAX_INPROGRESS);
+	splx(s);
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+ledger_track_maximum(ledger_template_t template, int entry,
+    __unused int period_in_secs)
+{
+	if (template == NULL)
+		return (KERN_INVALID_VALUE);
+	template_lock(template);
+	if (entry < 0 || entry >= template->lt_cnt) {
+		template_unlock(template);
+		return (KERN_INVALID_VALUE);
+	}
+	template->lt_entries[entry].et_flags |= TRACKING_MAX;
+	template_unlock(template);
 	return (KERN_SUCCESS);
 }
 
@@ -699,7 +792,7 @@ ledger_disable_callback(ledger_t ledger, int entry)
 	if (!ENTRY_VALID(ledger, entry))
 		return (KERN_INVALID_VALUE);
 
-	flag_clear(&ledger->l_entries[entry].le_flags, LEDGER_ACTION_CALLBACK);
+	flag_clear(&ledger->l_entries[entry].le_flags, LEDGER_ACTION_CALLBACK | WARNED);
 	return (KERN_SUCCESS);
 }
 
@@ -724,14 +817,73 @@ kern_return_t
 ledger_set_period(ledger_t ledger, int entry, uint64_t period)
 {
 	struct ledger_entry *le;
+	ledger_amount_t balance;
 
 	lprintf(("ledger_set_period: %llx\n", period));
 	if (!ENTRY_VALID(ledger, entry))
 		return (KERN_INVALID_VALUE);
 
 	le = &ledger->l_entries[entry];
-	le->le_refill_period = nsecs_to_abstime(period);
+	if (le->le_flags & TRACKING_MAX)
+		return (KERN_INVALID_VALUE);
+	le->_le.le_refill.le_refill_period = nsecs_to_abstime(period);
+	le->_le.le_refill.le_last_refill = mach_absolute_time();
+	/* Start a new observation interval with a zero balance. */
+	balance = le->le_credit - le->le_debit;
+	OSAddAtomic64(balance, &le->le_debit);
+	if (le->_le.le_refill.le_refill_period)
+		flag_set(&le->le_flags, REFILL_SCHEDULED);
+	else
+		flag_clear(&le->le_flags, REFILL_SCHEDULED);
 
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+ledger_get_limit(ledger_t ledger, int entry, ledger_amount_t *limit)
+{
+	if (!ENTRY_VALID(ledger, entry) || limit == NULL)
+		return (KERN_INVALID_VALUE);
+	*limit = ledger->l_entries[entry].le_limit;
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+ledger_get_period(ledger_t ledger, int entry, uint64_t *period)
+{
+	if (!ENTRY_VALID(ledger, entry) || period == NULL)
+		return (KERN_INVALID_VALUE);
+	*period = (ledger->l_entries[entry].le_flags & TRACKING_MAX) ? 0 :
+	    abstime_to_nsecs(ledger->l_entries[entry]._le.le_refill.le_refill_period);
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+ledger_disable_refill(ledger_t ledger, int entry)
+{
+	if (!ENTRY_VALID(ledger, entry))
+		return (KERN_INVALID_VALUE);
+	flag_clear(&ledger->l_entries[entry].le_flags, REFILL_SCHEDULED);
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+ledger_get_entry_info(ledger_t ledger, int entry, struct ledger_entry_info *lei)
+{
+	struct ledger_entry *le;
+	uint64_t now = mach_absolute_time();
+
+	if (!ENTRY_VALID(ledger, entry) || lei == NULL)
+		return (KERN_INVALID_VALUE);
+	le = &ledger->l_entries[entry];
+	lei->lei_limit = le->le_limit;
+	lei->lei_credit = le->le_credit;
+	lei->lei_debit = le->le_debit;
+	lei->lei_balance = lei->lei_credit - lei->lei_debit;
+	lei->lei_refill_period = (le->le_flags & REFILL_SCHEDULED) ?
+	    abstime_to_nsecs(le->_le.le_refill.le_refill_period) : 0;
+	lei->lei_last_refill = (le->le_flags & TRACKING_MAX) ? 0 :
+	    abstime_to_nsecs(now - le->_le.le_refill.le_last_refill);
 	return (KERN_SUCCESS);
 }
 
@@ -813,23 +965,26 @@ top:
 	 * CPU limit.
 	 */
 	if ((task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_PERTHR_LIMIT) &&
-	    ((thread->options & TH_OPT_PROC_CPULIMIT) == 0) ) {
+	    ((thread->options & (TH_OPT_PROC_CPULIMIT | TH_OPT_PRVT_CPULIMIT)) == 0)) {
 		/*
 		 * Task has a per-thread CPU limit on it, and this thread
 		 * needs it applied.
 		 */
-		thread_set_cpulimit(THREAD_CPULIMIT_EXCEPTION, task->rusage_cpu_perthr_percentage,
-			task->rusage_cpu_perthr_interval);
-		assert((thread->options & TH_OPT_PROC_CPULIMIT) != 0);
+		ret = thread_set_cpulimit(THREAD_CPULIMIT_EXCEPTION,
+		    task->rusage_cpu_perthr_percentage, task->rusage_cpu_perthr_interval);
+		if (ret != KERN_SUCCESS)
+			return;
 	} else if (((task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_PERTHR_LIMIT) == 0) &&
 		    (thread->options & TH_OPT_PROC_CPULIMIT)) {
 		/*
 		 * Task no longer has a per-thread CPU limit; remove this thread's
 		 * corresponding CPU limit.
 		 */
-		thread_set_cpulimit(THREAD_CPULIMIT_EXCEPTION, 0, 0);
+		thread_set_cpulimit(THREAD_CPULIMIT_DISABLE, 0, 0);
 		assert((thread->options & TH_OPT_PROC_CPULIMIT) == 0);
 	}
+	/* Applying or removing a limit may replace the thread ledger. */
+	thl = thread->t_threadledger;
 
 	/*
 	 * If the task or thread is being terminated, let's just get on with it
@@ -879,16 +1034,34 @@ ledger_check_needblock(ledger_t l, uint64_t now)
 
 	for (i = 0; i < l->l_size; i++) {
 		le = &l->l_entries[i];
-		if (limit_exceeded(le) == FALSE)
+		if (!(le->le_flags & ENTRY_ACTIVE))
 			continue;
 
 		/* Check for refill eligibility */
-		if (le->le_refill_period) {
-			if ((le->le_last_refill + le->le_refill_period) > now) {
+		if (le->le_flags & REFILL_SCHEDULED) {
+			if (now >= le->_le.le_refill.le_last_refill &&
+			    (now - le->_le.le_refill.le_last_refill) >= le->_le.le_refill.le_refill_period) {
 				ledger_refill(now, l, i);
-				if (limit_exceeded(le) == FALSE)
-					continue;
 			}
+		}
+
+		if (!limit_exceeded(le)) {
+			if (le->le_flags & LEDGER_ACTION_CALLBACK) {
+				lc = entry_get_callback(l, i);
+				assert(lc != NULL);
+				if (warn_level_exceeded(le)) {
+					flags = flag_set(&le->le_flags, WARNED);
+					if (!(flags & WARNED))
+						lc->lc_func(LEDGER_WARNING_ROSE_ABOVE,
+						    lc->lc_param0, lc->lc_param1);
+				} else {
+					flags = flag_clear(&le->le_flags, WARNED);
+					if (flags & WARNED)
+						lc->lc_func(LEDGER_WARNING_DIPPED_BELOW,
+						    lc->lc_param0, lc->lc_param1);
+				}
+			}
+			continue;
 		}
 
 		if (le->le_flags & LEDGER_ACTION_BLOCK)
@@ -901,7 +1074,7 @@ ledger_check_needblock(ledger_t l, uint64_t now)
 		/* Callback has already been called */
 		if (flags & CALLED_BACK)
 			continue;
-		lc->lc_func(lc->lc_param0, lc->lc_param1);
+		lc->lc_func(0, lc->lc_param0, lc->lc_param1);
 	}
 	return(block);
 }
@@ -923,7 +1096,7 @@ ledger_perform_blocking(ledger_t l)
 
 		/* Prepare to sleep until the resource is refilled */
 		ret = assert_wait_deadline(le, TRUE,
-		    le->le_last_refill + le->le_refill_period);
+		    le->_le.le_refill.le_last_refill + le->_le.le_refill.le_refill_period);
 		if (ret != THREAD_WAITING)
 			return(KERN_SUCCESS);
 
@@ -960,6 +1133,21 @@ ledger_get_entries(ledger_t ledger, int entry, ledger_amount_t *credit,
 
 	*credit = le->le_credit;
 	*debit = le->le_debit;
+
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+ledger_get_balance(ledger_t ledger, int entry, ledger_amount_t *balance)
+{
+	struct ledger_entry *le;
+
+	if (!ENTRY_VALID(ledger, entry))
+		return (KERN_INVALID_ARGUMENT);
+
+	le = &ledger->l_entries[entry];
+	assert((le->le_credit >= 0) && (le->le_debit >= 0));
+	*balance = le->le_credit - le->le_debit;
 
 	return (KERN_SUCCESS);
 }
@@ -1030,10 +1218,10 @@ ledger_entry_info(task_t task, void **buf, int *len)
 		lei->lei_credit = le->le_credit;
 		lei->lei_debit = le->le_debit;
 		lei->lei_balance = lei->lei_credit - lei->lei_debit;
-		lei->lei_refill_period =
-			abstime_to_nsecs(le->le_refill_period);
-		lei->lei_last_refill =
-			abstime_to_nsecs(now - le->le_last_refill);
+		lei->lei_refill_period = (le->le_flags & TRACKING_MAX) ? 0 :
+			abstime_to_nsecs(le->_le.le_refill.le_refill_period);
+		lei->lei_last_refill = (le->le_flags & TRACKING_MAX) ? 0 :
+			abstime_to_nsecs(now - le->_le.le_refill.le_last_refill);
 		le++;
 		lei++;
 	}
@@ -1112,7 +1300,7 @@ ledger_limit(task_t task, struct ledger_limit_args *args)
 	if (args->lla_refill_period > 0)
 		ledger_set_period(l, idx, args->lla_refill_period);
 
-	ledger_set_limit(l, idx, limit);
+	ledger_set_limit(l, idx, limit, 0);
 	flag_set(&l->l_entries[idx].le_flags, LEDGER_ACTION_BLOCK);
 	return (0);
 }

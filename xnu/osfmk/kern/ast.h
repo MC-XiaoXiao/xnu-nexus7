@@ -100,6 +100,7 @@ typedef uint32_t		ast_t;
 #define AST_BSD			0x80
 #define AST_KPERF		0x100   /* kernel profiling */
 #define	AST_MACF		0x200	/* MACF user ret pending */
+#define AST_GUARD       0x1000  /* deferred Mach port guard exception */
 
 #define AST_NONE		0x00
 #define AST_ALL			(~AST_NONE)
@@ -145,7 +146,7 @@ extern ast_t 	*ast_pending(void);
 #define MACHINE_AST_PER_THREAD  0
 #endif
 
-#define AST_PER_THREAD	(AST_APC | AST_BSD | AST_MACF | MACHINE_AST_PER_THREAD | AST_LEDGER)
+#define AST_PER_THREAD	(AST_APC | AST_BSD | AST_MACF | AST_GUARD | MACHINE_AST_PER_THREAD | AST_LEDGER)
 /*
  *	ast_pending(), ast_on(), ast_off(), ast_context(), and ast_propagate()
  *	assume splsched.
@@ -197,6 +198,7 @@ MACRO_END
 
 extern void astbsd_on(void);
 extern void act_set_astbsd(thread_t);
+extern void act_set_astguard(thread_t);
 extern void bsd_ast(thread_t);
 
 #endif /* MACH_BSD */

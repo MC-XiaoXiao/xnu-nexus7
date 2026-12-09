@@ -103,10 +103,17 @@ typedef	natural_t		vm_size_t;
  */
 //#if defined(__IPHONE_OS_VERSION_MIN_REQUIRED) && (__IPHONE_OS_VERSION_MIN_REQUIRED < __IPHONE_5_0)
 
-/* We target iOS 4.3 for compatibility. */
+/* Mach VM's public wire ABI is 64-bit on iOS 6/7 ARM32. The map and
+ * native pointers remain 32-bit; legacy boards retain their iOS 4.3 ABI. */
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+typedef uint64_t         mach_vm_address_t;
+typedef uint64_t         mach_vm_offset_t;
+typedef uint64_t         mach_vm_size_t;
+#else
 typedef uint32_t		mach_vm_address_t;
 typedef uint32_t		mach_vm_offset_t;
 typedef uint32_t		mach_vm_size_t;
+#endif
 
 typedef uint32_t		vm_map_offset_t;
 typedef uint32_t		vm_map_address_t;

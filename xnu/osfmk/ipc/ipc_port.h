@@ -140,7 +140,16 @@ struct ipc_port {
 
 	unsigned int ip_pset_count;
 	struct ipc_kmsg *ip_premsg;
-	mach_vm_address_t ip_context;
+	uint64_t ip_context;
+	boolean_t ip_tempowner;
+	boolean_t ip_impdonation;
+	boolean_t ip_spimportant;
+	boolean_t ip_taskptr;
+	natural_t ip_impcount;
+	struct task *ip_imp_task;
+	/* Common layout, including builds without the optional ABI. */
+	boolean_t ip_guarded;
+	boolean_t ip_strict_guard;
 
 #if	NORMA_VM
 	/*
@@ -322,7 +331,8 @@ ipc_port_request_alloc(
 	ipc_port_t			soright,
 	boolean_t			send_possible,
 	boolean_t			immediate,
-	ipc_port_request_index_t	*indexp);
+	ipc_port_request_index_t	*indexp,
+	boolean_t			*importantp);
 
 /* Grow one of a port's tables of notifcation requests */
 extern kern_return_t ipc_port_request_grow(
@@ -342,10 +352,11 @@ extern ipc_port_t ipc_port_request_cancel(
 	ipc_port_request_index_t	index);
 
 /* Arm any delayed send-possible notification */
-extern void ipc_port_request_sparm(
+extern boolean_t ipc_port_request_sparm(
 	ipc_port_t			port,
 	mach_port_name_t		name,
-	ipc_port_request_index_t	index);
+	ipc_port_request_index_t	index,
+	mach_msg_option_t		option);
 
 /* Macros for manipulating a port's dead name notificaiton requests */
 #define	ipc_port_request_rename(port, index, oname, nname)		\
@@ -414,6 +425,8 @@ extern void ipc_port_dnnotify(
 /* Generate send-possible notifications */
 extern void ipc_port_spnotify(
 	ipc_port_t		port);
+extern void ipc_port_set_tempowner(ipc_port_t port);
+extern struct task *ipc_port_copyin_importance(ipc_port_t port);
 
 /* Destroy a port */
 extern void ipc_port_destroy(
@@ -425,6 +438,21 @@ extern boolean_t
 ipc_port_check_circularity(
 	ipc_port_t	port,
 	ipc_port_t	dest);
+
+/* Task references to finish after releasing the destination space lock. */
+struct ipc_importance_transfer {
+	struct task *old_task;
+	struct task *new_task;
+};
+extern boolean_t ipc_port_importance_delta_internal(ipc_port_t port,
+	int64_t delta, struct task **taskp);
+extern void ipc_port_importance_complete(struct ipc_importance_transfer *transfer);
+
+/* Apply an importance delta to a port */
+extern boolean_t
+ipc_port_importance_delta(
+	ipc_port_t		port,
+	int64_t			delta);
 
 /* Make a send-once notify port from a receive right */
 extern ipc_port_t ipc_port_lookup_notify(
@@ -515,5 +543,8 @@ extern void ipc_port_debug_init(void);
 		ipc_port_dealloc_special((port), ipc_space_reply)
 
 #endif /* MACH_KERNEL_PRIVATE */
+
+extern kern_return_t mach_port_guard_exception(mach_port_name_t, uint64_t,
+    uint64_t, unsigned int);
 
 #endif	/* _IPC_IPC_PORT_H_ */

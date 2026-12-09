@@ -765,6 +765,23 @@ clock_wakeup_calendar(void)
 	thread_call_enter(&calend_wakecall);
 }
 
+/* Keep calendar time advancing across suspend without changing uptime or
+ * the recorded boot epoch. Unlike settimeofday, sleep is not a wall-clock
+ * correction and must not cancel an existing adjtime adjustment. */
+void
+clock_account_platform_sleep(uint64_t nanoseconds)
+{
+    uint64_t fraction;
+    spl_t s = splclock();
+    clock_lock();
+    commpage_disable_timestamp();
+    clock_calend.epoch += nanoseconds / NSEC_PER_SEC;
+    nanoseconds_to_absolutetime(nanoseconds % NSEC_PER_SEC, &fraction);
+    clock_calend.offset += fraction;
+    clock_unlock();
+    splx(s);
+}
+
 /*
  *	Wait / delay routines.
  */

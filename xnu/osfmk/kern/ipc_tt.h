@@ -126,6 +126,9 @@ extern task_name_t convert_port_to_task_name(
 extern task_t convert_port_to_task(
 	ipc_port_t	port);
 
+extern task_suspension_token_t convert_port_to_task_suspension_token(
+	ipc_port_t	port);
+
 extern task_t port_name_to_task(
 	mach_port_name_t name);
 

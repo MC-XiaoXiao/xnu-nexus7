@@ -113,12 +113,18 @@
 #include <kern/processor.h>
 #include <kern/sched_prim.h>	/* for thread_wakeup */
 #include <kern/ipc_tt.h>
+#include <vm/vm_purgeable_internal.h>
+#include <mach/notify.h>
 #include <kern/host.h>
 #include <kern/clock.h>
 #include <kern/timer.h>
+#include <kern/exception.h>
+#include <kern/exc_resource.h>
 #include <kern/assert.h>
 #include <kern/sync_lock.h>
 #include <kern/affinity.h>
+#include <sys/resource.h>
+#include <pexpert/pexpert.h>
 
 #include <vm/pmap.h>
 #include <vm/vm_map.h>
@@ -164,6 +170,13 @@ lck_spin_t                dead_task_statistics_lock;
 
 static ledger_template_t task_ledger_template = NULL;
 struct _task_ledger_indices task_ledgers = {-1, -1, -1, -1, -1, -1, -1};
+static int task_wakeups_monitor_rate = 150;
+ledger_amount_t max_task_footprint = 0;
+#define PHYS_FOOTPRINT_WARNING_LEVEL 80
+#if CONFIG_JETSAM
+void task_footprint_exceeded(int, const void *, const void *);
+extern void memorystatus_on_ledger_footprint_exceeded(boolean_t, int);
+#endif
 void init_task_ledgers(void);
 
 
@@ -254,6 +267,65 @@ task_set_64bit(
 }
 
 
+kern_return_t
+task_cpu_usage_monitor_ctl(task_t task, uint32_t *flags)
+{
+	if (!(*flags & CPUMON_MAKE_FATAL))
+		return (KERN_INVALID_ARGUMENT);
+	task_lock(task);
+	task->rusage_cpu_flags |= TASK_RUSECPU_FLAGS_FATAL_CPUMON;
+	task_unlock(task);
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+task_wakeups_monitor_ctl(task_t task, uint32_t *flags, int32_t *rate_hz)
+{
+	ledger_t ledger = task->ledger;
+	ledger_amount_t limit;
+	uint64_t period;
+
+	task_lock(task);
+	if (*flags & WAKEMON_GET_PARAMS) {
+		if (ledger_get_limit(ledger, task_ledgers.interrupt_wakeups, &limit) ||
+		    ledger_get_period(ledger, task_ledgers.interrupt_wakeups, &period)) {
+			task_unlock(task);
+			return (KERN_INVALID_ARGUMENT);
+		}
+		if (limit != LEDGER_LIMIT_INFINITY) {
+			if (period / NSEC_PER_SEC == 0) {
+				task_unlock(task);
+				return (KERN_INVALID_ARGUMENT);
+			}
+			*rate_hz = (int32_t)(limit / (int64_t)(period / NSEC_PER_SEC));
+			*flags = WAKEMON_ENABLE;
+			if (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_FATAL_WAKEUPSMON)
+				*flags |= WAKEMON_MAKE_FATAL;
+		} else {
+			*flags = WAKEMON_DISABLE;
+			*rate_hz = -1;
+		}
+		task_unlock(task);
+		return (KERN_SUCCESS);
+	}
+	if (*flags & WAKEMON_ENABLE) {
+		if (*flags & WAKEMON_SET_DEFAULTS)
+			*rate_hz = task_wakeups_monitor_rate;
+		if (*flags & WAKEMON_MAKE_FATAL)
+			task->rusage_cpu_flags |= TASK_RUSECPU_FLAGS_FATAL_WAKEUPSMON;
+		if (*rate_hz < 0) {
+			task_unlock(task);
+			return (KERN_INVALID_ARGUMENT);
+		}
+		/* The ARM32 monitor accepts parameters without installing a limit. */
+	} else if (*flags & WAKEMON_DISABLE) {
+		ledger_disable_refill(ledger, task_ledgers.interrupt_wakeups);
+		ledger_disable_callback(ledger, task_ledgers.interrupt_wakeups);
+	}
+	task_unlock(task);
+	return (KERN_SUCCESS);
+}
+
 void
 task_set_dyld_info(task_t task, mach_vm_address_t addr, mach_vm_size_t size)
 {
@@ -266,6 +338,8 @@ task_set_dyld_info(task_t task, mach_vm_address_t addr, mach_vm_size_t size)
 void
 task_init(void)
 {
+	(void)PE_parse_boot_argn("task_wakeups_monitor_rate",
+	    &task_wakeups_monitor_rate, sizeof(task_wakeups_monitor_rate));
 
 	lck_grp_attr_setdefault(&task_lck_grp_attr);
 	lck_grp_init(&task_lck_grp, "task", &task_lck_grp_attr);
@@ -282,6 +356,19 @@ task_init(void)
 			"tasks");
 
 	zone_change(task_zone, Z_NOENCRYPT, TRUE);
+
+	/* Configure per-task memory consumption; boot arguments precede defaults. */
+#if CONFIG_JETSAM
+	int max_task_pmem = 0;
+	(void)PE_parse_boot_argn("max_task_pmem", &max_task_pmem, sizeof(max_task_pmem));
+	if (!max_task_pmem)
+		(void)PE_get_default("kern.max_task_pmem", &max_task_pmem, sizeof(max_task_pmem));
+	if (max_task_pmem) {
+		if (max_task_pmem < 50)
+			max_task_pmem = 50;
+		max_task_footprint = (ledger_amount_t)max_task_pmem * 1024 * 1024;
+	}
+#endif
 
 	init_task_ledgers();
 
@@ -380,14 +467,26 @@ init_task_ledgers(void)
 	    "count");
 	task_ledgers.interrupt_wakeups = ledger_entry_add(t, "interrupt_wakeups", "power",
 	    "count");
+	/* Preserve the existing ledger entry numbers when adding new resources. */
+	task_ledgers.iokit_mem = ledger_entry_add(t, "iokit_mem", "mappings",
+	    "bytes");
+	task_ledgers.phys_footprint = ledger_entry_add(t, "phys_footprint", "physmem",
+	    "bytes");
+	task_ledgers.phys_compressed = ledger_entry_add(t, "phys_compressed", "physmem",
+	    "bytes");
 
 	if ((task_ledgers.cpu_time < 0) || (task_ledgers.tkm_private < 0) ||
 	    (task_ledgers.tkm_shared < 0) || (task_ledgers.phys_mem < 0) ||
 	    (task_ledgers.wired_mem < 0) || (task_ledgers.platform_idle_wakeups < 0) ||
-	    (task_ledgers.interrupt_wakeups < 0)) {
+	    (task_ledgers.interrupt_wakeups < 0) || (task_ledgers.iokit_mem < 0) ||
+	    (task_ledgers.phys_footprint < 0) || (task_ledgers.phys_compressed < 0)) {
 		panic("couldn't create entries for task ledger template");
 	}
 
+	ledger_track_maximum(t, task_ledgers.phys_footprint, 60);
+#if CONFIG_JETSAM
+	ledger_set_callback(t, task_ledgers.phys_footprint, task_footprint_exceeded, NULL, NULL);
+#endif
 	task_ledger_template = t;
 }
 
@@ -432,6 +531,7 @@ task_create_internal(
 		vm_map_set_user_wire_limit(new_task->map, (vm_size_t)parent_task->map->user_wire_limit);
 
 	lck_mtx_init(&new_task->lock, &task_lck_grp, &task_lck_attr);
+	lck_spin_init(&new_task->task_imp_lock, &task_lck_grp, &task_lck_attr);
 	queue_init(&new_task->threads);
 	new_task->suspend_count = 0;
 	new_task->thread_count = 0;
@@ -444,6 +544,7 @@ task_create_internal(
 	new_task->faults = 0;
 	new_task->cow_faults = 0;
 	new_task->pageins = 0;
+	new_task->task_volatile_objects = 0;
 	new_task->messages_sent = 0;
 	new_task->messages_received = 0;
 	new_task->syscalls_mach = 0;
@@ -461,6 +562,8 @@ task_create_internal(
 
 #if defined(__i386__) || defined(__x86_64__)
 	new_task->i386_ldt = 0;
+#endif
+#if defined(__i386__) || defined(__x86_64__) || defined(__arm__)
 	new_task->task_debug = NULL;
 #endif
 
@@ -493,6 +596,11 @@ task_create_internal(
 	new_task->pidsuspended = FALSE;
 	new_task->frozen = FALSE;
 	new_task->rusage_cpu_flags = 0;
+#if CONFIG_JETSAM
+	if (max_task_footprint)
+		ledger_set_limit(ledger, task_ledgers.phys_footprint,
+		    max_task_footprint, PHYS_FOOTPRINT_WARNING_LEVEL);
+#endif
 	new_task->rusage_cpu_percentage = 0;
 	new_task->rusage_cpu_interval = 0;
 	new_task->rusage_cpu_deadline = 0;
@@ -565,6 +673,7 @@ task_create_internal(
 		new_task->max_priority = MAXPRI_USER;
 	}
 
+	task_importance_init(new_task, parent_task);
 	bzero(&new_task->extmod_statistics, sizeof(new_task->extmod_statistics));
 	new_task->task_timer_wakeups_bin_1 = new_task->task_timer_wakeups_bin_2 = 0;
 	
@@ -636,6 +745,7 @@ task_deallocate(
 
 	lck_spin_unlock(&dead_task_statistics_lock);
 	lck_mtx_destroy(&task->lock, &task_lck_grp);
+	lck_spin_destroy(&task->task_imp_lock, &task_lck_grp);
 
 #if CONFIG_MACF_MACH
 	labelh_release(task->label);
@@ -653,6 +763,10 @@ task_deallocate(
 	}
 	ledger_dereference(task->ledger);
 	zinfo_task_free(task);
+	if (task->task_volatile_objects) {
+		vm_purgeable_disown(task);
+		assert(task->task_volatile_objects == 0);
+	}
 	zfree(task_zone, task);
 }
 
@@ -1217,7 +1331,8 @@ task_threads(
 
 static kern_return_t
 place_task_hold    (
-	register task_t		task)
+	register task_t		task,
+	boolean_t		until_not_runnable)
 {    
 	if (!task->active) {
 		return (KERN_FAILURE);
@@ -1238,7 +1353,7 @@ place_task_hold    (
 	 * to stop executing user code.
 	 */
 	task_hold_locked(task);
-	task_wait_locked(task, TRUE);
+	task_wait_locked(task, until_not_runnable);
 	
 	return (KERN_SUCCESS);
 }
@@ -1298,7 +1413,7 @@ task_suspend(
 
 	task_lock(task);
 
-	kr = place_task_hold(task);
+	kr = place_task_hold(task, TRUE);
 
 	task_unlock(task);
 
@@ -1330,6 +1445,78 @@ task_resume(
 	return (kr);
 }
 
+void
+task_suspension_token_deallocate(task_suspension_token_t token)
+{
+	task_deallocate((task_t)token);
+}
+
+kern_return_t
+task_suspend_internal(task_t task)
+{
+	kern_return_t kr;
+
+	if (task == TASK_NULL || task == kernel_task)
+		return (KERN_INVALID_ARGUMENT);
+
+	task_lock(task);
+	kr = place_task_hold(task, FALSE);
+	task_unlock(task);
+	return (kr);
+}
+
+kern_return_t
+task_suspend2(task_t task, task_suspension_token_t *suspend_token)
+{
+	kern_return_t kr;
+
+	if (suspend_token == NULL)
+		return (KERN_INVALID_ARGUMENT);
+
+	kr = task_suspend_internal(task);
+	if (kr != KERN_SUCCESS) {
+		*suspend_token = TASK_NULL;
+		return (kr);
+	}
+
+	task_reference_internal(task);
+	*suspend_token = task;
+	return (KERN_SUCCESS);
+}
+
+kern_return_t
+task_resume_internal(task_suspension_token_t task)
+{
+	return (task_resume(task));
+}
+
+kern_return_t
+task_resume2(task_suspension_token_t task)
+{
+	kern_return_t kr;
+
+	kr = task_resume_internal(task);
+	task_suspension_token_deallocate(task);
+	return (kr);
+}
+
+boolean_t
+task_suspension_notify(mach_msg_header_t *request_header)
+{
+	ipc_port_t port = (ipc_port_t)request_header->msgh_remote_port;
+	task_suspension_token_t task = convert_port_to_task_suspension_token(port);
+
+	if (task == TASK_NULL)
+		return (TRUE);
+
+	/* This port produces send-once rights; legacy holds remain unchanged. */
+	if (request_header->msgh_id == MACH_NOTIFY_SEND_ONCE)
+		task_resume_internal(task);
+
+	task_suspension_token_deallocate(task);
+	return (TRUE);
+}
+
 kern_return_t
 task_pidsuspend_locked(task_t task)
 {
@@ -1342,7 +1529,7 @@ task_pidsuspend_locked(task_t task)
 
 	task->pidsuspended = TRUE;
 
-	kr = place_task_hold(task);
+	kr = place_task_hold(task, TRUE);
 	if (kr != KERN_SUCCESS) {
 		task->pidsuspended = FALSE;
 	}
@@ -2061,56 +2248,101 @@ task_info(
 
 	case TASK_POWER_INFO:
 	{
-		task_power_info_t	info;
-		thread_t			thread;
-		ledger_amount_t		tmp;
-
 		if (*task_info_count < TASK_POWER_INFO_COUNT) {
 			error = KERN_INVALID_ARGUMENT;
 			break;
 		}
-
-		info = (task_power_info_t)task_info_out;
-
-		ledger_get_entries(task->ledger, task_ledgers.interrupt_wakeups,
-			(ledger_amount_t *)&info->task_interrupt_wakeups, &tmp);
-		ledger_get_entries(task->ledger, task_ledgers.platform_idle_wakeups,
-			(ledger_amount_t *)&info->task_platform_idle_wakeups, &tmp);
-
-		info->task_timer_wakeups_bin_1 = task->task_timer_wakeups_bin_1;
-		info->task_timer_wakeups_bin_2 = task->task_timer_wakeups_bin_2;
-
-		info->total_user = task->total_user_time;
-		info->total_system = task->total_system_time;
-
-		queue_iterate(&task->threads, thread, thread_t, task_threads) {
-			uint64_t	tval;
-			spl_t 		x;
-
-			if ((task == kernel_task) && (thread->priority == IDLEPRI) && (thread->sched_pri == IDLEPRI))
-				continue;
-			x = splsched();
-			thread_lock(thread);
-
-			info->task_timer_wakeups_bin_1 += thread->thread_timer_wakeups_bin_1;
-			info->task_timer_wakeups_bin_2 += thread->thread_timer_wakeups_bin_2;
-
-			tval = timer_grab(&thread->user_timer);
-			info->total_user += tval;
-
-			tval = timer_grab(&thread->system_timer);
-			if (thread->precise_user_kernel_time) {
-				info->total_system += tval;
-			} else {
-				/* system_timer may represent either sys or user */
-				info->total_user += tval;
-			}
-
-			thread_unlock(thread);
-			splx(x);
-		}
+		task_power_info_locked(task, (task_power_info_t)task_info_out);
 		break;
 	}
+
+#if defined(__arm__)
+	case TASK_VM_INFO:
+	case TASK_VM_INFO_PURGEABLE:
+	{
+		task_vm_info_t		vm_info;
+		vm_map_t		map;
+
+		if (*task_info_count < TASK_VM_INFO_COUNT) {
+		    error = KERN_INVALID_ARGUMENT;
+		    break;
+		}
+
+		vm_info = (task_vm_info_t)task_info_out;
+
+		if (task == kernel_task) {
+			map = kernel_map;
+			/* no lock */
+		} else {
+			map = task->map;
+			vm_map_lock_read(map);
+		}
+
+		vm_info->virtual_size = (typeof(vm_info->virtual_size))map->size;
+		vm_info->region_count = map->hdr.nentries;
+		vm_info->page_size = PAGE_SIZE;
+
+		vm_info->resident_size = pmap_resident_count(map->pmap);
+		vm_info->resident_size *= PAGE_SIZE;
+		vm_info->resident_size_peak = pmap_resident_max(map->pmap);
+		vm_info->resident_size_peak *= PAGE_SIZE;
+
+#define _VM_INFO(_name) \
+	vm_info->_name = ((uint64_t) map->pmap->pm_stats._name) * PAGE_SIZE
+
+		_VM_INFO(device);
+		_VM_INFO(device_peak);
+		_VM_INFO(external);
+		_VM_INFO(external_peak);
+		_VM_INFO(internal);
+		_VM_INFO(internal_peak);
+		_VM_INFO(reusable);
+		_VM_INFO(reusable_peak);
+		_VM_INFO(compressed);
+		_VM_INFO(compressed_peak);
+		_VM_INFO(compressed_lifetime);
+#undef _VM_INFO
+
+		vm_info->purgeable_volatile_pmap = 0;
+		vm_info->purgeable_volatile_resident = 0;
+		vm_info->purgeable_volatile_virtual = 0;
+		if (task == kernel_task) {
+			/*
+			 * We do not maintain the detailed stats for the
+			 * kernel_pmap, so just count everything as
+			 * "internal"...
+			 */
+			vm_info->internal = vm_info->resident_size;
+			vm_info->internal_peak = vm_info->resident_size_peak;
+
+		} else {
+			uint64_t	volatile_virtual_size;
+			uint64_t	volatile_resident_size;
+			uint64_t	volatile_pmap_size;
+			kern_return_t	kr;
+
+			if (flavor == TASK_VM_INFO_PURGEABLE) {
+				kr = vm_map_query_volatile(
+					map,
+					&volatile_virtual_size,
+					&volatile_resident_size,
+					&volatile_pmap_size);
+				if (kr == KERN_SUCCESS) {
+					vm_info->purgeable_volatile_pmap =
+						volatile_pmap_size;
+					vm_info->purgeable_volatile_resident =
+						volatile_resident_size;
+					vm_info->purgeable_volatile_virtual =
+						volatile_virtual_size;
+				}
+			}
+			vm_map_unlock_read(map);
+		}
+
+		*task_info_count = TASK_VM_INFO_COUNT;
+		break;
+	}
+#endif /* __arm__ */
 
 	default:
 		error = KERN_INVALID_ARGUMENT;
@@ -2118,6 +2350,207 @@ task_info(
 
 	task_unlock(task);
 	return (error);
+}
+
+void
+task_power_info_locked(
+	task_t			task,
+	task_power_info_t	info)
+{
+	thread_t		thread;
+	ledger_amount_t		tmp;
+
+	task_lock_assert_owned(task);
+
+	ledger_get_entries(task->ledger, task_ledgers.interrupt_wakeups,
+		(ledger_amount_t *)&info->task_interrupt_wakeups, &tmp);
+	ledger_get_entries(task->ledger, task_ledgers.platform_idle_wakeups,
+		(ledger_amount_t *)&info->task_platform_idle_wakeups, &tmp);
+
+	info->task_timer_wakeups_bin_1 = task->task_timer_wakeups_bin_1;
+	info->task_timer_wakeups_bin_2 = task->task_timer_wakeups_bin_2;
+
+	info->total_user = task->total_user_time;
+	info->total_system = task->total_system_time;
+
+	queue_iterate(&task->threads, thread, thread_t, task_threads) {
+		uint64_t	tval;
+		spl_t 		x;
+
+		if (thread->options & TH_OPT_IDLE_THREAD)
+			continue;
+
+		x = splsched();
+		thread_lock(thread);
+
+		info->task_timer_wakeups_bin_1 += thread->thread_timer_wakeups_bin_1;
+		info->task_timer_wakeups_bin_2 += thread->thread_timer_wakeups_bin_2;
+
+		tval = timer_grab(&thread->user_timer);
+		info->total_user += tval;
+
+		tval = timer_grab(&thread->system_timer);
+		if (thread->precise_user_kernel_time) {
+			info->total_system += tval;
+		} else {
+			/* system_timer may represent either sys or user */
+			info->total_user += tval;
+		}
+
+		thread_unlock(thread);
+		splx(x);
+	}
+}
+
+#if CONFIG_JETSAM
+void __attribute__((noinline))
+THIS_PROCESS_CROSSED_HIGH_WATERMARK__SENDING_EXC_RESOURCE(int max_footprint_mb)
+{
+	mach_exception_data_type_t code[EXCEPTION_CODE_MAX] = { 0, 0 };
+
+	EXC_RESOURCE_ENCODE_TYPE(code[0], RESOURCE_TYPE_MEMORY);
+	EXC_RESOURCE_ENCODE_FLAVOR(code[0], FLAVOR_HIGH_WATERMARK);
+	EXC_RESOURCE_HWM_ENCODE_LIMIT(code[0], max_footprint_mb);
+	exception_triage(EXC_RESOURCE, code, EXCEPTION_CODE_MAX);
+}
+
+void
+task_footprint_exceeded(int warning, __unused const void *param0,
+    __unused const void *param1)
+{
+	task_t task = current_task();
+	ledger_amount_t limit;
+
+	if (warning == LEDGER_WARNING_DIPPED_BELOW)
+		return;
+	if (ledger_get_limit(task->ledger, task_ledgers.phys_footprint, &limit) != KERN_SUCCESS)
+		return;
+	if (!warning && (task->rusage_cpu_flags & TASK_RUSECPU_FLAGS_PHYS_FOOTPRINT_EXCEPTION))
+		THIS_PROCESS_CROSSED_HIGH_WATERMARK__SENDING_EXC_RESOURCE((int)(limit >> 20));
+	memorystatus_on_ledger_footprint_exceeded(warning == LEDGER_WARNING_ROSE_ABOVE,
+	    (int)(limit >> 20));
+}
+#endif
+
+/* Both entry points hold the task lock while changing the limit and its policy. */
+static kern_return_t
+task_set_phys_footprint_limit_locked(task_t task, ledger_amount_t new_limit,
+    boolean_t trigger_exception)
+{
+#if CONFIG_JETSAM
+	ledger_amount_t limit;
+	kern_return_t kr;
+	uint8_t warning;
+
+	if (new_limit == -1) {
+		limit = max_task_footprint ? max_task_footprint : LEDGER_LIMIT_INFINITY;
+		warning = max_task_footprint ? PHYS_FOOTPRINT_WARNING_LEVEL : 0;
+	} else {
+		limit = new_limit;
+		warning = PHYS_FOOTPRINT_WARNING_LEVEL;
+	}
+	kr = ledger_set_limit(task->ledger, task_ledgers.phys_footprint, limit, warning);
+	if (kr == KERN_SUCCESS && new_limit != -1) {
+		if (trigger_exception)
+			task->rusage_cpu_flags |= TASK_RUSECPU_FLAGS_PHYS_FOOTPRINT_EXCEPTION;
+		else
+			task->rusage_cpu_flags &= ~TASK_RUSECPU_FLAGS_PHYS_FOOTPRINT_EXCEPTION;
+	}
+	return kr;
+#else
+#pragma unused(task, new_limit, trigger_exception)
+	return KERN_FAILURE;
+#endif
+}
+
+/* Preserve the exact page limits used by older memorystatus clients. */
+kern_return_t
+task_set_phys_footprint_limit_internal_bytes(task_t task, ledger_amount_t new_limit,
+    boolean_t trigger_exception)
+{
+	kern_return_t kr;
+
+	if (task == TASK_NULL)
+		return KERN_INVALID_ARGUMENT;
+	task_lock(task);
+	kr = task_set_phys_footprint_limit_locked(task, new_limit, trigger_exception);
+	task_unlock(task);
+	return kr;
+}
+
+kern_return_t
+task_set_phys_footprint_limit_internal(task_t task, int new_limit_mb,
+    int *old_limit_mb, boolean_t trigger_exception)
+{
+#if CONFIG_JETSAM
+	ledger_amount_t old, limit;
+	kern_return_t kr;
+
+	if (task == TASK_NULL)
+		return KERN_INVALID_ARGUMENT;
+	task_lock(task);
+	kr = ledger_get_limit(task->ledger, task_ledgers.phys_footprint, &old);
+	if (kr != KERN_SUCCESS) {
+		task_unlock(task);
+		return kr;
+	}
+	if (old_limit_mb)
+		*old_limit_mb = (int)(old >> 20);
+	/* Multiplication preserves negative ARM arguments without a signed shift. */
+	limit = new_limit_mb == -1 ? -1 : (ledger_amount_t)new_limit_mb * 1024 * 1024;
+	kr = task_set_phys_footprint_limit_locked(task, limit, trigger_exception);
+	task_unlock(task);
+	return kr;
+#else
+#pragma unused(task, new_limit_mb, old_limit_mb, trigger_exception)
+	return KERN_FAILURE;
+#endif
+}
+
+extern int proc_check_footprint_priv(void);
+
+kern_return_t
+task_set_phys_footprint_limit(task_t task, int new_limit_mb, int *old_limit_mb)
+{
+#if CONFIG_JETSAM
+	if (proc_check_footprint_priv())
+		return KERN_NO_ACCESS;
+	return task_set_phys_footprint_limit_internal(task, new_limit_mb, old_limit_mb, FALSE);
+#else
+#pragma unused(task, new_limit_mb, old_limit_mb)
+	return KERN_FAILURE;
+#endif
+}
+
+kern_return_t
+task_get_phys_footprint_limit(task_t task, int *limit_mb)
+{
+#if CONFIG_JETSAM
+	ledger_amount_t limit;
+	kern_return_t kr;
+
+	if (task == TASK_NULL || limit_mb == NULL)
+		return KERN_INVALID_ARGUMENT;
+	kr = ledger_get_limit(task->ledger, task_ledgers.phys_footprint, &limit);
+	if (kr == KERN_SUCCESS)
+		*limit_mb = (int)(limit >> 20);
+	return kr;
+#else
+#pragma unused(task, limit_mb)
+	return KERN_FAILURE;
+#endif
+}
+
+kern_return_t
+task_purgable_info(task_t task, task_purgable_info_t *stats)
+{
+	if (task == TASK_NULL || stats == NULL)
+		return (KERN_INVALID_ARGUMENT);
+
+	task_reference(task);
+	vm_purgeable_stats((vm_purgeable_info_t)stats, task);
+	task_deallocate(task);
+	return (KERN_SUCCESS);
 }
 
 void

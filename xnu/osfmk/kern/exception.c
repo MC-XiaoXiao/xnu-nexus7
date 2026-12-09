@@ -349,7 +349,8 @@ exception_triage(
 	(void) task_terminate(task);
 
 out:
-	if ((exception != EXC_CRASH) && (exception != EXC_RESOURCE))
+	if ((exception != EXC_CRASH) && (exception != EXC_RESOURCE) &&
+	    (exception != EXC_GUARD))
 		thread_exception_return();
 	return;
 }
