@@ -15,6 +15,7 @@ class NexusUSBMux : public OSObject {
     IOUSBDeviceController *controller;
     IOBufferMemoryDescriptor *input,*output;
     UInt8 stream[NexusUSB::MuxMaximum*2];unsigned received,first,count;
+    UInt8 socketRead[NexusUSB::MuxMaximum];
     bool configured,reading,writing,negotiated;
     static void readDone(void *,void *,IOReturn,unsigned);
     static void writeDone(void *,void *,IOReturn,unsigned);

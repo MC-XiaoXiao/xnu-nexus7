@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 #include "USBDeviceUserClient.h"
+#include "USBDeviceTrace.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/IOCommandGate.h>
 #include <IOKit/IOWorkLoop.h>
@@ -163,7 +164,7 @@ IOReturn IOUSBDeviceInterfaceUserClient::method(unsigned selector,IOExternalMeth
                 kIODirectionInOut|kIOMemoryKernelUserShared|kIOMemoryPageable,length,4096);memory=allocation;
             if(allocation)bzero(allocation->getBytesNoCopy(),length);
             if(memory)map=memory->createMappingInTask(task,0,kIOMapAnywhere);if(!map){if(memory)memory->release();return kIOReturnNoMemory;}
-            IOLog("[tegra-usb] PTP shared buffer=%u bytes\n",(unsigned)length);
+            NexusUSB::trace("[tegra-usb] PTP shared buffer=%u bytes\n",(unsigned)length);
         }else {if(in[0]>0xffffffffULL || in[0]+length>0x100000000ULL)return kIOReturnBadArgument;
             memory=IOMemoryDescriptor::withAddressRange(in[0],length,kIODirectionInOut,task);if(!memory)return kIOReturnNoMemory;}
         buffers[slot].memory=memory;buffers[slot].map=map;buffers[slot].id=nextBuffer++;buffers[slot].busy=0;

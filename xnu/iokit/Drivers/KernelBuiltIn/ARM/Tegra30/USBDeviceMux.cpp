@@ -3,6 +3,7 @@
  * All methods and completions execute under the controller's workloop gate.
  */
 #include "USBDeviceMux.h"
+#include "USBDeviceTrace.h"
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
 #include <sys/errno.h>
@@ -31,9 +32,11 @@ NexusUSBMux::Frame *NexusUSBMux::frame(){return count<NexusUSB::MuxQueue?&queue[
 void NexusUSBMux::commit(unsigned length){frame()->length=length;count++;}
 bool NexusUSBMux::send(Connection &c,unsigned flags,const void *p,unsigned length){
     Frame *f=frame();if(!f)return false;
-    unsigned n=NexusUSB::muxTCP(f->bytes,c.port,c.host,c.tx,c.rx,flags,p,length,c.pending?0:NexusUSB::MuxMaximum);
+    // The receive limit includes the Mux/TCP headers. Advertising a full
+    // MuxMaximum payload lets a legal host packet exceed decode()'s bound.
+    unsigned n=NexusUSB::muxTCP(f->bytes,c.port,c.host,c.tx,c.rx,flags,p,length,c.pending?0:NexusUSB::MuxMaximum-28);
     if(!n)return false;
-    if((flags&2 || length) && c.trace++<4)IOLog("[tegra-usb] Mux tx port=%u flags=%02x seq=%u ack=%u bytes=%u\n",c.port,flags,c.tx,c.rx,length);
+    if((flags&2 || length) && c.trace++<4)NexusUSB::trace("[tegra-usb] Mux tx port=%u flags=%02x seq=%u ack=%u bytes=%u\n",c.port,flags,c.tx,c.rx,length);
     commit(n);c.tx+=length+((flags&3)?1:0);c.deadline=muxNow()+30000000000ULL;return true;
 }
 bool NexusUSBMux::resetPeer(const NexusUSB::MuxPacket &p){
@@ -94,12 +97,12 @@ bool NexusUSBMux::packet(const NexusUSB::MuxPacket &p){
         if(!frame())return false;
         if(!vacant || !p.destination || p.payloadLength)return resetPeer(p);
         c=vacant;c->host=p.source;c->port=p.destination;c->rx=p.sequence+1;c->window=p.window;c->state=1;c->deadline=muxNow()+5000000000ULL;
-        IOLog("[tegra-usb] Mux opening loopback port=%u\n",c->port);
+        NexusUSB::trace("[tegra-usb] Mux opening loopback port=%u\n",c->port);
         if(sock_socket(PF_INET,SOCK_STREAM,IPPROTO_TCP,0,0,&c->socket)){close(*c);return resetPeer(p);}
         sockaddr_in address;bzero(&address,sizeof(address));address.sin_len=sizeof(address);address.sin_family=AF_INET;
         address.sin_port=htons(c->port);address.sin_addr.s_addr=htonl(INADDR_LOOPBACK);
         int error=sock_connect(c->socket,(sockaddr *)&address,MSG_DONTWAIT);
-        IOLog("[tegra-usb] Mux connect port=%u status=%d\n",c->port,error);
+        NexusUSB::trace("[tegra-usb] Mux connect port=%u status=%d\n",c->port,error);
         if(error && error!=EINPROGRESS){close(*c);return resetPeer(p);}
         c->state=error?1:2;return true;
     }
@@ -108,10 +111,14 @@ bool NexusUSBMux::packet(const NexusUSB::MuxPacket &p){
     if((p.flags&16) && NexusUSB::sequenceBetween(p.acknowledgment,c->acked,c->tx))c->acked=p.acknowledgment;
     c->window=p.window;
     if(c->state==4){if(c->acked==c->tx)close(*c);return true;}
+    // ACKs must still advance the transmit window while the local service
+    // applies backpressure to an upload. Otherwise they block the shared
+    // USB stream, including unrelated diagnostic connections.
+    if(c->pending && !p.payloadLength && !(p.flags&1))return true;
     if(c->pending)return false;
     if(p.sequence!=c->rx)return send(*c,16);
     if(p.payloadLength){
-        if(c->trace++<4)IOLog("[tegra-usb] Mux rx port=%u seq=%u bytes=%u\n",c->port,p.sequence,p.payloadLength);
+        if(c->trace++<4)NexusUSB::trace("[tegra-usb] Mux rx port=%u seq=%u bytes=%u\n",c->port,p.sequence,p.payloadLength);
         if(p.payloadLength>sizeof(c->data))return resetPeer(p);
         memcpy(c->data,p.payload,p.payloadLength);c->pending=p.payloadLength;c->offset=0;
         // Hold FIN until the preceding bytes have reached the service.
@@ -132,7 +139,7 @@ void NexusUSBMux::poll(){
             if(status || error){IOLog("[tegra-usb] Mux connect failed port=%u status=%d error=%d\n",c.port,status,error);if(send(c,20))close(c);continue;}
             sockaddr_in peer;int sizePeer=sizeof(peer);
             if(sock_getpeername(c.socket,(sockaddr *)&peer,sizePeer))continue;c.state=2;
-            IOLog("[tegra-usb] Mux connected port=%u\n",c.port);
+            NexusUSB::trace("[tegra-usb] Mux connected port=%u\n",c.port);
         }
         if(c.state==2){if(send(c,18))c.state=3;continue;}
         if(c.pending){
@@ -144,14 +151,16 @@ void NexusUSBMux::poll(){
                 c.rx+=c.pending;c.pending=c.offset=0;
                 if(c.state==5){c.rx++;send(c,17);c.state=4;sock_shutdown(c.socket,SHUT_WR);}else send(c,16);
             }
-            continue;
         }
         if(c.state!=3 || c.acked!=c.tx || !c.window || !frame())continue;
         unsigned maximum=c.window;if(maximum>NexusUSB::MuxMaximum-28)maximum=NexusUSB::MuxMaximum-28;
-        iovec vector={c.data,maximum};msghdr message;bzero(&message,sizeof(message));message.msg_iov=&vector;message.msg_iovlen=1;
+        // Receiving a service reply must not overwrite a partially forwarded
+        // host packet. Full-duplex SSH can produce replies before its input
+        // socket has room for the remainder of an upload.
+        iovec vector={socketRead,maximum};msghdr message;bzero(&message,sizeof(message));message.msg_iov=&vector;message.msg_iovlen=1;
         size_t actual=0;int error=sock_receive(c.socket,&message,MSG_DONTWAIT,&actual);
         // Apple's USBMux TCP subset uses ACK for data; usbmuxd rejects PSH.
-        if(actual)send(c,16,c.data,actual);
+        if(actual)send(c,16,socketRead,actual);
         else if(!error){if(send(c,17))c.state=4;}
         else if(error!=EWOULDBLOCK){if(send(c,4))close(c);}
     }
