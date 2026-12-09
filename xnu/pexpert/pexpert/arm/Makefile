@@ -11,7 +11,10 @@ DATAFILES = \
         boot.h \
 	protos.h \
         leo_entry.h \
-        leo_handoff.h
+        leo_handoff.h \
+        tegra30_irq.h \
+        tegra30_profile.h \
+        tegra30_power.h
 
 INSTALL_MD_LIST	= ${DATAFILES}
 

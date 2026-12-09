@@ -54,6 +54,27 @@ extern void pe_identify_machine(void *args);
 
 boot_args *BootArgs;
 
+/* iOS 6 consumes up to eight bytes of the firmware's chosen random seed. */
+uint64_t PE_get_random_seed(void)
+{
+    DTEntry chosen;
+    void *property;
+    unsigned int length;
+    uint64_t seed = 0;
+    unsigned int i;
+
+    if (DTLookupEntry(NULL, "/chosen", &chosen) != kSuccess ||
+        DTGetProperty(chosen, "random-seed", &property, &length) != kSuccess)
+        return 0;
+    if (length > sizeof(seed))
+        length = sizeof(seed);
+    for (i = 0; i < length; i++) {
+        ((unsigned char *)&seed)[i] = ((unsigned char *)property)[i];
+        ((volatile unsigned char *)property)[i] = 0;
+    }
+    return seed;
+}
+
 int PE_initialize_console( PE_Video * info, int op )
 {
     static int   last_console = -1;

@@ -1,0 +1,67 @@
+/* SPDX-License-Identifier: BSD-2-Clause
+ * Private C/assembly ABI. All offsets are bytes in uncached, owned IRAM.
+ */
+#ifndef TEGRA30_LP1_H
+#define TEGRA30_LP1_H
+#define LP1_IRAM 0x4000c000
+#define LP1_DATA 0x4000f000
+#define LP1_SIZE 0x4000
+#define LP1_SP 32
+#define LP1_LR 36
+#define LP1_CPSR 40
+#define LP1_SCTLR 44
+#define LP1_ACTLR 48
+#define LP1_TTBR0 52
+#define LP1_TTBR1 56
+#define LP1_TTBCR 60
+#define LP1_DACR 64
+#define LP1_CONTEXT 68
+#define LP1_VBAR 72
+#define LP1_CPACR 76
+#define LP1_TPIDRPRW 80
+#define LP1_TPIDRURO 84
+#define LP1_TPIDRURW 88
+#define LP1_CSSELR 92
+#define LP1_DIAG 96
+#define LP1_RESULT 100
+#define LP1_TEMP_TTB 104
+#define LP1_RETURN_VA 108
+#define LP1_CONTEXT_VA 112
+#define LP1_ENTRY_PA 116
+#define LP1_EMC_CFG 256
+#define LP1_ZCAL 260
+#define LP1_AUTOCAL 264
+#define LP1_PAD1 268
+#define LP1_PAD2 272
+#define LP1_DPD 276
+#define LP1_CPU_BURST 280
+#define LP1_CPU_DIV 284
+#define LP1_SCLK_BURST 288
+#define LP1_SCLK_DIV 292
+#define LP1_MSELECT 296
+#define LP1_PLL_OVERRIDE 300
+#define LP1_PLLM 304
+#define LP1_PLLP 312
+#define LP1_PLLA 320
+#define LP1_PLLC 328
+#define LP1_PLLX 336
+#define LP1_PMC_CTRL 344
+#define LP1_FLOW_CSR 348
+#define LP1_FLOW_HALT 352
+#define LP1_EVP 356
+#define LP1_SCRATCH41 360
+#define LP1_CSITE 364
+#define LP1_L2_CTRL 384
+#define LP1_L2_AUX 388
+#define LP1_L2_TAG 392
+#define LP1_L2_DATA 396
+#define LP1_L2_PREFETCH 400
+#define LP1_L2_POWER 404
+#define LP1_L2_FILTER0 408
+#define LP1_L2_FILTER1 412
+#define LP1_SCU_CTRL 416
+#define LP1_SCU_FILTER0 420
+#define LP1_SCU_FILTER1 424
+#define LP1_SCU_ACCESS 428
+#define LP1_SCU_NSACCESS 432
+#endif

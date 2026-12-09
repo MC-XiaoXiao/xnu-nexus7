@@ -15,5 +15,6 @@ public:
     virtual void initCPU(bool boot);
     virtual kern_return_t startCPU(vm_offset_t entry, vm_offset_t argument);
     virtual void signalCPU(IOCPU *target);
+    virtual void haltCPU(void);
 };
 #endif

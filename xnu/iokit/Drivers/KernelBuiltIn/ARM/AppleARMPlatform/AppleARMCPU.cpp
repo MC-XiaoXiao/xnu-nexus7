@@ -7,8 +7,41 @@
 //
 
 #include "AppleARMCPU.h"
+#include <kern/clock.h>
+#include <pexpert/pexpert.h>
+
 #if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
 #include <arm/mp.h>
+extern "C" int get_preemption_level(void);
+
+static void nexus7DelayProbe()
+{
+    int probe=0;
+    if (!PE_parse_boot_argn("nexus7_delay_probe",&probe,sizeof(probe)) || !probe) return;
+    uint64_t below,edge,above;
+    (nanoseconds_to_absolutetime)(11999,&below);
+    (nanoseconds_to_absolutetime)(12000,&edge);
+    (nanoseconds_to_absolutetime)(12001,&above);
+    bool policy=ml_delay_should_spin(below) && !ml_delay_should_spin(edge) &&
+                !ml_delay_should_spin(above);
+    unsigned preemption=get_preemption_level();
+    bool interrupts=ml_get_interrupts_enabled();
+    uint64_t minimum=~0ULL,maximum=0;
+    bool deadlines=true;
+    for (unsigned i=0;i<32;++i) {
+        uint64_t begin=mach_absolute_time(),ns;
+        IODelay(1);
+        (absolutetime_to_nanoseconds)(mach_absolute_time()-begin,&ns);
+        if (ns<1000) deadlines=false;
+        if (ns<minimum) minimum=ns;
+        if (ns>maximum) maximum=ns;
+    }
+    uint64_t begin=mach_absolute_time(),long_ns;
+    IODelay(100); // At normal preemption/IRQ state this takes the scheduler path.
+    (absolutetime_to_nanoseconds)(mach_absolute_time()-begin,&long_ns);
+    IOLog("[delay-probe] threshold-ns=12000 policy=%u preemption=%u interrupts=%u short-min-ns=%llu short-max-ns=%llu long-ns=%llu deadlines=%u\n",
+          policy,preemption,interrupts,minimum,maximum,long_ns,deadlines && long_ns>=100000);
+}
 #endif
 
 #define super IOCPU
@@ -71,11 +104,19 @@ bool AppleARMCPU::start(IOService * provider)
                                                  &machProcessor, &ipi_handler);
     if (result != KERN_SUCCESS || machProcessor == PROCESSOR_NULL)
         panic("Leo boot CPU Mach binding failed: %d", result);
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+    /* iOS 6 N41 cpuIdleInit supplies 0x2ee0 ns. This is a compatibility
+     * policy, not a measurement of Tegra30 WFI exit latency. */
+    ml_init_delay_spin_threshold(12000);
+#endif
     /* The actual ARM master path calls cpu_machine_init -> this->initCPU once.
      * That installs the CPU-line framework handler, not RealView MMIO. */
     result = processor_start(machProcessor);
     if (result != KERN_SUCCESS || getCPUState() != kIOCPUStateRunning)
         panic("Leo boot CPU initialization failed: %d", result);
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+    nexus7DelayProbe();
+#endif
     registerService();
 #else
     ml_processor_info_t info;

@@ -5,24 +5,25 @@
 namespace NexusI2CGPIO {
 // Power-I2C PZ6/PZ7. Open-drain GPIO never drives either line high.
 template<class IO,unsigned ClockPin=206,unsigned DataPin=207> class Bus {
-    IO &io;unsigned savedSCL,savedSDA;
+    IO &io;unsigned savedSCL,savedSDA;const unsigned halfPeriod;
     enum {SCL=ClockPin,SDA=DataPin};
     void low(unsigned pin,bool drive) {NexusGPIO::openDrain(io,pin,drive);}
 public:
-    explicit Bus(IO &access):io(access) {
+    explicit Bus(IO &access,unsigned delay=5):io(access),halfPeriod(delay<2?2:delay) {
         savedSCL=NexusGPIO::save(io,SCL);savedSDA=NexusGPIO::save(io,SDA);
         NexusGPIO::prepareOpenDrain(io,SCL);NexusGPIO::prepareOpenDrain(io,SDA);
-        io.delayUS(5);
+        io.delayUS(halfPeriod);
     }
     ~Bus() {
         NexusGPIO::restore(io,SCL,savedSCL);NexusGPIO::restore(io,SDA,savedSDA);
     }
-    void data(bool bit) {low(SDA,!bit);io.delayUS(5);}
-    void clockLow() {low(SCL,true);io.delayUS(5);}
+    void data(bool bit) {low(SDA,!bit);io.delayUS(halfPeriod);}
+    void clockLow() {low(SCL,true);io.delayUS(halfPeriod);}
     bool clockHigh() {
         low(SCL,false);
         for (unsigned n=0;n<1000;++n) {
-            if (NexusGPIO::input(io,SCL)) {io.delayUS(5);return true;}
+            if (NexusGPIO::input(io,SCL)) {io.delayUS(halfPeriod);return true;}
+            // Preserve the existing 5ms stretch allowance at either speed.
             io.delayUS(5);
         }
         return false;

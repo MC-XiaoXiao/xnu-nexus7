@@ -4,11 +4,13 @@
 #include <libkern/OSByteOrder.h>
 #include <arm/mp.h>
 #include <pexpert/pexpert.h>
+#include <pexpert/arm/tegra30_power.h>
 extern "C" kern_return_t arm_processor_register(cpu_id_t, unsigned, unsigned, vm_offset_t,
                                                  processor_t *, ipi_handler_t *);
 extern "C" kern_return_t tegra30_start_cpu(unsigned, vm_offset_t);
 extern "C" void tegra30_init_cpu(void);
 extern "C" void tegra30_signal_cpu(unsigned);
+extern "C" kern_return_t processor_shutdown(processor_t);
 static Tegra30CPU *physicalCPUs[4];
 static bool masterReady;
 
@@ -125,6 +127,21 @@ void Tegra30CPU::signalCPU(IOCPU *target)
 {
     Tegra30CPU *cpu = OSDynamicCast(Tegra30CPU, target);
     if (cpu) tegra30_signal_cpu(cpu->physicalID);
+}
+void Tegra30CPU::haltCPU(void)
+{
+    if(physicalID) {
+        // cpu_sleep calls back on the target after Mach removes its scheduler
+        // state. The original CPU0 caller must wait for the final cache clean.
+        unsigned current;
+        __asm__ volatile("mrc p15,0,%0,c0,c0,5" : "=r"(current));
+        if((current&0xff)==physicalID)tegra30_park_cpu();
+        if(processor_shutdown(machProcessor)!=KERN_SUCCESS || !tegra30_stop_cpu(physicalID))
+            panic("Tegra30 CPU%u failed to stop",physicalID);
+        setCPUState(kIOCPUStateStopped);return;
+    }
+    int result=tegra30_system_sleep();
+    IOService::setProperty("SystemSleepLastError",(uint32_t)result,32);
 }
 
 /* Called on the target CPU after GIC acknowledgement. */

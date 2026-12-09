@@ -24,6 +24,12 @@ bool AppleARMPE::init(OSDictionary * propTable)
 }
 
 extern const IORegistryPlane *gIODTPlane;
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+extern void tegra30_register_display(IOService *platform);
+#if defined(TEGRA30_GRAPHICS)
+extern void tegra30_register_graphics(IOService *platform);
+#endif
+#endif
 #if defined(BOARD_CONFIG_QSD8250_LEO)
 extern void ios7leo_register_sd(IOService *platform);
 extern void ios7leo_register_display(IOService *platform);
@@ -78,6 +84,14 @@ bool AppleARMPE::start(IOService * provider)
     else
         populate_model_name("Power Macintosh");
 
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+    tegra30_register_display(this);
+#if defined(TEGRA30_GRAPHICS)
+    int graphics=1;
+    PE_parse_boot_argn("n7g",&graphics,sizeof(graphics));
+    if (graphics) tegra30_register_graphics(this);
+#endif
+#endif
 #if BOARD_CONFIG_ARMPBA8
     ios7lab_register_display(this);
     ios7lab_register_hid_touch(this);
@@ -123,4 +137,28 @@ bool AppleARMPE::getMachineName(char *name, int maxLength)
         strlcpy( name, "Power Macintosh", maxLength );
     
     return(true);
+}
+
+/* IOCPUSleepKernel must stop all secondaries from the boot CPU. The generic
+ * platform implementation does not bind its caller, which can run on CPU1. */
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+extern "C" {
+#include <kern/processor.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
+/* IOKit is built without MACH_KERNEL_PRIVATE, which hides these declarations. */
+extern processor_t master_processor;
+extern processor_t thread_bind(processor_t processor);
+}
+#endif
+void AppleARMPE::sleepKernel(void)
+{
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+    processor_t previous=thread_bind(master_processor);
+    thread_block(THREAD_CONTINUE_NULL);
+    IOCPUSleepKernel();
+    thread_bind(previous);
+#else
+    IODTPlatformExpert::sleepKernel();
+#endif
 }

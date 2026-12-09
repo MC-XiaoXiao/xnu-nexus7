@@ -20,6 +20,7 @@ class AppleARMPE:public IODTPlatformExpert {
     bool init(OSDictionary * propTable);
     IOService *probe(IOService * provider, SInt32 * score);
     bool start(IOService * provider);
+    virtual void sleepKernel(void);
     bool getMachineName(char *name, int maxLength);
     const char *deleteList(void);
     const char *excludeList(void);
