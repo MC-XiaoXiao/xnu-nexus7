@@ -124,6 +124,8 @@ protected:
     virtual void free();
 
 public:
+    virtual IOReturn performOperation(IOOptionBits options,
+                                     IOByteCount offset, IOByteCount length);
 
     /*
      * withOptions:

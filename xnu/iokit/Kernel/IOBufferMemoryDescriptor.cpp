@@ -37,6 +37,9 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/OSDebug.h>
 #include <mach/mach_vm.h>
+#if TEGRA30_L2
+#include <arm/tegra30_l2.h>
+#endif
 
 #include "IOKitKernelInternal.h"
 
@@ -288,6 +291,26 @@ bool IOBufferMemoryDescriptor::initWithOptions(
     return (initWithPhysicalMask(inTask, options, capacity, alignment, physicalMask));
 }
 #endif /* !__LP64__ */
+
+IOReturn IOBufferMemoryDescriptor::performOperation(IOOptionBits options,
+                                                   IOByteCount offset, IOByteCount length)
+{
+#if TEGRA30_L2
+    // Nonpageable IOBuffer allocations belong to kernel_task and remain
+    // wired for their lifetime. Preserve generic locking for thread-safe
+    // descriptors and never broaden invalidate-only or non-cache operations.
+    if (_buffer && !(_options & kIOMemoryPageable) &&
+        !(_flags & kIOMemoryThreadSafe) &&
+        (options == kIOMemoryIncoherentIOFlush || options == kIOMemoryIncoherentIOStore)) {
+        const IOByteCount bytes = getLength();
+        if (offset <= bytes && bytes <= _capacity) {
+            const IOByteCount count = min(length, bytes - offset);
+            if (tegra30_cache_flush_buffer(count)) return kIOReturnSuccess;
+        }
+    }
+#endif
+    return super::performOperation(options, offset, length);
+}
 
 bool IOBufferMemoryDescriptor::initWithPhysicalMask(
 				task_t		  inTask,

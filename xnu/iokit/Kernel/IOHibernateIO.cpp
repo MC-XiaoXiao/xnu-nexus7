@@ -2191,7 +2191,7 @@ hibernate_write_image(void)
         uintptr_t hibernateBase;
         uintptr_t hibernateEnd;
 
-        hibernateBase = 0x0; /* Defined in PAL headers */
+        hibernateBase = segHIBB;
 
         hibernateEnd = (segHIBB + segSizeHIB);
 

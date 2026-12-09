@@ -3425,6 +3425,8 @@ IOReturn IOMemoryMap::unmap( void )
     if( fAddress && fAddressMap && (0 == fSuperMap) && fMemory
 	&& (0 == (fOptions & kIOMapStatic))) {
 
+        vm_map_iokit_unmapped_region(fAddressMap, fLength);
+
         err = fMemory->doUnmap(fAddressMap, (IOVirtualAddress) this, 0);
 
     } else
@@ -3910,6 +3912,10 @@ IOMemoryMap * IOMemoryDescriptor::makeMapping(
 	kr = mapDesc->doMap( 0, (IOVirtualAddress *) &mapping, options, 0, 0 );
 	if (kIOReturnSuccess == kr)
 	{
+	    if (0 == (mapping->fOptions & kIOMapStatic)) {
+                vm_map_iokit_mapped_region(mapping->fAddressMap, length);
+            }
+
 	    result = mapping;
 	    mapDesc->addMapping(result);
 	    result->setMemoryDescriptor(mapDesc, offset);
