@@ -1780,6 +1780,10 @@ void decmpfs_init()
     decompress_channel_mtx = lck_mtx_alloc_init(decmpfs_lockgrp, NULL);
     
     register_decmpfs_decompressor(CMP_Type1, &Type1Reg);
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+    extern void decmpfs_zlib_init(void);
+    decmpfs_zlib_init();
+#endif
     
     done = 1;
 }

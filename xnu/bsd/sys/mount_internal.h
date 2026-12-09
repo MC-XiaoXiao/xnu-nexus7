@@ -468,6 +468,7 @@ boolean_t vfs_iskernelmount(mount_t);
 
 /* throttled I/O api */
 int  throttle_get_io_policy(struct uthread **ut);
+int  throttle_get_passive_io_policy(struct uthread **ut);
 int  throttle_io_will_be_throttled(int lowpri_window_msecs, mount_t mp);
 void throttle_info_update_by_mount(mount_t mp);
 void unthrottle_thread(uthread_t);

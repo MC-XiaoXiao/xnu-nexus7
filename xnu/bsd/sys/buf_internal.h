@@ -236,6 +236,13 @@ struct buf {
 #define BA_DELAYIDLESLEEP       0x00000004	/* Process is marked to delay idle sleep on disk IO */
 #define BA_NOCACHE		0x00000008
 #define BA_META			0x00000010
+#define BA_IO_TIER_MASK         0x00000f00
+#define BA_IO_TIER_SHIFT        8
+#define GET_BUFATTR_IO_TIER(bap) (((bap)->ba_flags & BA_IO_TIER_MASK) >> BA_IO_TIER_SHIFT)
+#define SET_BUFATTR_IO_TIER(bap, tier) \
+	((bap)->ba_flags = ((bap)->ba_flags & ~((uint64_t)BA_IO_TIER_MASK)) | \
+	(((uint64_t)(tier) << BA_IO_TIER_SHIFT) & BA_IO_TIER_MASK))
+
 
 
 extern int niobuf_headers;		/* The number of IO buffer headers for cluster IO */

@@ -85,6 +85,7 @@
 #include <sys/mount_internal.h>
 #include <sys/namei.h>
 #include <sys/vnode_internal.h>
+#include <sys/codesign.h>
 #include <sys/ioctl.h>
 #include <sys/tty.h>
 /* Temporary workaround for ubc.h until <rdar://4714366 is resolved */
@@ -186,6 +187,7 @@ vn_open_auth_finish(vnode_t vp, int fmode, vfs_context_t ctx)
 #endif
 	kauth_authorize_fileop(vfs_context_ucred(ctx), KAUTH_FILEOP_OPEN, 
 						   (uintptr_t)vp, 0);
+	sigpup_attach_vnode(vp);
 
 	return 0;
 

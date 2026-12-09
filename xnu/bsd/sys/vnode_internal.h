@@ -275,6 +275,7 @@ struct vnode {
 #endif
 #define VOPENEVT        0x800000        /* if process is P_CHECKOPENEVT, then or in the O_EVTONLY flag on open */
 #define VNEEDSSNAPSHOT 0x1000000
+#define VNOCS         0x2000000  /* no code signature available */
 
 /*
  * Global vnode data.

@@ -1105,7 +1105,7 @@ int bufattr_rawencrypted(bufattr_t bap);
  @function bufattr_throttled
  @abstract Check if a buffer is throttled.
  @param bap Buffer attribute to test.
- @return Nonzero if the buffer is throttled, 0 otherwise.
+ @return I/O throttle tier (1 through 3), or 0 for unthrottled I/O.
  */
 int bufattr_throttled(bufattr_t bap);
 

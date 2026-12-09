@@ -109,6 +109,7 @@ struct cs_blob {
 	vm_offset_t	csb_mem_offset;
 	vm_address_t	csb_mem_kaddr;
 	unsigned char	csb_sha1[SHA1_RESULTLEN];
+	unsigned int	csb_sigpup;
 };
 
 /*
@@ -187,6 +188,7 @@ int UBCINFOEXISTS(vnode_t);
 /* code signing */
 struct cs_blob;
 int	ubc_cs_blob_add(vnode_t, cpu_type_t, off_t, vm_address_t, vm_size_t);
+int	ubc_cs_sigpup_add(vnode_t, vm_address_t, vm_size_t);
 struct cs_blob *ubc_get_cs_blobs(vnode_t);
 int	ubc_cs_getcdhash(vnode_t, off_t, unsigned char *);
 kern_return_t ubc_cs_blob_allocate(vm_offset_t *, vm_size_t *);

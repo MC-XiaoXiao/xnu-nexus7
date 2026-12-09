@@ -2961,8 +2961,9 @@ change_dir(struct nameidata *ndp, vfs_context_t ctx)
  *
  * XXX Need to implement uid, gid
  */
-int
-open1(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *vap, int32_t *retval)
+static int
+open1_guarded(vfs_context_t ctx, struct nameidata *ndp, int uflags,
+    struct vnode_attr *vap, uint64_t guard, uint32_t guardflags, int32_t *retval)
 {
 	proc_t p = vfs_context_proc(ctx);
 	uthread_t uu = get_bsdthread_info(vfs_context_thread(ctx));
@@ -2991,6 +2992,13 @@ open1(vfs_context_t ctx, struct nameidata *ndp, int uflags, struct vnode_attr *v
 		return (error);
 	}
 	fp = nfp;
+	fp->f_guard = guard;
+	fp->f_guardflags = guardflags;
+	if (guardflags) {
+		proc_fdlock(p);
+		*fdflags(p, indx) |= UF_EXCLOSE | UF_FORKCLOSE;
+		proc_fdunlock(p);
+	}
 	uu->uu_dupfd = -indx - 1;
 
 	if (!(p->p_flag & P_CONTROLT)) {
@@ -3151,6 +3159,38 @@ bad:
 
 	return (error);
 
+}
+
+int
+open1(vfs_context_t ctx, struct nameidata *ndp, int flags,
+    struct vnode_attr *vap, int32_t *retval)
+{
+	return open1_guarded(ctx, ndp, flags, vap, 0, 0, retval);
+}
+
+/* Backport of xnu-2422.1.72 guarded_open_np. Guard installation is
+ * atomic with publication; fdcopy supplies its unconditional CLOFORK. */
+int
+guarded_open_np(proc_t p, struct guarded_open_np_args *uap, int32_t *retval)
+{
+	uint64_t guard;
+	struct vnode_attr va;
+	struct nameidata nd;
+	vfs_context_t ctx = vfs_context_current();
+	int error, cmode;
+	if (!(uap->flags & O_CLOEXEC) || !(uap->guardflags & GFD_DUP) ||
+	    (uap->guardflags & ~15U))
+		return EINVAL;
+	if ((error = copyin(uap->guard, &guard, sizeof(guard))) != 0)
+		return error;
+	if (!guard)
+		return EINVAL;
+	VATTR_INIT(&va);
+	cmode = ((uap->mode & ~p->p_fd->fd_cmask) & ALLPERMS) & ~S_ISTXT;
+	VATTR_SET(&va, va_mode, cmode & ACCESSPERMS);
+	NDINIT(&nd, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_USERSPACE,
+	    uap->path, ctx);
+	return open1_guarded(ctx, &nd, uap->flags, &va, guard, uap->guardflags, retval);
 }
 
 /*
@@ -9556,4 +9596,30 @@ void munge_user32_stat64(struct stat64 *sbp, struct user32_stat64 *usbp)
 	usbp->st_lspare = sbp->st_lspare;
 	usbp->st_qspare[0] = sbp->st_qspare[0];
 	usbp->st_qspare[1] = sbp->st_qspare[1];
+}
+
+/* Copyright (c) 2013 Apple Inc. All rights reserved. */
+static int vnode_purge_callback(struct vnode *vp, __unused void *cargs)
+{
+	ubc_msync(vp, (off_t)0, ubc_getsize(vp), NULL /* off_t *resid_off */, UBC_PUSHALL | UBC_INVALIDATE);
+
+	return VNODE_RETURNED;
+}
+
+static int vfs_purge_callback(mount_t mp, __unused void * arg)
+{
+	vnode_iterate(mp, VNODE_WAIT | VNODE_ITERATE_ALL, vnode_purge_callback, NULL);
+
+	return VFS_RETURNED;
+}
+
+int
+vfs_purge(__unused struct proc *p, __unused struct vfs_purge_args *uap, __unused int32_t *retval)
+{
+	if (!kauth_cred_issuser(kauth_cred_get()))
+		return EPERM;
+
+	vfs_iterate(0/* flags */, vfs_purge_callback, NULL);
+
+	return 0;
 }

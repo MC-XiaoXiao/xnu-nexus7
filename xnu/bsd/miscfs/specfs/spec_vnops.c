@@ -157,19 +157,11 @@ struct vnodeopv_desc spec_vnodeop_opv_desc =
 static void set_blocksize(vnode_t, dev_t);
 
 
-#define THROTTLE_LEVEL_NONE	-1
-#define	THROTTLE_LEVEL_TIER0	 0
-
-#define THROTTLE_LEVEL_THROTTLED 1
-#define THROTTLE_LEVEL_TIER1	 1
-#define THROTTLE_LEVEL_TIER2	 2
-
-#define THROTTLE_LEVEL_START	 0
-#define THROTTLE_LEVEL_END	 2
 
 
 struct _throttle_io_info_t {
 	struct timeval	throttle_last_IO_timestamp[THROTTLE_LEVEL_END + 1];
+	struct timeval	throttle_window_start_timestamp[THROTTLE_LEVEL_END + 1];
 	struct timeval	throttle_last_write_timestamp;
 	struct timeval	throttle_start_IO_period_timestamp;
 
@@ -741,6 +733,7 @@ void throttle_init(void);
 #define LOWPRI_TIMER_PERIOD_MSECS 10
 
 
+int	lowpri_throttle_enabled = 1;
 int 	lowpri_throttle_window_msecs = LOWPRI_THROTTLE_WINDOW_MSECS;
 int 	lowpri_legacy_throttle_window_msecs = LOWPRI_LEGACY_THROTTLE_WINDOW_MSECS;
 int 	lowpri_io_period_msecs = LOWPRI_IO_PERIOD_MSECS;
@@ -779,6 +772,15 @@ static lck_grp_t        *throttle_mtx_grp;
 static lck_attr_t       *throttle_mtx_attr;
 static lck_grp_attr_t   *throttle_mtx_grp_attr;
 
+
+void
+sys_override_io_throttle(int flag)
+{
+	if (flag == THROTTLE_IO_ENABLE)
+		lowpri_throttle_enabled = 1;
+	if (flag == THROTTLE_IO_DISABLE)
+		lowpri_throttle_enabled = 0;
+}
 
 /*
  * throttled I/O helper function
@@ -881,7 +883,7 @@ throttle_timer_start(struct _throttle_io_info_t *info, boolean_t update_io_count
 	for (throttle_level = THROTTLE_LEVEL_START; throttle_level < THROTTLE_LEVEL_END; throttle_level++) {
 
 		microuptime(&elapsed);
-		timevalsub(&elapsed, &info->throttle_last_IO_timestamp[throttle_level]);
+		timevalsub(&elapsed, &info->throttle_window_start_timestamp[throttle_level]);
 		elapsed_msecs = (uint64_t)elapsed.tv_sec * (uint64_t)1000 + (elapsed.tv_usec / 1000);
 
 		if (elapsed_msecs < (uint64_t)THROTTLE_WINDOW) {
@@ -1201,44 +1203,32 @@ update_last_io_time(mount_t mp)
 int
 throttle_get_io_policy(uthread_t *ut)
 {
-	*ut = get_bsdthread_info(current_thread());
+	if (ut != NULL)
+		*ut = get_bsdthread_info(current_thread());
+	return proc_get_effective_thread_policy(current_thread(), TASK_POLICY_IO);
+}
 
-	return (proc_get_task_selfdiskacc());
+int
+throttle_get_passive_io_policy(uthread_t *ut)
+{
+	if (ut != NULL)
+		*ut = get_bsdthread_info(current_thread());
+	return proc_get_effective_thread_policy(current_thread(), TASK_POLICY_PASSIVE_IO);
 }
 
 
 
 static int
-throttle_get_thread_throttle_level(uthread_t ut, int policy)
-{	
-	int	thread_throttle_level = THROTTLE_LEVEL_NONE;
-
+throttle_get_thread_throttle_level(uthread_t ut, int io_tier)
+{
 	if (ut == NULL)
 		ut = get_bsdthread_info(current_thread());
-
-	if (policy == -1)
-		policy = proc_get_diskacc(ut->uu_thread);
-
-	switch (policy) {
-
-	case IOPOL_DEFAULT:
-	case IOPOL_NORMAL:
-		thread_throttle_level = THROTTLE_LEVEL_TIER0;
-	case IOPOL_PASSIVE:
-		if (ut->uu_throttle_bc == TRUE)
-			thread_throttle_level = THROTTLE_LEVEL_TIER2;
-		break;
-	case IOPOL_THROTTLE:
-		thread_throttle_level = THROTTLE_LEVEL_TIER2;
-		break;
-	case IOPOL_UTILITY:
-		thread_throttle_level = THROTTLE_LEVEL_TIER1;
-		break;
-	default:
-		printf("unknown I/O policy %d", policy);
-		break;
-	}
-	return (thread_throttle_level);
+	if (io_tier == THROTTLE_LEVEL_NONE)
+		io_tier = proc_get_effective_thread_policy(ut->uu_thread, TASK_POLICY_IO);
+	/* A BootCache miss is always at the lowest priority. */
+	if (ut->uu_throttle_bc)
+		return THROTTLE_LEVEL_TIER3;
+	return io_tier;
 }
 
 
@@ -1257,7 +1247,7 @@ throttle_io_will_be_throttled_internal(void * throttle_info)
 	for (throttle_level = THROTTLE_LEVEL_START; throttle_level < thread_throttle_level; throttle_level++) {
 
 		microuptime(&elapsed);
-		timevalsub(&elapsed, &info->throttle_last_IO_timestamp[throttle_level]);
+		timevalsub(&elapsed, &info->throttle_window_start_timestamp[throttle_level]);
 		elapsed_msecs = (uint64_t)elapsed.tv_sec * (uint64_t)1000 + (elapsed.tv_usec / 1000);
 
 		if (elapsed_msecs < (uint64_t)THROTTLE_WINDOW)
@@ -1441,6 +1431,8 @@ void throttle_info_reset_window(uthread_t ut)
 static
 void throttle_info_set_initial_window(uthread_t ut, struct _throttle_io_info_t *info, boolean_t BC_throttle)
 {
+	if (lowpri_throttle_enabled == 0)
+		return;
 	if (ut->uu_throttle_info == NULL) {
 
 		ut->uu_throttle_info = info;
@@ -1458,7 +1450,7 @@ void throttle_info_update_internal(struct _throttle_io_info_t *info, uthread_t u
 {
 	int	thread_throttle_level;
 
-	if (THROTTLE_WINDOW == 0)
+	if (lowpri_throttle_enabled == 0 || THROTTLE_WINDOW == 0)
 		return;
 
 	if (ut == NULL)
@@ -1466,11 +1458,12 @@ void throttle_info_update_internal(struct _throttle_io_info_t *info, uthread_t u
 
 	thread_throttle_level = throttle_get_thread_throttle_level(ut, policy);
 
-	if (thread_throttle_level == THROTTLE_LEVEL_TIER0 && ISSET(flags, B_PASSIVE))
-		thread_throttle_level = THROTTLE_LEVEL_NONE;
-
-	if (thread_throttle_level != THROTTLE_LEVEL_NONE)
+	if (thread_throttle_level != THROTTLE_LEVEL_NONE) {
 		microuptime(&info->throttle_last_IO_timestamp[thread_throttle_level]);
+		if (!ISSET(flags, B_PASSIVE))
+			info->throttle_window_start_timestamp[thread_throttle_level] =
+			    info->throttle_last_IO_timestamp[thread_throttle_level];
+	}
 
 	if (thread_throttle_level >= THROTTLE_LEVEL_THROTTLED) {
 		/*
@@ -1574,9 +1567,12 @@ int throttle_info_io_will_be_throttled(void * throttle_info, int policy)
         switch (policy) {
 
         case IOPOL_THROTTLE:
-                thread_throttle_level = THROTTLE_LEVEL_TIER2;
+                thread_throttle_level = THROTTLE_LEVEL_TIER3;
                 break;
         case IOPOL_UTILITY:
+                thread_throttle_level = THROTTLE_LEVEL_TIER2;
+                break;
+        case IOPOL_STANDARD:
                 thread_throttle_level = THROTTLE_LEVEL_TIER1;
                 break;
         default:
@@ -1586,7 +1582,7 @@ int throttle_info_io_will_be_throttled(void * throttle_info, int policy)
 	for (throttle_level = THROTTLE_LEVEL_START; throttle_level < thread_throttle_level; throttle_level++) {
 
 		microuptime(&elapsed);
-		timevalsub(&elapsed, &info->throttle_last_IO_timestamp[throttle_level]);
+		timevalsub(&elapsed, &info->throttle_window_start_timestamp[throttle_level]);
 		elapsed_msecs = (uint64_t)elapsed.tv_sec * (uint64_t)1000 + (elapsed.tv_usec / 1000);
 
 		if (elapsed_msecs < (uint64_t)THROTTLE_WINDOW)
@@ -1623,7 +1619,7 @@ spec_strategy(struct vnop_strategy_args *ap)
 {
 	buf_t	bp;
 	int	bflags;
-	int	policy;
+	int	io_tier, passive;
 	dev_t	bdev;
 	uthread_t ut;
 	mount_t mp;
@@ -1638,16 +1634,18 @@ spec_strategy(struct vnop_strategy_args *ap)
 	bdev = buf_device(bp);
 	mp = buf_vnode(bp)->v_mount;
 
-	policy = throttle_get_io_policy(&ut);
+	io_tier = throttle_get_io_policy(&ut);
+	passive = throttle_get_passive_io_policy(NULL);
 
 	if (bp->b_flags & B_META) 
 		bp->b_attr.ba_flags |= BA_META;
 
-	if (policy == IOPOL_THROTTLE || policy == IOPOL_UTILITY) {
+	SET_BUFATTR_IO_TIER(&bp->b_attr, io_tier);
+	if (io_tier >= THROTTLE_LEVEL_THROTTLED) {
 		bp->b_flags |= B_THROTTLED_IO;
 		bp->b_attr.ba_flags |= BA_THROTTLED_IO;
-		bp->b_flags &= ~B_PASSIVE;
-	} else if (policy == IOPOL_PASSIVE)
+	}
+	if (passive)
 		bp->b_flags |= B_PASSIVE;
 
 #if !CONFIG_EMBEDDED
@@ -1672,7 +1670,7 @@ spec_strategy(struct vnop_strategy_args *ap)
 
 		if (bflags & B_THROTTLED_IO)
 			code |= DKIO_THROTTLE;
-		else if (bflags & B_PASSIVE)
+		if (bflags & B_PASSIVE)
 			code |= DKIO_PASSIVE;
 
 		if (bp->b_attr.ba_flags & BA_NOCACHE)
@@ -1692,7 +1690,7 @@ spec_strategy(struct vnop_strategy_args *ap)
 	} else
 		throttle_info = &_throttle_io_info[LOWPRI_MAX_NUM_DEV - 1];
 
-	throttle_info_update_internal(throttle_info, ut, policy, bflags, isssd);
+	throttle_info_update_internal(throttle_info, ut, io_tier, bflags, isssd);
 
 	if ((bflags & B_READ) == 0) {
 		microuptime(&throttle_info->throttle_last_write_timestamp);

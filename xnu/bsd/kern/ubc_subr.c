@@ -76,6 +76,7 @@ extern kern_return_t memory_object_pages_resident(memory_object_control_t,
 extern kern_return_t	memory_object_signed(memory_object_control_t control,
 					     boolean_t is_signed);
 extern boolean_t	memory_object_is_slid(memory_object_control_t	control);
+extern boolean_t	memory_object_is_signed(memory_object_control_t control);
 
 extern void Debugger(const char *message);
 
@@ -364,6 +365,55 @@ hashes(
  * End of routines to navigate code signing data structures in the kernel.
  */
 
+int
+cs_blob_get(proc_t p, void **out_start, size_t *out_length)
+{
+	struct cs_blob *csblob;
+
+	*out_start = NULL;
+	*out_length = 0;
+
+	if (NULL == p->p_textvp)
+		return EINVAL;
+
+	if ((csblob = ubc_cs_blob_get(p->p_textvp, -1, p->p_textoff)) == NULL)
+		return 0;
+
+	*out_start = (void *)csblob->csb_mem_kaddr;
+	*out_length = csblob->csb_mem_size;
+
+	return 0;
+}
+
+/* Return the signing identifier from the process's validated CodeDirectory. */
+const char *
+cs_identity_get(proc_t p)
+{
+	struct cs_blob *csblob;
+	const CS_CodeDirectory *code_dir;
+	const char *identity;
+	uint32_t length, offset, i;
+
+	if (p->p_textvp == NULL ||
+	    (csblob = ubc_cs_blob_get(p->p_textvp, -1, p->p_textoff)) == NULL)
+		return NULL;
+	code_dir = findCodeDirectory((const CS_SuperBlob *)csblob->csb_mem_kaddr,
+	    (char *)csblob->csb_mem_kaddr,
+	    (char *)csblob->csb_mem_kaddr + csblob->csb_mem_size);
+	if (code_dir == NULL)
+		return NULL;
+	length = ntohl(code_dir->length);
+	offset = ntohl(code_dir->identOffset);
+	if (offset == 0 || offset >= length)
+		return NULL;
+	identity = (const char *)code_dir + offset;
+	for (i = 0; i < length - offset; i++) {
+		if (identity[i] == '\0')
+			return identity;
+	}
+	return NULL;
+}
+
 /*
  * ENTITLEMENTS
  * Routines to navigate entitlements in the kernel.
@@ -380,6 +430,7 @@ hashes(
  * entitlements blob if found; or will be set to NULL/zero
  * if there were no entitlements.
  */
+
 int
 cs_entitlements_blob_get(proc_t p, void **out_start, size_t *out_length)
 {
@@ -2422,6 +2473,100 @@ ubc_cs_blob_deallocate(
 }
 	
 int
+ubc_cs_sigpup_add(struct vnode *vp, vm_address_t address, vm_size_t size)
+{
+	struct ubc_info *uip;
+	struct cs_blob *blob;
+	const CS_CodeDirectory *cd;
+	memory_object_control_t control;
+	uint64_t code_limit, slots;
+	SHA1_CTX sha1ctxt;
+	int error;
+
+	control = ubc_getobject(vp, UBC_FLAGS_NONE);
+	if (control == MEMORY_OBJECT_CONTROL_NULL)
+		return EINVAL;
+	if (memory_object_is_signed(control))
+		return 0;
+	cd = findCodeDirectory((const CS_SuperBlob *)address,
+	    (char *)address, (char *)address + size);
+	if (cd == NULL || cd->hashType != 1 || cd->hashSize != SHA1_RESULTLEN ||
+	    cd->pageSize != PAGE_SHIFT)
+		return EINVAL;
+	blob = kalloc(sizeof(*blob));
+	if (blob == NULL)
+		return ENOMEM;
+	bzero(blob, sizeof(*blob));
+	blob->csb_cpu_type = CPU_TYPE_ANY;
+	blob->csb_mem_size = size;
+	blob->csb_mem_handle = IPC_PORT_NULL;
+	blob->csb_mem_kaddr = address;
+	blob->csb_sigpup = 1;
+	blob->csb_flags = ntohl(cd->flags) | CS_VALID;
+	code_limit = ntohl(cd->codeLimit);
+	blob->csb_end_offset = (code_limit + PAGE_MASK) & ~((uint64_t)PAGE_MASK);
+	if (ntohl(cd->version) >= supportsScatter && ntohl(cd->scatterOffset)) {
+		const struct Scatter *scatter = (const struct Scatter *)
+		    ((const char *)cd + ntohl(cd->scatterOffset));
+
+		if (!cs_valid_range(scatter, scatter + 1, (char *)cd,
+		    (char *)cd + ntohl(cd->length))) {
+			error = EINVAL;
+			goto out;
+		}
+		blob->csb_start_offset = (uint64_t)ntohl(scatter->base) * PAGE_SIZE;
+	} else {
+		slots = (uint64_t)ntohl(cd->nCodeSlots) * PAGE_SIZE;
+		if (slots > (uint64_t)blob->csb_end_offset) {
+			error = EINVAL;
+			goto out;
+		}
+		blob->csb_start_offset = blob->csb_end_offset - slots;
+	}
+	if (blob->csb_start_offset >= blob->csb_end_offset ||
+	    blob->csb_end_offset <= 0) {
+		error = EINVAL;
+		goto out;
+	}
+	SHA1Init(&sha1ctxt);
+	SHA1Update(&sha1ctxt, (const unsigned char *)cd, ntohl(cd->length));
+	SHA1Final(blob->csb_sha1, &sha1ctxt);
+
+	vnode_lock(vp);
+	if (!UBCINFOEXISTS(vp)) {
+		error = ENOENT;
+		goto unlock;
+	}
+	uip = vp->v_ubcinfo;
+	if (uip->cs_blobs != NULL) {
+		error = EEXIST;
+		goto unlock;
+	}
+	if (memory_object_signed(uip->ui_control, TRUE) != KERN_SUCCESS) {
+		error = ENOENT;
+		goto unlock;
+	}
+	/* The validated cache owns these bytes; publish only after signing succeeds. */
+	blob->csb_next = uip->cs_blobs;
+	uip->cs_blobs = blob;
+	OSAddAtomic(+1, &cs_blob_count);
+	if (cs_blob_count > cs_blob_count_peak)
+		cs_blob_count_peak = cs_blob_count;
+	OSAddAtomic((SInt32)blob->csb_mem_size, &cs_blob_size);
+	if ((SInt32)cs_blob_size > cs_blob_size_peak)
+		cs_blob_size_peak = (SInt32)cs_blob_size;
+	if ((UInt32)blob->csb_mem_size > cs_blob_size_max)
+		cs_blob_size_max = (UInt32)blob->csb_mem_size;
+	vnode_unlock(vp);
+	return 0;
+unlock:
+	vnode_unlock(vp);
+out:
+	kfree(blob, sizeof(*blob));
+	return error;
+}
+
+int
 ubc_cs_blob_add(
 	struct vnode	*vp,
 	cpu_type_t	cputype,
@@ -2479,6 +2624,7 @@ ubc_cs_blob_add(
 	blob->csb_mem_offset = 0;
 	blob->csb_mem_handle = blob_handle;
 	blob->csb_mem_kaddr = addr;
+	blob->csb_sigpup = 0;
 	
 	/*
 	 * Validate the blob's contents
@@ -2509,13 +2655,9 @@ ubc_cs_blob_add(
 		/* compute the blob's SHA1 hash */
 		sha1_base = (const unsigned char *) cd;
 		sha1_size = ntohl(cd->length);
-#ifdef _NOTYET
 		SHA1Init(&sha1ctxt);
 		SHA1Update(&sha1ctxt, sha1_base, sha1_size);
 		SHA1Final(blob->csb_sha1, &sha1ctxt);
-#else
-        bzero(blob->csb_sha1, 20);
-#endif
 	}
 
 	/*
@@ -2731,7 +2873,7 @@ ubc_cs_free(
 	     blob != NULL;
 	     blob = next_blob) {
 		next_blob = blob->csb_next;
-		if (blob->csb_mem_kaddr != 0) {
+		if (blob->csb_mem_kaddr != 0 && !blob->csb_sigpup) {
 			ubc_cs_blob_deallocate(blob->csb_mem_kaddr,
 					       blob->csb_mem_size);
 			blob->csb_mem_kaddr = 0;
@@ -2913,14 +3055,9 @@ cs_validate_page(
 			size = (size_t) (codeLimit & PAGE_MASK);
 		}
 		/* compute the actual page's SHA1 hash */
-#ifdef _NOTYET
 		SHA1Init(&sha1ctxt);
 		SHA1UpdateUsePhysicalAddress(&sha1ctxt, data, size);
 		SHA1Final(actual_hash, &sha1ctxt);
-#else
-        bzero(actual_hash, 20);
-        bzero(expected_hash, 20);
-#endif
         
         
 		asha1 = (const uint32_t *) actual_hash;

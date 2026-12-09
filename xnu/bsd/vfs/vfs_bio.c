@@ -462,6 +462,11 @@ bufattr_rawencrypted(bufattr_t bap) {
 
 int
 bufattr_throttled(bufattr_t bap) {
+	int io_tier = GET_BUFATTR_IO_TIER(bap);
+
+	if (io_tier != 0)
+		return io_tier;
+	/* Preserve buffers supplied with the legacy boolean attribute. */
 	if ( (bap->ba_flags & BA_THROTTLED_IO) )
 		return 1;
 	return 0;
@@ -2085,8 +2090,10 @@ bio_doread(vnode_t vp, daddr64_t blkno, int size, kauth_cred_t cred, int async, 
 		trace(TR_BREADMISS, pack(vp, size), blkno);
 
 		/* Pay for the read. */
-		if (p && p->p_stats) 
+		if (p && p->p_stats) {
 			OSIncrementAtomicLong(&p->p_stats->p_ru.ru_inblock);		/* XXX */
+			OSAddAtomic64(size, &p->p_stats->ri_diskiobytes.ri_bytesread);
+		}
 
 		if (async) {
 		        /*
@@ -2221,8 +2228,10 @@ buf_bwrite(buf_t bp)
 		if (wasdelayed)
 			buf_reassign(bp, vp);
 		else
-		if (p && p->p_stats) 
+		if (p && p->p_stats) {
 			OSIncrementAtomicLong(&p->p_stats->p_ru.ru_oublock);	/* XXX */
+			OSAddAtomic64(buf_count(bp), &p->p_stats->ri_diskiobytes.ri_byteswritten);
+		}
 	}
 	trace(TR_BUFWRITE, pack(vp, bp->b_bcount), bp->b_lblkno);
 
@@ -2246,8 +2255,10 @@ buf_bwrite(buf_t bp)
 		if (wasdelayed)
 			buf_reassign(bp, vp);
 		else
-		if (p && p->p_stats) 
+		if (p && p->p_stats) {
 			OSIncrementAtomicLong(&p->p_stats->p_ru.ru_oublock);	/* XXX */
+			OSAddAtomic64(buf_count(bp), &p->p_stats->ri_diskiobytes.ri_byteswritten);
+		}
 
 		/* Release the buffer. */
 		// XXXdbg - only if the unused bit is set
@@ -2302,8 +2313,10 @@ bdwrite_internal(buf_t bp, int return_error)
 	 */
 	if (!ISSET(bp->b_flags, B_DELWRI)) {
 		SET(bp->b_flags, B_DELWRI);
-		if (p && p->p_stats) 
+		if (p && p->p_stats) {
 			OSIncrementAtomicLong(&p->p_stats->p_ru.ru_oublock);	/* XXX */
+			OSAddAtomic64(buf_count(bp), &p->p_stats->ri_diskiobytes.ri_byteswritten);
+		}
 		OSAddAtomicLong(1, &nbdwrite);
 		buf_reassign(bp, vp);
 	}
@@ -3832,7 +3845,7 @@ buf_biodone(buf_t bp)
 
 		if (bp->b_flags & B_THROTTLED_IO)
 			code |= DKIO_THROTTLE;
-		else if (bp->b_flags & B_PASSIVE)
+		if (bp->b_flags & B_PASSIVE)
 			code |= DKIO_PASSIVE;
 
 		if (bp->b_attr.ba_flags & BA_NOCACHE)
@@ -3862,6 +3875,7 @@ buf_biodone(buf_t bp)
 #else
 	CLR(bp->b_attr.ba_flags, BA_THROTTLED_IO);
 #endif /* !CONFIG_EMBEDDED */
+	SET_BUFATTR_IO_TIER(&bp->b_attr, 0);
 	DTRACE_IO1(done, buf_t, bp);
 
 	if (!ISSET(bp->b_flags, B_READ) && !ISSET(bp->b_flags, B_RAW))
