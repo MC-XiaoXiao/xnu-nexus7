@@ -14,6 +14,7 @@
 #include <kern/clock.h>
 #include "../AppleHIDTouch/IOHIDEventService.h"
 #include "Nexus7TouchEvents.h"
+#include "Nexus7TouchService.h"
 #include "Tegra30TouchHardware.h"
 
 class Tegra30Touch : public IOHIDEventService {
@@ -23,10 +24,23 @@ class Tegra30Touch : public IOHIDEventService {
     IOTimerEventSource *timer;
     IOCommandGate *gate;
     NexusTouch::Frame previous;
-    bool running,prepared,recoveryPending,published,gpioTransport;
+    bool running,prepared,recoveryPending,published,gpioTransport,diagnosedFIFO;
     unsigned failures;
     uint64_t packets;
     unsigned rejected;
+    uint64_t transferFailures,transportLosses,recoveries,forcedReleases,panelReleases;
+    uint64_t maxReadTicks,lastRecoveryTicks;
+    uint64_t waitNotices,lastWaitTicks;
+#if TEGRA30_PROFILE
+    uint64_t timingFirstPoll,timingLastPoll,timingLastPollEnd,timingReadTicks,timingReadCalls;
+    uint64_t timingPollCalls,timingActiveEmpty,timingMaxActiveGap,timingGapThreshold;
+    uint64_t timingActiveCalls,timingActiveTicks,timingMaxActiveDuration;
+    struct PollGap {uint64_t began,ended,priorEnded;} timingGaps[32];
+    unsigned timingGapCount;
+#endif
+    struct ProtocolFault {uint64_t ticks;NexusTouch::BufferFault detail;} protocolFaults[16];
+    uint32_t protocolFaultCount;
+    void publishDiagnostics();
     void poll();
     void cleanup();
     static void tick(OSObject *object,IOTimerEventSource *) { static_cast<Tegra30Touch *>(object)->poll(); }
@@ -34,7 +48,9 @@ class Tegra30Touch : public IOHIDEventService {
 public:
     bool report(const NexusTouch::Frame &frame);
     bool receiveTouch(uint8_t *bytes,unsigned size) {
-        return gpioTransport?NexusTouch::receiveGPIO(*this,bytes,size):NexusTouch::transfer(*this,bytes,size,true);
+        bool ok=gpioTransport?NexusTouch::receiveGPIO(*this,bytes,size):NexusTouch::transfer(*this,bytes,size,true);
+        if(!ok)++transferFailures;
+        return ok;
     }
     virtual bool init(OSDictionary *dictionary=0);
     virtual bool start(IOService *provider);
@@ -48,7 +64,18 @@ OSDefineMetaClassAndStructors(Tegra30Touch,IOHIDEventService)
 bool Tegra30Touch::init(OSDictionary *dictionary) {
     if (!IOHIDEventService::init(dictionary)) return false;
     bzero(maps,sizeof(maps));bzero(banks,sizeof(banks));bzero(&previous,sizeof(previous));
-    timer=0;gate=0;running=prepared=recoveryPending=published=gpioTransport=false;failures=0;packets=rejected=0;return true;
+    timer=0;gate=0;running=prepared=recoveryPending=published=gpioTransport=diagnosedFIFO=false;failures=0;packets=rejected=0;
+    bzero(protocolFaults,sizeof(protocolFaults));protocolFaultCount=0;
+    waitNotices=lastWaitTicks=0;
+    transferFailures=transportLosses=recoveries=forcedReleases=panelReleases=maxReadTicks=lastRecoveryTicks=0;
+#if TEGRA30_PROFILE
+    timingFirstPoll=timingLastPoll=timingLastPollEnd=timingReadTicks=timingReadCalls=0;
+    timingPollCalls=timingActiveEmpty=timingMaxActiveGap=timingGapCount=0;
+    timingActiveCalls=timingActiveTicks=timingMaxActiveDuration=0;
+    bzero(timingGaps,sizeof(timingGaps));
+    (clock_interval_to_absolutetime_interval)(25,kMillisecondScale,&timingGapThreshold);
+#endif
+    return true;
 }
 bool Tegra30Touch::start(IOService *provider) {
     if (!IOHIDEventService::start(provider)) {IOLog("Tegra30Touch: HID service start failed\n");return false;}
@@ -70,19 +97,12 @@ bool Tegra30Touch::start(IOService *provider) {
     // supply concurrently with driver matching. Start the workloop now and
     // publish HID only after a real hello succeeds with the rail enabled.
     recoveryPending=true;
-    setProperty("PrimaryUsagePage",13,32);setProperty("PrimaryUsage",4,32);
+    if (!NexusTouch::publishDigitizerUsage(*this)) { cleanup();return false; }
     setProperty("Built-In",true);setProperty("DisplayIntegrated",true);
     setProperty("Transport","I2C");setProperty("Product","Nexus 7 ELAN KTF3K Touchscreen");
+    setProperty("TouchI2CTransport","packet FIFO");
     setProperty("Manufacturer","ELAN");setProperty("VendorID",0x04f3,32);setProperty("ProductID",0x3624,32);
     setProperty("ReportInterval",8000,32);setProperty("QueueSize",4096,32);
-    OSDictionary *pair=OSDictionary::withCapacity(2);OSArray *pairs=OSArray::withCapacity(1);
-    OSNumber *page=OSNumber::withNumber(13,32),*usage=OSNumber::withNumber(4,32);
-    if (!pair || !pairs || !page || !usage) {
-        if (pair) pair->release();if (pairs) pairs->release();if (page) page->release();if (usage) usage->release();
-        cleanup();return false;
-    }
-    pair->setObject("DeviceUsagePage",page);pair->setObject("DeviceUsage",usage);pairs->setObject(pair);
-    setProperty("DeviceUsagePairs",pairs);page->release();usage->release();pair->release();pairs->release();
     gate=IOCommandGate::commandGate(this);timer=IOTimerEventSource::timerEventSource(this,tick);
     if (!gate || !timer || getWorkLoop()->addEventSource(gate)!=kIOReturnSuccess ||
         getWorkLoop()->addEventSource(timer)!=kIOReturnSuccess) { cleanup();return false; }
@@ -94,22 +114,77 @@ bool Tegra30Touch::report(const NexusTouch::Frame &frame) {
     AbsoluteTime time;clock_get_uptime(&time);
     IOHIDEvent *event=NexusTouch::event(previous,frame,time,getRegistryEntryID());
     if (!event) return false;
+    if(previous.active && !frame.active)++panelReleases;
     dispatchEvent(event);event->release();previous=frame;++packets;return true;
+}
+void Tegra30Touch::publishDiagnostics() {
+    setProperty("TouchPackets",packets,64);setProperty("TouchRejectedPackets",rejected,32);
+    setProperty("TouchTransferFailures",transferFailures,64);setProperty("TouchTransportLosses",transportLosses,64);
+    setProperty("TouchRecoveries",recoveries,64);setProperty("TouchForcedReleases",forcedReleases,64);
+    setProperty("TouchReleaseEvents",panelReleases,64);setProperty("TouchMaxReadTicks",maxReadTicks,64);
+    setProperty("TouchLastRecoveryTicks",lastRecoveryTicks,64);
+    setProperty("TouchWaitNotices",waitNotices,64);setProperty("TouchLastWaitTicks",lastWaitTicks,64);
+#if TEGRA30_PROFILE
+    setProperty("TouchTimingFirstPoll",timingFirstPoll,64);setProperty("TouchTimingLastPoll",timingLastPoll,64);
+    setProperty("TouchTimingPollCalls",timingPollCalls,64);setProperty("TouchTimingReadCalls",timingReadCalls,64);
+    setProperty("TouchTimingReadTicks",timingReadTicks,64);setProperty("TouchTimingActiveEmptyPolls",timingActiveEmpty,64);
+    setProperty("TouchTimingMaxActiveGap",timingMaxActiveGap,64);setProperty("TouchTimingGapCount",timingGapCount,32);
+    setProperty("TouchTimingActiveCalls",timingActiveCalls,64);setProperty("TouchTimingActiveTicks",timingActiveTicks,64);
+    setProperty("TouchTimingMaxActiveDuration",timingMaxActiveDuration,64);
+    // Export only bounded callback gaps after work, never print from the poll.
+    // These are scheduling observations, not chip scan timestamps.
+    char text[1800];unsigned used=0,first=timingGapCount>32?timingGapCount-32:0;
+    for(unsigned n=first;n<timingGapCount;++n) {
+        const PollGap &gap=timingGaps[n&31U];
+        const int written=snprintf(text+used,sizeof(text)-used,"%llx:%llx:%llx ",gap.began,gap.ended,gap.priorEnded);
+        if(written<0 || (unsigned)written>=sizeof(text)-used)break;
+        used+=(unsigned)written;
+    }
+    text[used]=0;setProperty("TouchTimingActiveGapsHex",text);
+#endif
 }
 void Tegra30Touch::poll() {
     if (!running) return;
+#if TEGRA30_PROFILE
+    const uint64_t timingNow=mach_absolute_time();
+    const bool timingHadContact=previous.active!=0;
+    ++timingPollCalls;if(!timingFirstPoll)timingFirstPoll=timingNow;
+    if(timingLastPoll && previous.active) {
+        const uint64_t gap=timingNow-timingLastPoll;
+        if(gap>timingMaxActiveGap)timingMaxActiveGap=gap;
+        if(gap>timingGapThreshold) {
+            PollGap &record=timingGaps[timingGapCount++&31U];record.began=timingLastPoll;record.ended=timingNow;
+            record.priorEnded=timingLastPollEnd>=timingLastPoll?timingLastPollEnd:0;
+        }
+    }
+    timingLastPoll=timingNow;
+#endif
     if (!NexusTouch::supplyPowered(*this)) {
+        if(previous.active)++forcedReleases;
         NexusTouch::Frame released={};report(released);recoveryPending=true;
         setProperty("TouchHardwareReady",false);timer->setTimeoutMS(250);return;
     }
     if (recoveryPending) {
         NexusTouch::resetBus(*this);
-        if (!NexusTouch::handshake(*this,gpioTransport)) {
+        NexusTouch::TransferObservation attempt={};
+        if (!NexusTouch::handshake(*this,gpioTransport,&attempt)) {
+            if(!gpioTransport && !diagnosedFIFO) {
+                diagnosedFIFO=true;
+                setProperty("TouchFIFOHelloStage",attempt.stage,32);
+                setProperty("TouchFIFOHelloStatus",attempt.status,32);
+                setProperty("TouchFIFOHelloBytes",attempt.received,32);
+                setProperty("TouchFIFOHelloWord",attempt.firstWord,32);
+                setProperty("TouchPLLPOutput34",read(NexusTouch::CAR,0xa8),32);
+                IOLog("Tegra30Touch: FIFO hello failed stage=%u status=%x fifo=%x packet=%x bytes=%u word=%x pllout34=%x pads=%x,%x\n",
+                    attempt.stage,attempt.status,attempt.fifo,attempt.packet,attempt.received,attempt.firstWord,
+                    read(NexusTouch::CAR,0xa8),read(NexusTouch::Pinmux,148*4),read(NexusTouch::Pinmux,149*4));
+            }
             if(gpioTransport || !NexusTouch::handshake(*this,true)) {timer->setTimeoutMS(250);return;}
             gpioTransport=true;
             setProperty("TouchI2CTransport","open-drain GPIO");
+            setProperty("TouchGPIOHalfPeriodUS",NexusTouch::gpioHalfPeriodUS(),32);
         }
-        recoveryPending=false;failures=0;
+        recoveryPending=false;failures=0;++recoveries;lastRecoveryTicks=mach_absolute_time();publishDiagnostics();
         setProperty("TouchHardwareReady",true);
         if(!published) {
             published=true;registerService();
@@ -117,16 +192,56 @@ void Tegra30Touch::poll() {
         }
     }
     if (NexusTouch::ready(*this)) {
-        NexusTouch::BufferResult result=NexusTouch::consume(*this,*this,rejected);
+        const uint64_t started=mach_absolute_time(),before=packets;
+        const unsigned beforeRejected=rejected;
+        NexusTouch::BufferFault fault;
+        NexusTouch::BufferResult result=NexusTouch::consume(*this,*this,rejected,&fault);
+        const uint64_t elapsed=mach_absolute_time()-started;
+#if TEGRA30_PROFILE
+        ++timingReadCalls;timingReadTicks+=elapsed;
+#endif
+        if(elapsed>maxReadTicks)maxReadTicks=elapsed;
+        if(result==NexusTouch::BufferWait){++waitNotices;lastWaitTicks=started;}
+        else if(result!=NexusTouch::BufferGood) {
+            ProtocolFault &record=protocolFaults[protocolFaultCount++&15U];record.ticks=started;record.detail=fault;
+            setProperty("TouchProtocolFaults",protocolFaults,sizeof(protocolFaults));
+            setProperty("TouchProtocolFaultCount",protocolFaultCount,32);
+            // CFShow abbreviates long OSData. Keep the latest raw packet in
+            // a bounded string as well, so native logs retain every byte.
+            static const char digits[]="0123456789abcdef";char hex[111];
+            for(unsigned i=0;i<55;++i){hex[i*2]=digits[fault.bytes[i]>>4];hex[i*2+1]=digits[fault.bytes[i]&15];}
+            hex[110]=0;setProperty("TouchProtocolLastPacketHex",hex);
+            setProperty("TouchProtocolLastHeader",fault.header,32);
+            setProperty("TouchProtocolLastStage",fault.stage,32);
+            setProperty("TouchProtocolLastTicks",started,64);
+        }
         if (result==NexusTouch::BufferLost) {
+            ++transportLosses;if(previous.active)++forcedReleases;
             recoveryPending=true;NexusTouch::Frame released={};report(released);
         } else if (result==NexusTouch::BufferInvalid) ++failures;
         else failures=0;
-    } else if (failures) ++failures;
+        if(result!=NexusTouch::BufferGood || rejected!=beforeRejected ||
+           ((before^packets)&~63ULL))publishDiagnostics();
+    } else {
+#if TEGRA30_PROFILE
+        if(previous.active)++timingActiveEmpty;
+#endif
+        if(failures)++failures;
+    }
     if (failures>=3) {
+        if(previous.active)++forcedReleases;
         NexusTouch::Frame released={};if (report(released)) failures=0;
+        publishDiagnostics();
     }
     if (running) timer->setTimeoutMS(8);
+#if TEGRA30_PROFILE
+    timingLastPollEnd=mach_absolute_time();
+    if(timingHadContact) {
+        const uint64_t duration=timingLastPollEnd-timingNow;
+        ++timingActiveCalls;timingActiveTicks+=duration;
+        if(duration>timingMaxActiveDuration)timingMaxActiveDuration=duration;
+    }
+#endif
 }
 IOReturn Tegra30Touch::shutdown(OSObject *object,void *,void *,void *,void *) {
     Tegra30Touch *self=static_cast<Tegra30Touch *>(object);

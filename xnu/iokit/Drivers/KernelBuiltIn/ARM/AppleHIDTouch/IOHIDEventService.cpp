@@ -59,7 +59,7 @@ void IOHIDEventService::free() {
 }
 IOReturn IOHIDEventService::newUserClient(task_t task,void *security,UInt32 type,
                                         OSDictionary *,IOUserClient **handler) {
-    if (!handler || type!=0) return kIOReturnBadArgument;
+    if (!handler || type>1) return kIOReturnBadArgument;
     *handler=0;
     IOHIDEventServiceUserClient *client=new IOHIDEventServiceUserClient;
     if (!client) return kIOReturnNoMemory;

@@ -48,7 +48,7 @@ IOHIDEventServiceQueue *IOHIDEventServiceQueue::withCapacity(UInt32 size)
 
 Boolean IOHIDEventServiceQueue::initWithCapacity(UInt32 size)
 {
-    if (size<128 || size>4096) return false;
+    if (size<128 || size>65536) return false;
     _capacity=size;_state=false;_descriptor=0;
     return super::initWithCapacity(size);
 }

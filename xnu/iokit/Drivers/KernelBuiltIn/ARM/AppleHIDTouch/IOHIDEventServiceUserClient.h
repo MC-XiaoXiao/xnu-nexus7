@@ -51,6 +51,8 @@ private:
     IOOptionBits                _options;
     task_t                      _client;
     bool                        _closed;
+    bool                        _observer;
+    UInt64                      _queueEvents, _queueDrops;
 
     void eventServiceCallback(  IOHIDEventService *             sender,
                                 void *                          context,

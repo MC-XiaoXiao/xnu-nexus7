@@ -25,6 +25,7 @@
 #include "IOHIDEventData.h"
 #include "IOHIDEvent.h"
 #include "IOHIDPrivateKeys.h"
+#include <mach/mach_time.h>
 
 
 #define kQueueSizeMin   0
@@ -163,6 +164,7 @@ IOReturn IOHIDEventServiceUserClient::externalMethod(
                             void *                      reference)
 {
     if (selector >= kIOHIDEventServiceUserClientNumCommands) return kIOReturnUnsupported;
+    if (_observer && selector==kIOHIDEventServiceUserClientSetElementValue) return kIOReturnUnsupported;
     if (selector < (uint32_t) kIOHIDEventServiceUserClientNumCommands)
     {
         dispatch = (IOExternalMethodDispatch *) &sMethods[selector];
@@ -179,10 +181,12 @@ IOReturn IOHIDEventServiceUserClient::externalMethod(
 //==============================================================================
 bool IOHIDEventServiceUserClient::initWithTask(task_t owningTask, void * security_id, UInt32 type)
 {
-    if (!super::init())
+    if (type>1 || !super::init())
         return false;
 
     _closed=false;
+    _observer = type==1;
+    _queueEvents = _queueDrops = 0;
     _client = owningTask;
 
     task_reference (_client);
@@ -213,12 +217,20 @@ bool IOHIDEventServiceUserClient::start( IOService * provider )
     }
     OSSafeReleaseNULL(object);
 
+    // Type 1 is a read-only diagnostic observer. Its private bounded queue
+    // tolerates sampling delays without increasing the UI client's backlog.
+    if (_observer) queueSize=65536;
+
     if ( queueSize ) {
         _queue = IOHIDEventServiceQueue::withCapacity(queueSize);
     }
 
     if ( !_queue )
         return false;
+
+    setProperty("HIDQueueEvents", _queueEvents, 64);
+    setProperty("HIDQueueDrops", _queueDrops, 64);
+    setProperty("HIDQueueCapacity", queueSize, 32);
 
     return true;
 }
@@ -275,6 +287,8 @@ IOReturn IOHIDEventServiceUserClient::close()
 {
     if (_queue) _queue->setState(false);
     if (_owner) _owner->close(this, _options);
+    setProperty("HIDQueueEvents", _queueEvents, 64);
+    setProperty("HIDQueueDrops", _queueDrops, 64);
 
     return kIOReturnSuccess;
 }
@@ -396,6 +410,7 @@ void IOHIDEventServiceUserClient::free()
 //==============================================================================
 IOReturn IOHIDEventServiceUserClient::setProperties( OSObject * properties )
 {
+    if (_observer) return kIOReturnUnsupported;
     return _owner->setProperties(properties);
 }
 
@@ -412,5 +427,16 @@ void IOHIDEventServiceUserClient::eventServiceCallback(
         return;
 
     //enqueue the event
-    _queue->enqueueEvent(event);
+    // Keep counters per client: the UI and a diagnostic observer consume
+    // separate queues, so a slow observer must not be mistaken for UI loss.
+    ++_queueEvents;
+    const bool dropped = !_queue->enqueueEvent(event);
+    if (dropped) {
+        ++_queueDrops;
+        setProperty("HIDQueueLastDropTicks", mach_absolute_time(), 64);
+    }
+    if (dropped || !(_queueEvents & 63)) {
+        setProperty("HIDQueueEvents", _queueEvents, 64);
+        setProperty("HIDQueueDrops", _queueDrops, 64);
+    }
 }
