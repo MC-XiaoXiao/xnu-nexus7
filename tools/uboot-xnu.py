@@ -23,6 +23,17 @@ import zlib
 ROOT=Path(__file__).resolve().parents[1]
 PROMPT=re.compile(rb'(?:^|[\r\n])(?:=>|Tegra30 \(Grouper\) #) ?$')
 
+def set_boot_arguments(console, command):
+    if not re.fullmatch(r'[A-Za-z0-9 /.,=_:+-]{0,255}',command):
+        raise RuntimeError('unsafe bundle bootargs')
+    # Short CLI lines avoid RX loss while U-Boot echoes the serial input.
+    # Preserve the split space, including multiple/trailing spaces.
+    split=command.rfind(' ',0,121)
+    if split<0: split=min(len(command),120)
+    console.checked(f"setenv xnu_args_a '{command[:split]}'")
+    console.checked(f"setenv xnu_args_b '{command[split:]}'")
+    console.checked('setenv xnu_args "${xnu_args_a}${xnu_args_b}"')
+
 def occupied(port):
     target=os.stat(port).st_rdev
     for process in Path('/proc').iterdir():
@@ -83,7 +94,13 @@ class Console:
         # Ctrl-C only affects U-Boot; keyed autoboot may need a configured key.
         # It cannot recover a hung kernel. Never toggle modem lines.
         self.write(b'\x03' if interrupt else b'\r')
-        return self.wait_prompt()
+        try:
+            return self.wait_prompt(10)
+        except TimeoutError:
+            # Leaving gadget mode can omit the newline before the prompt.
+            # Request a fresh CLI line; never reset the board to synchronize.
+            self.write(b'\x03\r' if interrupt else b'\r')
+            return self.wait_prompt(20)
     def command(self,text,timeout=30):
         self.line(text)
         return self.wait_prompt(timeout)
@@ -139,37 +156,88 @@ def watchdog_stop(c):
 def watchdog_start(c,seconds):
     """Tegra30 WDT0 + TIMER5: reset after four expirations, IRQ-independent.
 
-    TIMER5 ticks every 250 ms, so CFG's period field is the timeout in seconds.
+    TIMER5 ticks every 250 ms for short deadlines and every second for longer
+    ones. The eight-bit period field counts four expirations before reset.
     See Linux drivers/watchdog/tegra_wdt.c. TIMER1 belongs to XNU and is untouched.
     """
-    if not 1<=seconds<=255: raise ValueError('watchdog seconds must be 1..255')
+    if not 1<=seconds<=1020: raise ValueError('watchdog seconds must be 1..1020')
+    period=seconds if seconds<=255 else (seconds+3)//4
+    tick=250000 if seconds<=255 else 1000000
     watchdog_stop(c)
-    for address,value in [(0x60005064,0x40000000),(0x60005060,0xc003d090),
-                          (0x60005100,0x8005+(seconds<<4)),(0x60005108,1)]:
+    for address,value in [(0x60005064,0x40000000),(0x60005060,0xc0000000|tick),
+                          (0x60005100,0x8005+(period<<4)),(0x60005108,1)]:
         c.checked(f'mw.l {address:x} {value:x} 1')
 
-def wait_reboot(c,seconds):
+def wait_reboot(c,seconds,console_test=False,console_commands=None):
     """Wait for a fresh boot banner and CLI, retaining the complete serial log."""
-    end=time.monotonic()+seconds; data=b''
+    end=time.monotonic()+seconds if seconds is not None else float('inf'); data=b''; console_phase=0; input_ok=False; tools_ok=False; roundtrip_ok=False; queued_count=0; queued_pending=None
     while time.monotonic()<end:
         chunk=c.read(min(0.2,max(0,end-time.monotonic())))
         if chunk:
             sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()
             data=(data+chunk)[-262144:]
+        normalized=data.replace(b'\r',b'')
+        if console_test:
+            input_ok |= b'\n[nexus7-debug] SERIAL_INPUT_OK\n' in normalized
+            tools_ok |= b'\n[nexus7-debug] TOOLS_PASS\n' in normalized
+            roundtrip_ok |= b'\n[nexus7-debug] SERIAL_ROUNDTRIP_OK\n' in normalized
+            if console_phase==0 and b'nexus7# ' in data:
+                c.line("printf '\\n[nexus7-debug] SERIAL_INPUT_OK\\n'; /bin/bash /usr/libexec/nexus7-debug-check")
+                console_phase=1
+            elif console_phase==1 and tools_ok:
+                c.line("printf '\\n[nexus7-debug] SERIAL_ROUNDTRIP_OK\\n'")
+                console_phase=2
+        if console_commands and b'nexus7# ' in data and (not console_test or console_phase>=1):
+            commands=json.loads(console_commands.read_text())
+            if not isinstance(commands,list) or any(not isinstance(x,str) or '\n' in x or '\r' in x or len(x)>2048 for x in commands):
+                raise RuntimeError('console command queue must contain single-line strings of at most 2048 characters')
+            if queued_pending and queued_pending in normalized:queued_pending=None
+            if queued_pending is None and queued_count<len(commands):
+                marker='[nexus7-console] COMMAND_DONE id='+str(queued_count)
+                c.line(commands[queued_count]+"; printf '\\n"+marker+" status=%s\\n' \"$?\"")
+                queued_pending=('\n'+marker).encode();queued_count+=1
         if b'U-Boot ' in data and PROMPT.search(data):
             watchdog_stop(c)
             return {'watchdog_reset':b'Reset cause: WATCHDOG' in data,
                     'shim_started':b'XNU standalone shim' in data,
                     'kernel_jump':b'shim: jumping to XNU' in data,
-                    'shim_error':b'shim: ERROR:' in data}
-    raise TimeoutError('No U-Boot recovery prompt after watchdog deadline; see serial log')
+                    'shim_error':b'shim: ERROR:' in data,
+                    'console_test':console_test,'serial_input':input_ok,
+                    'native_tools':tools_ok,'serial_roundtrip':roundtrip_ok}
+    raise TimeoutError('No U-Boot recovery prompt within host observation bound; see serial log')
 
 def fastboot_devices(output):
     """Accept both platform-tools and android-tools device-list labels."""
     return re.findall(r'^([A-Za-z0-9_-]+)\s+(?:Android Fastboot|fastboot)\s*$',output,re.M)
 
-def wait_fastboot_device(executable,timeout=30):
-    """Allow host USB enumeration retries without starting an unbounded wait."""
+def target_serial():
+    """Project-specific target; never inherit another project's ANDROID_SERIAL."""
+    serial=os.environ.get('NEXUS7_SERIAL','015d483b881bee16')
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',serial):
+        raise ValueError('NEXUS7_SERIAL must be a nonempty USB serial number')
+    return serial
+
+def ums_disks(block_class=Path('/sys/class/block')):
+    """Return only U-Boot disks whose USB parent has this project's serial."""
+    expected=target_serial()
+    matches=[]
+    for disk in block_class.iterdir():
+        try:
+            if (not re.fullmatch('sd[a-z]+',disk.name) or
+                (disk/'device/model').read_text().strip()!='UMS disk 0'):
+                continue
+            usb=next((p for p in disk.resolve().parents
+                      if (p/'idVendor').is_file() and (p/'serial').is_file()),None)
+            if usb and (usb/'serial').read_text().strip()==expected:matches.append(disk)
+        except OSError:
+            continue # USB can disconnect while sysfs is being enumerated
+    return matches
+
+def wait_fastboot_device(executable,timeout=30,serial=None):
+    """Wait only for the selected Nexus7, allowing unrelated fastboot devices."""
+    expected=target_serial() if serial is None else serial
+    if not re.fullmatch(r'[A-Za-z0-9_-]{1,64}',expected):
+        raise ValueError('Invalid Nexus7 fastboot serial number')
     deadline=time.monotonic()+timeout
     detail='no USB device listed'
     while time.monotonic()<deadline:
@@ -180,10 +248,11 @@ def wait_fastboot_device(executable,timeout=30):
             detail='host USB enumeration timed out'
             continue
         devices=fastboot_devices(found.stdout)
-        if len(devices)>1:
-            raise RuntimeError(f'fastboot needs exactly one accessible device; found {len(devices)}')
-        if len(devices)==1: return devices[0]
-        detail=(found.stdout+'\n'+found.stderr).strip() or 'no USB device listed'
+        if devices.count(expected)>1:
+            raise RuntimeError(f'fastboot serial {expected} is ambiguous')
+        if found.returncode==0 and expected in devices:return expected
+        detail=f'target {expected} absent; other devices: '+(', '.join(devices) or 'none')
+        if found.stderr.strip():detail+='; '+found.stderr.strip()
         time.sleep(0.2)
     raise RuntimeError(f'fastboot enumeration failed after {timeout}s: {detail}')
 
@@ -191,6 +260,14 @@ def upload_fastboot(c,path,address):
     """Download to RAM only, then return to the CLI; never flash a partition."""
     executable=shutil.which('fastboot')
     if not executable: raise RuntimeError('host fastboot not installed')
+    expected=target_serial()
+    full_speed=os.environ.get('NEXUS7_UBOOT_FORCE_FULL_SPEED')
+    if full_speed is not None:
+        if full_speed not in ('0','1'):
+            raise ValueError('NEXUS7_UBOOT_FORCE_FULL_SPEED must be 0 or 1')
+        # The diagnostic U-Boot supports a volatile USB speed override.
+        # Both settings still transfer the file over USB, never UART.
+        c.checked('setenv usb_force_full_speed '+full_speed)
     # Tegra's EHCI controller is shared by host and gadget mode. A complete
     # host start/stop cycle recovers gadget enumeration after watchdog resets.
     # This tool targets Nexus7; none of these commands change persistent state.
@@ -201,8 +278,8 @@ def upload_fastboot(c,path,address):
     c.line(f'fastboot -l {address:x} -s 2000000 usb 0')
     active=True
     try:
-        device=wait_fastboot_device(executable)
-        print(f'Uploading {Path(path).name} through fastboot to RAM only',flush=True)
+        device=wait_fastboot_device(executable,serial=expected)
+        print(f'Uploading {Path(path).name} through fastboot to RAM only (serial={device}, full-speed override={full_speed})',flush=True)
         for command in [('stage',str(path)),('continue',)]:
             try:
                 result=subprocess.run([executable,'-s',device,*command],
@@ -211,7 +288,13 @@ def upload_fastboot(c,path,address):
                 raise RuntimeError(f'fastboot {command[0]} timed out') from error
             if result.returncode:
                 raise RuntimeError(f'fastboot {command[0]} failed: {result.stderr.strip()}')
-        c.wait_prompt(15); active=False
+        try:
+            c.wait_prompt(15)
+        except TimeoutError:
+            # USB transitions can corrupt the UART's final prompt. Once
+            # stage/continue succeeded, resynchronize and still require CRC.
+            c.write(b'\x03'); c.wait_prompt(15)
+        active=False
         data=Path(path).read_bytes()
         c.checked(f'crc32 -v {address:x} {len(data):x} {zlib.crc32(data):08x}')
     finally:
@@ -278,8 +361,8 @@ def install_autoboot(c,device,partition):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('action',choices=['inspect','watchdog-test','debug','ram-boot','deploy','boot','install-autoboot','restore'])
-    p.add_argument('--port',default='/dev/serial/by-id/usb-1a86_USB_Serial-if00-port0')
+    p.add_argument('action',choices=['inspect','inspect-memory','watchdog-test','debug','ram-boot','deploy','boot','install-autoboot','restore'])
+    p.add_argument('--port',default=os.environ.get('NEXUS7_PORT','/dev/serial/by-id/usb-FTDI_FT232R_USB_UART_A5069RR4-if00-port0'))
     p.add_argument('--bundle',type=Path,default=ROOT/'build/uboot-xnu')
     p.add_argument('--device',type=int,default=0)
     p.add_argument('--partition',type=int,default=1)
@@ -288,16 +371,21 @@ def main():
     p.add_argument('--autoboot',action='store_true',help='after deploy, save persistent automatic startup')
     p.add_argument('--run',action='store_true',help='after deploy/install, boot immediately')
     p.add_argument('--monitor',type=float,default=30)
+    p.add_argument('--memory-mib',type=int,choices=(64,128,256,512,768,1024),help='RAM supplied to XNU; otherwise use the bundle manifest')
     p.add_argument('--log',type=Path,default=ROOT/'build/serial-xnu.log')
-    p.add_argument('--watchdog-seconds',type=int,default=30,help='absolute run deadline, 1..255 seconds; no kernel feeding')
+    p.add_argument('--watchdog-seconds',type=int,default=30,help='boot watchdog before kernel takeover, 1..1020 seconds; not a healthy-kernel runtime limit')
+    p.add_argument('--recovery-timeout',type=float,help='host observation bound for automated fault tests; default waits while the kernel is healthy')
     p.add_argument('--attempts',type=int,default=1,help='bounded debug runs, 1..10; reuses RAM only after CRC verification')
     p.add_argument('--transport',choices=['auto','serial','fastboot'],default='fastboot',
                    help='kernel RAM upload: fastboot stage/continue or XMODEM; never flash')
     p.add_argument('--force-upload',action='store_true',help='upload kernel even if its RAM CRC already matches')
+    p.add_argument('--console-test',action='store_true',help='on bash prompt, verify UART input and native debug tools')
+    p.add_argument('--console-commands',type=Path,help='live JSON queue of commands sent through this same serial console')
     a=p.parse_args()
     if a.device<0 or not 1<=a.partition<=128: p.error('invalid MMC device/partition')
     if a.autoboot and a.action!='deploy': p.error('--autoboot is for deploy')
-    if not 1<=a.watchdog_seconds<=255: p.error('--watchdog-seconds must be 1..255')
+    if not 1<=a.watchdog_seconds<=1020: p.error('--watchdog-seconds must be 1..1020')
+    if a.recovery_timeout is not None and a.recovery_timeout<=0: p.error('--recovery-timeout must be positive')
     if not 1<=a.attempts<=10: p.error('--attempts must be 1..10')
     a.log.parent.mkdir(parents=True,exist_ok=True)
     with a.log.open('ab') as log:
@@ -312,7 +400,7 @@ def main():
                 c.upload(probe,0x89000000)
                 watchdog_start(c,a.watchdog_seconds)
                 start=time.monotonic(); c.line('go 89000000')
-                result=wait_reboot(c,a.watchdog_seconds+30)
+                result=wait_reboot(c,a.watchdog_seconds+30,a.console_test,a.console_commands)
                 result['elapsed_seconds']=round(time.monotonic()-start,3)
                 (ROOT/'build/watchdog-test.json').write_text(json.dumps(result,indent=2)+'\n')
                 if not result['watchdog_reset']: raise RuntimeError('Reset occurred but cause was not WATCHDOG')
@@ -321,6 +409,10 @@ def main():
                 for cmd in ['version','bdinfo','printenv bootcmd bootdelay boot_targets scriptaddr',
                             'mmc list',f'part list mmc {a.device}', 'help loadx','help fatwrite','help ext4write']:
                     print(c.command(cmd).decode(errors='replace'))
+                return
+            if a.action=='inspect-memory':
+                for cmd in ('version','bdinfo','md.l 7000f050 1','md.l 7000f070 2','md.l 7000f648 3'):
+                    print(c.command(cmd).decode(errors='replace'),flush=True)
                 return
             if a.action in ('deploy','ram-boot','debug'):
                 manifest=json.loads((a.bundle/'manifest.json').read_text())
@@ -335,15 +427,19 @@ def main():
                         raise RuntimeError('unsafe bundle bootargs')
                     results=[]
                     for attempt in range(a.attempts if a.action=='debug' else 1):
-                        print(f'Run {attempt+1}: watchdog deadline {a.watchdog_seconds}s',flush=True)
+                        print(f'Run {attempt+1}: boot watchdog {a.watchdog_seconds}s; kernel takes over feeding',flush=True)
                         ensure_upload(c,a.bundle/'xnu-shim.bin',0x88000000)
                         size=ensure_upload(c,a.bundle/'xnu-kernel',0x92000000,a.transport,
                                            force=a.force_upload and attempt==0)
                         dt_size=ensure_upload(c,a.bundle/'xnu-device-tree.adt',0x91000000)
                         fb_arguments=framebuffer_arguments(c,manifest)
                         watchdog_start(c,a.watchdog_seconds)
-                        c.line(f'go 88000000 92000000 {size:x} 08000000 "{command}" 91000000 {dt_size:x}{fb_arguments}')
-                        result=wait_reboot(c,a.watchdog_seconds+30)
+                        memory_mib = a.memory_mib or manifest.get('memory_mib',128)
+                        if memory_mib not in (64,128,256,512,768,1024):
+                            raise RuntimeError('invalid bundle RAM size')
+                        set_boot_arguments(c,command)
+                        c.line(f'go 88000000 92000000 {size:x} {memory_mib*1024**2:08x} "${{xnu_args}}" 91000000 {dt_size:x}{fb_arguments}')
+                        result=wait_reboot(c,a.recovery_timeout,a.console_test,a.console_commands)
                         result['attempt']=attempt+1; results.append(result)
                         (ROOT/'build/debug-results.json').write_text(json.dumps(results,indent=2)+'\n')
                         if not result['watchdog_reset']: raise RuntimeError('Run ended with unexpected reset cause')
@@ -369,7 +465,7 @@ def main():
                 c.command(f'setenv devtype mmc; setenv devnum {a.device}; setenv distro_bootpart {a.partition}')
                 watchdog_start(c,a.watchdog_seconds)
                 c.line('source 90000000')
-                print(json.dumps(wait_reboot(c,a.watchdog_seconds+30),indent=2))
+                print(json.dumps(wait_reboot(c,a.recovery_timeout),indent=2))
         finally: c.close()
 if __name__=='__main__':
     try: main()

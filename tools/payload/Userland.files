@@ -1,0 +1,3 @@
+# Static userland workload sources. Remove/add entries here to select files.
+nexus7-userland-probe.c
+nexus7-init.S
