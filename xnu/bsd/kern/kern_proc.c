@@ -105,6 +105,9 @@
 #include <vm/vm_map.h>		/* vm_map_switch_protect() */
 #include <mach/task.h>
 #include <mach/message.h>
+#if ARM_USER_ABI
+#include <arm/user_abi.h>
+#endif
 
 #if CONFIG_MACF
 #include <security/mac_framework.h>
@@ -1721,16 +1724,58 @@ csops_audittoken(__unused proc_t p, struct csops_audittoken_args *uap, __unused 
 {
 	if (uap->uaudittoken == USER_ADDR_NULL)
 		return(EINVAL);
-	switch (uap->ops) {
-		case CS_OPS_PIDPATH:
-		case CS_OPS_ENTITLEMENTS_BLOB:
-			break;
-		default:
-			return(EINVAL);
-	};
 
 	return(csops_internal(uap->pid, uap->ops, uap->useraddr, 
 		uap->usersize, uap->uaudittoken));
+}
+
+static int
+csops_copy_token(void *start, size_t length, user_size_t usize, user_addr_t uaddr)
+{
+	char fakeheader[8] = { 0 };
+	int error;
+
+	if (usize < sizeof(fakeheader))
+		return ERANGE;
+
+	/* if no blob, fill in zero header */
+	if (NULL == start) {
+		start = fakeheader;
+		length = sizeof(fakeheader);
+	} else if (usize < length) {
+		/* ... if input too short, copy out length of entitlement */
+		uint32_t length32 = htonl((uint32_t)length);
+		memcpy(&fakeheader[4], &length32, sizeof(length32));
+		
+		error = copyout(fakeheader, uaddr, sizeof(fakeheader));
+		if (error == 0)
+			return ERANGE; /* input buffer to short, ERANGE signals that */
+		return error;
+	}
+	return copyout(start, uaddr, length);
+}
+
+static uint32_t
+csops_status_flags(uint32_t flags)
+{
+	uint32_t legacy;
+
+#if ARM_USER_ABI
+	if (arm_user_abi_is_ios7())
+		return (flags);
+#endif
+	legacy = flags & ~(CS_RESTRICT | CS_ENFORCEMENT | CS_EXEC_SET_HARD |
+	    CS_EXEC_SET_KILL | CS_EXEC_SET_ENFORCEMENT | CS_KILLED |
+	    CS_DARWIN13_EXEC_SET_KILL | CS_DARWIN13_KILLED | CS_DARWIN13_RESTRICT);
+	if (flags & CS_RESTRICT)
+		legacy |= CS_DARWIN13_RESTRICT;
+	if (flags & CS_EXEC_SET_HARD)
+		legacy |= CS_DARWIN13_EXEC_SET_HARD;
+	if (flags & CS_EXEC_SET_KILL)
+		legacy |= CS_DARWIN13_EXEC_SET_KILL;
+	if (flags & CS_KILLED)
+		legacy |= CS_DARWIN13_KILLED;
+	return (legacy);
 }
 
 static int
@@ -1769,6 +1814,7 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
 		case CS_OPS_CDHASH:
 		case CS_OPS_PIDOFFSET:
 		case CS_OPS_ENTITLEMENTS_BLOB:
+		case CS_OPS_BLOB:
 			break;	/* unrestricted */
 		default:
 			if (forself == 0 && kauth_cred_issuser(kauth_cred_get()) != TRUE)
@@ -1798,7 +1844,12 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
 	switch (ops) {
 
 		case CS_OPS_STATUS:
+			proc_lock(pt);
 			retflags = pt->p_csflags;
+			if (cs_enforcement(pt))
+				retflags |= CS_ENFORCEMENT;
+			retflags = csops_status_flags(retflags);
+			proc_unlock(pt);
 			if (uaddr != USER_ADDR_NULL)
 				error = copyout(&retflags, uaddr, sizeof(uint32_t));
 			break;
@@ -1941,6 +1992,106 @@ csops_internal(pid_t pid, int ops, user_addr_t uaddr, user_size_t usersize, user
 			proc_lock(pt);
 			pt->p_csflags |= CS_RESTRICT;
 			proc_unlock(pt);
+			break;
+
+		case CS_OPS_SET_STATUS: {
+			uint32_t flags;
+
+			if (usize < sizeof(flags)) {
+				error = ERANGE;
+				break;
+			}
+
+			error = copyin(uaddr, &flags, sizeof(flags));
+			if (error)
+				break;
+
+			/* only allow setting a subset of all code sign flags */
+			flags &=
+			    CS_HARD | CS_EXEC_SET_HARD |
+			    CS_KILL | CS_EXEC_SET_KILL |
+			    CS_RESTRICT |
+			    CS_ENFORCEMENT | CS_EXEC_SET_ENFORCEMENT;
+
+			proc_lock(pt);
+			if (pt->p_csflags & CS_VALID)
+				pt->p_csflags |= flags;
+			else
+				error = EINVAL;
+			proc_unlock(pt);
+
+			break;
+		}
+		case CS_OPS_BLOB: {
+			void *start;
+			size_t length;
+
+			proc_lock(pt);
+			if ((pt->p_csflags & CS_VALID) == 0) {
+				proc_unlock(pt);
+				error = EINVAL;
+				break;
+			}
+
+			error = cs_blob_get(pt, &start, &length);
+			proc_unlock(pt);
+			if (error)
+				break;
+
+			error = csops_copy_token(start, length, usize, uaddr);
+			break;
+		}
+		case CS_OPS_IDENTITY: {
+			const char *identity;
+			uint8_t fakeheader[8];
+			uint32_t idlen;
+			size_t length;
+
+			/*
+			 * Make identity have a blob header to make it
+			 * easier on userland to guess the identity
+			 * length.
+			 */
+			if (usize < sizeof(fakeheader)) {
+			    error = ERANGE;
+			    break;
+			}
+			memset(fakeheader, 0, sizeof(fakeheader));
+
+			proc_lock(pt);
+			if ((pt->p_csflags & CS_VALID) == 0) {
+				proc_unlock(pt);
+				error = EINVAL;
+				break;
+			}
+
+			identity = cs_identity_get(pt);
+			proc_unlock(pt);
+			if (identity == NULL) {
+				error = ENOENT;
+				break;
+			}
+			
+			length = strlen(identity) + 1; /* include NUL */
+			idlen = htonl(length + sizeof(fakeheader));
+			memcpy(&fakeheader[4], &idlen, sizeof(idlen));
+
+			error = copyout(fakeheader, uaddr, sizeof(fakeheader));
+			if (error)
+				break;
+
+			if (usize < sizeof(fakeheader) + length)
+				error = ERANGE;
+			else if (usize > sizeof(fakeheader))
+				error = copyout(identity, uaddr + sizeof(fakeheader), length);
+
+			break;
+		}
+		case CS_OPS_SIGPUP_INSTALL:
+			error = sigpup_install(uaddr);
+			break;
+		case CS_OPS_SIGPUP_DROP:
+			error = sigpup_drop();
 			break;
 
 		default:

@@ -53,6 +53,8 @@ __BEGIN_DECLS
 #define PROC_POLICY_ACTION_GET		11	/* get the policy attributes */
 #define PROC_POLICY_ACTION_ADD		12	/* add a policy attribute */
 #define PROC_POLICY_ACTION_REMOVE	13	/* remove a policy attribute */
+#define PROC_POLICY_ACTION_HOLD		14
+#define PROC_POLICY_ACTION_DROP		15
 
 /* policies */
 #define PROC_POLICY NONE		0
@@ -66,6 +68,13 @@ __BEGIN_DECLS
 #define PROC_POLICY_RESERVED		5	/* behavior on resource consumption */
 #endif /* CONFIG_EMBEDDED */
 #define PROC_POLICY_APPTYPE		6	/* behavior on resource consumption */
+#define PROC_POLICY_BOOST		7
+#define PROC_POLICY_IMP_IMPORTANT		1
+#define PROC_POLICY_IMP_STANDARD		2
+#define PROC_POLICY_IMP_DONATION		3
+#define PROC_POLICY_IOS_DONATEIMP		6
+#define PROC_POLICY_IOS_HOLDIMP		7
+#define PROC_POLICY_IOS_DROPIMP		8
 
 /* sub policies for background policy */
 #define PROC_POLICY_BG_NONE		0	/* none */

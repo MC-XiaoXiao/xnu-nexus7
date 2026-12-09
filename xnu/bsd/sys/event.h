@@ -76,9 +76,10 @@
 
 #ifdef PRIVATE
 #define EVFILT_SOCK		(-13)	/* Socket events */
+#define EVFILT_MEMORYSTATUS	(-14)	/* Memorystatus events */
 #endif /* PRIVATE */
 
-#define EVFILT_SYSCOUNT		13
+#define EVFILT_SYSCOUNT		14
 #define EVFILT_THREADMARKER	EVFILT_SYSCOUNT /* Internal use only */
 
 #pragma pack(4)
@@ -274,6 +275,13 @@ struct kevent64_s {
 #define NOTE_VM_PRESSURE_TERMINATE		0x40000000              /* will quit on memory pressure, possibly after cleaning up dirty state */
 #define NOTE_VM_PRESSURE_SUDDEN_TERMINATE	0x20000000		/* will quit immediately on memory pressure */
 #define NOTE_VM_ERROR				0x10000000              /* there was an error */
+
+#ifdef PRIVATE
+/* Global memory pressure levels for EVFILT_MEMORYSTATUS. */
+#define NOTE_MEMORYSTATUS_PRESSURE_NORMAL	0x00000001
+#define NOTE_MEMORYSTATUS_PRESSURE_WARN		0x00000002
+#define NOTE_MEMORYSTATUS_PRESSURE_CRITICAL	0x00000004
+#endif /* PRIVATE */
 
 /*
  * data/hint fflags for EVFILT_TIMER, shared with userspace.

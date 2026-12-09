@@ -388,6 +388,7 @@ ENTRY(munge_wwwsw)
 	xorl	%edx,%edx
 	jmp	Lw3
 
+ENTRY(munge_ll)
 ENTRY(munge_llllll)
 	ret						// actually, this method has nothing to do - all
 							// arguments are already 64-bits, with no mixing of

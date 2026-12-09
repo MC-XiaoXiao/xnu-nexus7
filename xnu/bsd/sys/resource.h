@@ -69,6 +69,10 @@
 #include <sys/cdefs.h>
 #include <sys/_types.h>
 
+#if __DARWIN_C_LEVEL >= __DARWIN_C_FULL
+#include <stdint.h>
+#endif
+
 #ifndef KERNEL 
 #include <Availability.h>
 #endif
@@ -186,7 +190,95 @@ struct	rusage {
 };
 
 
+#if __DARWIN_C_LEVEL >= __DARWIN_C_FULL
+/*
+ * Flavors for proc_pid_rusage().
+ */
+#define RUSAGE_INFO_V0	0
+#define RUSAGE_INFO_V1	1
+#define RUSAGE_INFO_V2	2
+#define	RUSAGE_INFO_CURRENT RUSAGE_INFO_V2
+
+typedef void *rusage_info_t;
+
+struct rusage_info_v0 {
+	uint8_t  ri_uuid[16];
+	uint64_t ri_user_time;
+	uint64_t ri_system_time;
+	uint64_t ri_pkg_idle_wkups;
+	uint64_t ri_interrupt_wkups;
+	uint64_t ri_pageins;
+	uint64_t ri_wired_size;
+	uint64_t ri_resident_size;
+	uint64_t ri_phys_footprint;
+	uint64_t ri_proc_start_abstime;
+	uint64_t ri_proc_exit_abstime;
+};
+
+struct rusage_info_v1 {
+	uint8_t  ri_uuid[16];
+	uint64_t ri_user_time;
+	uint64_t ri_system_time;
+	uint64_t ri_pkg_idle_wkups;
+	uint64_t ri_interrupt_wkups;
+	uint64_t ri_pageins;
+	uint64_t ri_wired_size;
+	uint64_t ri_resident_size;
+	uint64_t ri_phys_footprint;
+	uint64_t ri_proc_start_abstime;
+	uint64_t ri_proc_exit_abstime;
+	uint64_t ri_child_user_time;
+	uint64_t ri_child_system_time;
+	uint64_t ri_child_pkg_idle_wkups;
+	uint64_t ri_child_interrupt_wkups;
+	uint64_t ri_child_pageins;
+	uint64_t ri_child_elapsed_abstime;
+};
+
+struct rusage_info_v2 {
+	uint8_t  ri_uuid[16];
+	uint64_t ri_user_time;
+	uint64_t ri_system_time;
+	uint64_t ri_pkg_idle_wkups;
+	uint64_t ri_interrupt_wkups;
+	uint64_t ri_pageins;
+	uint64_t ri_wired_size;
+	uint64_t ri_resident_size;
+	uint64_t ri_phys_footprint;
+	uint64_t ri_proc_start_abstime;
+	uint64_t ri_proc_exit_abstime;
+	uint64_t ri_child_user_time;
+	uint64_t ri_child_system_time;
+	uint64_t ri_child_pkg_idle_wkups;
+	uint64_t ri_child_interrupt_wkups;
+	uint64_t ri_child_pageins;
+	uint64_t ri_child_elapsed_abstime;
+	uint64_t ri_diskio_bytesread;
+	uint64_t ri_diskio_byteswritten;
+};
+
+#endif
+
 #ifdef KERNEL
+
+struct rusage_superset {
+	struct rusage 			ru;
+	struct rusage_info_v2 	ri;
+};
+
+struct rusage_info_child {
+	uint64_t ri_child_user_time;
+	uint64_t ri_child_system_time;
+	uint64_t ri_child_pkg_idle_wkups;
+	uint64_t ri_child_interrupt_wkups;
+	uint64_t ri_child_pageins;
+	uint64_t ri_child_elapsed_abstime;
+};
+
+struct rusage_info_diskiobytes {
+	volatile uint64_t ri_bytesread __attribute__((aligned(8)));
+	volatile uint64_t ri_byteswritten __attribute__((aligned(8)));
+};
 
 struct	user64_rusage {
 	struct user64_timeval ru_utime;	/* user time used */
@@ -273,12 +365,30 @@ struct rlimit {
 };
 
 #if !defined(_POSIX_C_SOURCE) || defined(_DARWIN_C_SOURCE)
+/* Resource limit controls. */
+#define RLIMIT_WAKEUPS_MONITOR		0x1
+#define RLIMIT_CPU_USAGE_MONITOR		0x2
+
+#define WAKEMON_ENABLE			0x01
+#define WAKEMON_DISABLE			0x02
+#define WAKEMON_GET_PARAMS		0x04
+#define WAKEMON_SET_DEFAULTS		0x08
+#define WAKEMON_MAKE_FATAL		0x10
+#define CPUMON_MAKE_FATAL		0x1000
+
+struct proc_rlimit_control_wakeupmon {
+	uint32_t wm_flags;
+	int32_t wm_rate;
+};
+
 /* I/O type */
 #define IOPOL_TYPE_DISK	0
+#define IOPOL_TYPE_VFS_HFS_CASE_SENSITIVITY 1
 
 /* scope */
 #define IOPOL_SCOPE_PROCESS   0
 #define IOPOL_SCOPE_THREAD    1
+#define IOPOL_SCOPE_DARWIN_BG 2
 
 /* I/O Priority */
 #define IOPOL_DEFAULT	0
@@ -286,6 +396,11 @@ struct rlimit {
 #define IOPOL_PASSIVE	2
 #define IOPOL_THROTTLE	3
 #define IOPOL_UTILITY	4
+#define IOPOL_STANDARD	5
+#define IOPOL_IMPORTANT	IOPOL_NORMAL
+#define IOPOL_APPLICATION IOPOL_STANDARD
+#define IOPOL_VFS_HFS_CASE_SENSITIVITY_DEFAULT 0
+#define IOPOL_VFS_HFS_CASE_SENSITIVITY_FORCE_CASE_SENSITIVE 1
 
 #ifdef PRIVATE
 /*

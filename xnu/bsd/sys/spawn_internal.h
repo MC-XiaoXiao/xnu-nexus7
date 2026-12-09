@@ -90,6 +90,36 @@ typedef struct _posix_spawn_port_actions {
 #define NBINPREFS	4
 
 /*
+ * Mapping of opaque data pointer to a MAC policy (specified by name).
+ */
+typedef struct _ps_mac_policy_extension {
+	char			policyname[128];
+	union {
+		uint64_t	data;
+		void 		*datap;		/* pointer in kernel memory */
+	};
+	uint64_t		datalen;
+} _ps_mac_policy_extension_t;
+
+/*
+ * A collection of extra data passed to MAC policies for the newly spawned process.
+ */
+typedef struct _posix_spawn_mac_policy_extensions {
+	int			psmx_alloc;
+	int			psmx_count;
+	_ps_mac_policy_extension_t psmx_extensions[];
+} *_posix_spawn_mac_policy_extensions_t;
+
+/*
+ * Returns size in bytes of a _posix_spawn_mac_policy_extensions holding x elements.
+ */
+#define PS_MAC_EXTENSIONS_SIZE(x)     \
+        __offsetof(struct _posix_spawn_mac_policy_extensions, psmx_extensions[(x)])
+
+#define PS_MAC_EXTENSIONS_INIT_COUNT	2
+
+
+/*
  * A posix_spawnattr structure contains all of the attribute elements that
  * can be set, as well as any metadata whose validity is signalled by the
  * presence of a bit in the flags field.  All fields are initialized to the
@@ -115,11 +145,34 @@ typedef struct _posix_spawnattr {
 #endif
 } *_posix_spawnattr_t;
 
+/* ARM32 attributes with the port pointers following the jetsam fields. */
+struct user32__posix_spawnattr {
+	short		psa_flags;
+	short		flags_padding;
+	sigset_t	psa_sigdefault;
+	sigset_t	psa_sigmask;
+	pid_t		psa_pgroup;
+	cpu_type_t	psa_binprefs[NBINPREFS];
+	int		psa_pcontrol;
+	int		psa_apptype;
+	uint64_t	psa_cpumonitor_percent;
+	uint64_t	psa_cpumonitor_interval;
+	short		psa_jetsam_flags;
+	short		short_padding;
+	int		psa_priority;
+	int		psa_high_water_mark;
+	int		int_padding;
+	uint32_t	psa_ports;
+	uint32_t	psa_mac_extensions;
+};
+
 /*
  * Jetsam flags
  */
 #if CONFIG_MEMORYSTATUS || CONFIG_EMBEDDED || TARGET_OS_EMBEDDED
 #define	POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY	0x1
+#define	POSIX_SPAWN_JETSAM_HIWATER_BACKGROUND	0x2
+#define	POSIX_SPAWN_JETSAM_SET			0x8000
 #endif
 
 /*
@@ -138,6 +191,14 @@ typedef struct _posix_spawnattr {
 #define POSIX_SPAWN_OSX_DBCLIENT_START  0x0800          /* not a bug, same as widget just rename */
 #define POSIX_SPAWN_OSX_RESVAPP_START   0x1000          /* reserved for app start usages */
 #endif /* TARGET_OS_EMBEDDED */
+
+#define POSIX_SPAWN_PROC_TYPE_MASK                 0x00000f00
+#define POSIX_SPAWN_PROC_TYPE_APP_DEFAULT          0x00000100
+#define POSIX_SPAWN_PROC_TYPE_APP_TAL              0x00000200
+#define POSIX_SPAWN_PROC_TYPE_DAEMON_STANDARD      0x00000300
+#define POSIX_SPAWN_PROC_TYPE_DAEMON_INTERACTIVE   0x00000400
+#define POSIX_SPAWN_PROC_TYPE_DAEMON_BACKGROUND    0x00000500
+#define POSIX_SPAWN_PROC_TYPE_DAEMON_ADAPTIVE      0x00000600
 
 
 /*
@@ -259,6 +320,17 @@ struct user32__posix_spawn_args_desc {
 	uint32_t		port_actions;	/* pointer to block */
 };
 
+struct user32__posix_spawn_args_desc_v2 {
+	uint32_t		attr_size;
+	uint32_t		attrp;
+	uint32_t		file_actions_size;
+	uint32_t		file_actions;
+	uint32_t		port_actions_size;
+	uint32_t		port_actions;
+	uint32_t		mac_extensions_size;
+	uint32_t		mac_extensions;
+};
+
 struct user__posix_spawn_args_desc {
 	user_size_t		attr_size;	/* size of attributes block */
 	user_addr_t		attrp;		/* pointer to block */
@@ -266,6 +338,8 @@ struct user__posix_spawn_args_desc {
 	user_addr_t		file_actions;	/* pointer to block */
 	user_size_t	port_actions_size;	/* size of port actions block */
 	user_addr_t		port_actions;	/* pointer to block */
+	user_size_t		mac_extensions_size;
+	user_addr_t		mac_extensions;
 };
 
 

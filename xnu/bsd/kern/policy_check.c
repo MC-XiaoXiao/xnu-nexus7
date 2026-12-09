@@ -464,13 +464,13 @@ static struct mac_policy_ops policy_ops = {
 	CHECK_SET_VOID_HOOK(thread_label_destroy)
 	.mpo_reserved18 = common_void_hook,
 	CHECK_SET_VOID_HOOK(vnode_notify_open)
-	.mpo_reserved20 = common_void_hook,
+	CHECK_SET_INT_HOOK(system_check_sysctlbyname)
 	.mpo_reserved21 = common_void_hook,
 	.mpo_reserved22 = common_void_hook,
 	.mpo_reserved23 = common_void_hook,
 	.mpo_reserved24 = common_void_hook,
 	.mpo_reserved25 = common_void_hook,
-	.mpo_reserved26 = common_void_hook,
+	CHECK_SET_INT_HOOK(proc_check_proc_info)
 	.mpo_reserved27 = common_void_hook,
 	.mpo_reserved28 = common_void_hook,
 	.mpo_reserved29 = common_void_hook,

@@ -215,7 +215,11 @@
 139	AUE_FUTIMES	ALL	{ int futimes(int fd, struct timeval *tptr); } 
 140	AUE_ADJTIME	ALL	{ int adjtime(struct timeval *delta, struct timeval *olddelta); } 
 141	AUE_NULL	ALL	{ int nosys(void); }   { old getpeername }
+#if defined(__arm__) && ARM_USER_ABI
+142	AUE_SYSCTL	ALL	{ int gethostuuid(unsigned char *uuid_buf, const struct timespec *timeoutp, int spi) NO_SYSCALL_STUB; }
+#else
 142	AUE_SYSCTL	ALL	{ int gethostuuid(unsigned char *uuid_buf, const struct timespec *timeoutp); }
+#endif
 143	AUE_NULL	ALL	{ int nosys(void); }   { old sethostid 	}
 144	AUE_NULL	ALL	{ int nosys(void); }   { old getrlimit }
 145	AUE_NULL	ALL	{ int nosys(void); }   { old setrlimit }
@@ -670,3 +674,34 @@
 437	AUE_NULL	ALL	{ int nosys(void); } { old shared_region_slide_np }
 438	AUE_NULL	ALL	{ int shared_region_map_and_slide_np(int fd, uint32_t count, const struct shared_file_mapping_np *mappings, uint32_t slide, uint64_t* slide_start, uint32_t slide_size) NO_SYSCALL_STUB; }
 439	AUE_NULL	ALL	{ int kas_info(int selector, void *value, size_t *size); }
+#if CONFIG_MEMORYSTATUS
+440	AUE_NULL	ALL	{ int memorystatus_control(uint32_t command, int32_t pid, uint32_t flags, user_addr_t buffer, size_t buffersize); }
+#else
+440	AUE_NULL	ALL	{ int nosys(void); }
+#endif
+441	AUE_OPEN_RWTC	ALL	{ int guarded_open_np(user_addr_t path, user_addr_t guard, uint32_t guardflags, int flags, int mode); }
+442	AUE_CLOSE	ALL	{ int guarded_close_np(int fd, user_addr_t guard); }
+443	AUE_KQUEUE	ALL	{ int guarded_kqueue_np(user_addr_t guard, u_int guardflags); }
+444	AUE_NULL	ALL	{ int change_fdguard_np(int fd, user_addr_t guard, u_int guardflags, user_addr_t nguard, u_int nguardflags, user_addr_t fdflagsp); }
+445	AUE_NULL	ALL	{ int nosys(void); } { old __proc_suppress }
+446	AUE_NULL	ALL	{ int proc_rlimit_control(pid_t pid, int flavor, user_addr_t arg); }
+#if SOCKETS
+447	AUE_CONNECT	ALL	{ int connectx(int s, user_addr_t src, socklen_t srclen, user_addr_t dsts, socklen_t dstlen, uint32_t ifscope, uint32_t aid, user_addr_t cid); }
+448	AUE_NULL	ALL	{ int disconnectx(int s, uint32_t aid, uint32_t cid); }
+449	AUE_NULL	ALL	{ int peeloff(int s, uint32_t aid); }
+450	AUE_SOCKET	ALL	{ int socket_delegate(int domain, int type, int protocol, pid_t epid); }
+#else
+447	AUE_NULL	ALL	{ int nosys(void); }
+448	AUE_NULL	ALL	{ int nosys(void); }
+449	AUE_NULL	ALL	{ int nosys(void); }
+450	AUE_NULL	ALL	{ int nosys(void); }
+#endif
+451	AUE_NULL	ALL	{ int nosys(void); } { telemetry: unsupported }
+452	AUE_NULL	ALL	{ int proc_uuid_policy(uint32_t operation, user_addr_t uuid, size_t uuidlen, uint32_t flags); }
+#if CONFIG_JETSAM
+453	AUE_NULL	ALL	{ int memorystatus_get_level(user_addr_t level); }
+#else
+453	AUE_NULL	ALL	{ int nosys(void); }
+#endif
+454	AUE_NULL	ALL	{ int system_override(uint64_t timeout, uint64_t flags); }
+455	AUE_NULL	ALL	{ int vfs_purge(void); }

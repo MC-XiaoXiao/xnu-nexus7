@@ -74,6 +74,9 @@
  */
 
 #include <sys/param.h>
+#if defined(__arm__) && ARM_USER_ABI
+#include <arm/user_abi.h>
+#endif
 #include <sys/systm.h>
 #include <sys/filedesc.h>
 #include <sys/ioctl.h>
@@ -113,6 +116,9 @@
 #include <sys/pipe.h>
 
 #include <security/audit/audit.h>
+#if CONFIG_MACF
+#include <security/mac_framework.h>
+#endif
 
 #include <net/if.h>
 #include <net/route.h>
@@ -2790,6 +2796,15 @@ gethostuuid(struct proc *p, struct gethostuuid_args *uap, __unused int32_t *retv
 	int error;
 	mach_timespec_t mach_ts;	/* for IOKit call */
 	__darwin_uuid_t uuid_kern;	/* for IOKit call */
+
+#if CONFIG_MACF && defined(__arm__) && ARM_USER_ABI
+	/* The older two-word interface has no SPI flag. */
+	if (arm_user_abi_is_ios7() && !uap->spi) {
+		error = mac_system_check_sysctlbyname(kauth_cred_get(), "hw.uuid");
+		if (error)
+			return (error);
+	}
+#endif
 
 	/* Convert the 32/64 bit timespec into a mach_timespec_t */
 	if ( proc_is64bit(p) ) {

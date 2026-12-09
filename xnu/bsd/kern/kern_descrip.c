@@ -75,6 +75,7 @@
 
 #include <sys/param.h>
 #include <arm/ios7_compat.h>
+#include <arm/user_abi.h>
 #include <sys/systm.h>
 #include <sys/filedesc.h>
 #include <sys/kernel.h>
@@ -119,6 +120,58 @@
 #include <sys/cprotect.h>
 #endif
 #include <hfs/hfs.h>
+#if BOARD_CONFIG_TEGRA30_NEXUS7 && !CONFIG_PROTECT
+#include <sys/xattr.h>
+#include <sys/uio.h>
+
+/* Logical protection classes for the unencrypted bring-up HFS volume. This
+ * private attribute does not claim to be Apple's encrypted cprotect record.
+ * A content-protected volume must continue to use the real CP implementation. */
+static int
+nexus7_file_protection_class(vnode_t vp, boolean_t setting, uint32_t *class,
+                            vfs_context_t context)
+{
+        static const char attribute[] = "com.nexus7.fileprotection-class";
+        mount_t mount = vnode_mount(vp);
+        size_t size = sizeof(*class);
+        int error;
+        uio_t io;
+
+        if (vnode_vtype(vp) != VREG && vnode_vtype(vp) != VDIR)
+                return EBADF;
+        if (!mount || vp->v_tag != VT_HFS || (vfs_flags(mount) & MNT_CPROTECT))
+                return ENOTSUP;
+        if (setting) {
+                if (*class == UINT32_MAX)
+                        *class = 0;
+                if (*class > 6)
+                        return EINVAL;
+                if (vnode_authorize(vp, NULLVP,
+                        KAUTH_VNODE_ACCESS | KAUTH_VNODE_WRITE_DATA, context))
+                        return EBADF;
+        } else {
+                *class = 0;
+        }
+        io = uio_create(1, 0, UIO_SYSSPACE, setting ? UIO_WRITE : UIO_READ);
+        if (!io)
+                return ENOMEM;
+        error = uio_addiov(io, (uintptr_t)class, sizeof(*class));
+        if (!error) {
+                if (setting)
+                        error = vn_setxattr(vp, attribute, io, 0, context);
+                else
+                        error = vn_getxattr(vp, attribute, io, &size, 0, context);
+        }
+        uio_free(io);
+        if (!setting && error == ENOATTR) {
+                *class = 0;
+                return 0;
+        }
+        if (!error && !setting && (size != sizeof(*class) || *class > 6))
+                return EIO;
+        return error;
+}
+#endif
 
 kern_return_t ipc_object_copyin(ipc_space_t, mach_port_name_t,
     mach_msg_type_name_t, ipc_port_t *);
@@ -475,6 +528,12 @@ dup(proc_t p, struct dup_args *uap, int32_t *retval)
 		proc_fdunlock(p);
 		return(error);
 	}
+	if (GFD_ISSET(fp, GFD_DUP)) {
+		error = fd_guard_violation(p, old, fp, kGUARD_EXC_DUP);
+		fp_drop(p, old, fp, 1);
+		proc_fdunlock(p);
+		return error;
+	}
 	if ( (error = fdalloc(p, 0, &new)) ) {
 		fp_drop(p, old, fp, 1);
 		proc_fdunlock(p);
@@ -518,6 +577,12 @@ startover:
 		proc_fdunlock(p);
 		return(error);
 	}
+	if (GFD_ISSET(fp, GFD_DUP)) {
+		error = fd_guard_violation(p, old, fp, kGUARD_EXC_DUP);
+		fp_drop(p, old, fp, 1);
+		proc_fdunlock(p);
+		return error;
+	}
 	if (new < 0 ||
 		(rlim_t)new >= p->p_rlimit[RLIMIT_NOFILE].rlim_cur ||
 	    new >= maxfiles) {
@@ -554,6 +619,13 @@ closeit:
 
 		if ((fdp->fd_ofiles[new] != NULL) &&
 		    ((error = fp_lookup(p, new, &nfp, 1)) == 0)) {
+			if (GFD_ISSET(nfp, GFD_CLOSE)) {
+				error = fd_guard_violation(p, new, nfp, kGUARD_EXC_CLOSE);
+				fp_drop(p, new, nfp, 1);
+				fp_drop(p, old, fp, 1);
+				proc_fdunlock(p);
+				return error;
+			}
 			fp_drop(p, old, fp, 1);
 			(void)close_internal_locked(p, new, nfp, FD_DUP2RESV);
 #if DIAGNOSTIC
@@ -729,6 +801,10 @@ fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
 
 	case F_DUPFD:
 	case F_DUPFD_CLOEXEC:
+		if (GFD_ISSET(fp, GFD_DUP)) {
+			error = fd_guard_violation(p, fd, fp, kGUARD_EXC_DUP);
+			goto out;
+		}
 		newmin = CAST_DOWN_EXPLICIT(int, uap->arg); /* arg is an int, so we won't lose bits */
 		AUDIT_ARG(value32, newmin);
 		if ((u_int)newmin >= p->p_rlimit[RLIMIT_NOFILE].rlim_cur ||
@@ -743,14 +819,24 @@ fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
 		goto out;
 
 	case F_GETFD:
-		*retval = (*pop & UF_EXCLOSE)? 1 : 0;
+		*retval = ((*pop & UF_EXCLOSE) ? FD_CLOEXEC : 0) |
+		    ((*pop & UF_FORKCLOSE) ? FD_CLOFORK : 0);
 		error = 0;
 		goto out;
 
 	case F_SETFD:
 		AUDIT_ARG(value32, uap->arg);
-		*pop = (*pop &~ UF_EXCLOSE) |
-			(uap->arg & 1)? UF_EXCLOSE : 0;
+		if (fp->f_guardflags && !(uap->arg & 1)) {
+			error = fd_guard_violation(p, fd, fp, kGUARD_EXC_NOCLOEXEC); /* immutable CLOEXEC */
+			goto out;
+		}
+		if (GFD_ISSET(fp, GFD_CLOSE) && !(uap->arg & FD_CLOFORK)) {
+			error = fd_guard_violation(p, fd, fp, kGUARD_EXC_NOCLOEXEC);
+			goto out;
+		}
+		*pop = (*pop & ~(UF_EXCLOSE | UF_FORKCLOSE)) |
+		    ((uap->arg & FD_CLOEXEC) ? UF_EXCLOSE : 0) |
+		    ((uap->arg & FD_CLOFORK) ? UF_FORKCLOSE : 0);
 		error = 0;
 		goto out;
 
@@ -1542,6 +1628,9 @@ fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
 				   
 #define CS_MAX_BLOB_SIZE (1280ULL * 1024) /* max shared cache file XXX ? */
         uint64_t cs_blob_limit = CS_MAX_BLOB_SIZE;
+#if ARM_USER_ABI
+        cs_blob_limit = arm_user_abi_get()->cs_blob_limit;
+#endif
 #if IOS7_COMPAT_PLATFORM
         /* The original 7.1.2 cache carries a 1,535,514-byte CodeDirectory
          * superblob. Keep native parsing/page validation, with a bounded
@@ -1772,6 +1861,27 @@ fcntl_nocancel(proc_t p, struct fcntl_nocancel_args *uap, int32_t *retval)
 		break;
 	}
 	
+#elif BOARD_CONFIG_TEGRA30_NEXUS7
+	case F_GETPROTECTIONCLASS:
+	case F_SETPROTECTIONCLASS: {
+		uint32_t class = CAST_DOWN_EXPLICIT(uint32_t, uap->arg);
+		boolean_t setting = uap->cmd == F_SETPROTECTIONCLASS;
+		if (fp->f_type != DTYPE_VNODE) {
+			error = EBADF;
+			goto out;
+		}
+		vp = (struct vnode *)fp->f_data;
+		proc_fdunlock(p);
+		if (vnode_getwithref(vp)) {
+			error = ENOENT;
+			goto outdrop;
+		}
+		error = nexus7_file_protection_class(vp, setting, &class, vfs_context_current());
+		if (!error && !setting)
+			*retval = class;
+		vnode_put(vp);
+		break;
+	}
 #endif /* CONFIG_PROTECT */
 
 	case F_MOVEDATAEXTENTS: {
@@ -2274,6 +2384,12 @@ close_nocancel(proc_t p, struct close_nocancel_args *uap, __unused int32_t *retv
 		return(error);
 	}
 
+	if (GFD_ISSET(fp, GFD_CLOSE)) {
+		error = fd_guard_violation(p, fd, fp, kGUARD_EXC_CLOSE);
+		fp_drop(p, fd, fp, 1);
+		proc_fdunlock(p);
+		return error;
+	}
 	error = close_internal_locked(p, fd, fp, 0);
 
 	proc_fdunlock(p);
@@ -2281,6 +2397,31 @@ close_nocancel(proc_t p, struct close_nocancel_args *uap, __unused int32_t *retv
 	return(error);
 }
 
+
+int
+guarded_close_np(proc_t p, struct guarded_close_np_args *uap,
+    __unused int32_t *retval)
+{
+	uint64_t guard;
+	struct fileproc *fp;
+	int error, fd = uap->fd;
+	AUDIT_SYSCLOSE(p, fd);
+	if ((error = copyin(uap->guard, &guard, sizeof(guard))) != 0)
+		return error;
+	proc_fdlock(p);
+	if ((error = fp_lookup(p, fd, &fp, 1)) != 0) {
+		proc_fdunlock(p);
+		return error;
+	}
+	if (!fp->f_guardflags || fp->f_guard != guard) {
+		error = fp->f_guardflags ? EPERM : EINVAL;
+		fp_drop(p, fd, fp, 1);
+	} else {
+		error = close_internal_locked(p, fd, fp, 0);
+	}
+	proc_fdunlock(p);
+	return error;
+}
 
 /*
  * close_internal_locked
@@ -4377,7 +4518,8 @@ fdcopy(proc_t p, vnode_t uth_cdir)
 		flags = newfdp->fd_ofileflags;
 
 		for (i = newfdp->fd_lastfile + 1; --i >= 0; fpp++, flags++)
-			if ((ofp = *fpp) != NULL && !(*flags & UF_RESERVED)) {
+			if ((ofp = *fpp) != NULL && !(*flags & UF_RESERVED) &&
+			    !(*flags & UF_FORKCLOSE)) {
 				MALLOC_ZONE(fp, struct fileproc *, sizeof(struct fileproc), M_FILEPROC, M_WAITOK);
 				if (fp == NULL) {
 					/*
@@ -4391,6 +4533,8 @@ fdcopy(proc_t p, vnode_t uth_cdir)
 					//fp->f_iocount = ofp->f_iocount;
 					fp->f_iocount = 0;
 					fp->f_fglob = ofp->f_fglob;
+					fp->f_guard = ofp->f_guard;
+					fp->f_guardflags = ofp->f_guardflags;
 					(void)fg_ref(fp);
 					*fpp = fp;
 				}
@@ -4828,6 +4972,10 @@ fileport_makeport(proc_t p, struct fileport_makeport_args *uap,
 		goto out;
 	}
 
+	if (GFD_ISSET(fp, GFD_FILEPORT)) {
+		err = fd_guard_violation(p, fd, fp, kGUARD_EXC_FILEPORT);
+		goto out;
+	}
 	if (!filetype_issendable(fp->f_type)) {
 		err = EINVAL;
 		goto out;
@@ -5012,6 +5160,16 @@ dupfdopen(struct filedesc *fdp, int indx, int dfd, int flags, int error)
 
 	        proc_fdunlock(p);
 		return (EBADF);
+	}
+	if (GFD_ISSET(wfp, GFD_DUP)) {
+		int guarderror = fd_guard_violation(p, dfd, wfp, kGUARD_EXC_DUP);
+		proc_fdunlock(p);
+		return guarderror;
+	}
+	/* /dev/fd must not replace the freshly allocated guarded fileproc. */
+	if (fp->f_guardflags) {
+		proc_fdunlock(p);
+		return ENOTSUP;
 	}
 #if CONFIG_MACF
 	myerror = mac_file_check_dup(proc_ucred(p), wfp->f_fglob, dfd);

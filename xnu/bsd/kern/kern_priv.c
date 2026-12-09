@@ -65,6 +65,8 @@
 #include <sys/systm.h>
 #include <sys/kauth.h>
 
+int proc_check_footprint_priv(void);
+
 #if CONFIG_MACF
 #include <security/mac_framework.h>
 #endif
@@ -117,4 +119,10 @@ priv_check_cred(kauth_cred_t cred, int priv, __unused int flags)
 	error = EPERM;
 out:
 	return (error);
+}
+
+int
+proc_check_footprint_priv(void)
+{
+	return priv_check_cred(kauth_cred_get(), PRIV_VM_FOOTPRINT_LIMIT, 0);
 }

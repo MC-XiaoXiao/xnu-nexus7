@@ -142,6 +142,8 @@
 #include <net/iptap.h>			/* for iptap_init() */
 #include <sys/pipe.h>			/* for pipeinit() */
 #include <sys/socketvar.h>		/* for socketinit() */
+#include <sys/proc_uuid_policy.h>
+#include <sys/kern_overrides.h>
 #include <sys/protosw.h>		/* for domaininit() */
 #include <kern/sched_prim.h>		/* for thread_wakeup() */
 #include <net/if_ether.h>		/* for ether_family_init() */
@@ -426,6 +428,8 @@ bsd_init(void)
 	/* Initialize process and pgrp structures. */
 	bsd_init_kprintf("calling procinit\n");
 	procinit();
+	proc_uuid_policy_init();
+	init_system_override();
 
 	/* Initialize the ttys (MUST be before kminit()/bsd_autoconf()!)*/
 	tty_init();
@@ -956,7 +960,7 @@ bsd_init(void)
   
 	/* set initial time; all other resource data is  already zero'ed */
 	microtime(&kernproc->p_start);
-	kernproc->p_stats->p_start = kernproc->p_start;	/* for compat */
+	kernproc->p_stats->ps_start = mach_absolute_time();
 
 #if DEVFS
 	{

@@ -64,6 +64,7 @@ void munge_wsw(const void *arg0 __unused, void *args);
 void munge_wws(const void *arg0 __unused, void *args);
 void munge_wwwsw(const void *arg0 __unused, void *args);
 void munge_llllll(const void *arg0 __unused, void *args __unused);
+void munge_ll(const void *arg0 __unused, void *args __unused);
 void munge_l(const void *arg0 __unused, void *args __unused);
 void munge_lw(const void *arg0 __unused, void *args);
 void munge_lwww(const void *arg0 __unused, void *args);

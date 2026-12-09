@@ -196,6 +196,7 @@ kern_return_t sys_perf_notify(thread_t thread, int pid);
 kern_return_t task_exception_notify(exception_type_t exception,
 	mach_exception_data_type_t code, mach_exception_data_type_t subcode);
 void	delay(int);
+void gather_rusage_info_v2(proc_t, struct rusage_info_v2 *, int);
 			
 /*
  * NOTE: Source and target may *NOT* overlap!
@@ -471,6 +472,7 @@ proc_exit(proc_t p)
 {
 	proc_t q;
 	proc_t pp;
+	struct rusage_superset *rup;
 	struct task *task = p->task;
 	vnode_t tvp = NULLVP;
 	struct pgrp * pg;
@@ -561,8 +563,17 @@ proc_exit(proc_t p)
 #endif
 
 	/* XXX Zombie allocation may fail, in which case stats get lost */
-	MALLOC_ZONE(p->p_ru, struct rusage *,
-			sizeof (*p->p_ru), M_ZOMBIE, M_WAITOK);
+	MALLOC_ZONE(rup, struct rusage_superset *,
+			sizeof (*rup), M_ZOMBIE, M_WAITOK);
+	if (rup != NULL) {
+		bzero(rup, sizeof(*rup));
+		gather_rusage_info_v2(p, &rup->ri, RUSAGE_INFO_V2);
+		rup->ri.ri_phys_footprint = 0;
+		rup->ri.ri_proc_exit_abstime = mach_absolute_time();
+		/* Publish fully initialized cached information to observers. */
+		OSMemoryBarrier();
+		p->p_ru = rup;
+	}
 
 	nspace_proc_exit(p);
 
@@ -783,9 +794,9 @@ proc_exit(proc_t p)
 	/* No need for locking here as no one than this thread can access this */
 	if (p->p_ru != NULL) {
 	    calcru(p, &p->p_stats->p_ru.ru_utime, &p->p_stats->p_ru.ru_stime, NULL);
-	    *p->p_ru = p->p_stats->p_ru;
+	    p->p_ru->ru = p->p_stats->p_ru;
 
-	    ruadd(p->p_ru, &p->p_stats->p_cru);
+	    ruadd(&p->p_ru->ru, &p->p_stats->p_cru);
 	}
 
 	/*
@@ -854,6 +865,8 @@ proc_exit(proc_t p)
 	pp = proc_parent(p);
 	if (pp->p_flag & P_NOCLDWAIT) {
 
+		if (p->p_ru != NULL) {
+			proc_lock(pp);
 #if 3839178
 		/*
 		 * If the parent is ignoring SIGCHLD, then POSIX requires
@@ -868,12 +881,11 @@ proc_exit(proc_t p)
 		 * zombie to init.  If we were unable to allocate a
 		 * zombie structure, this information is lost.
 		 */
-		if (p->p_ru != NULL) {
-			proc_lock(pp);
-			ruadd(&pp->p_stats->p_cru, p->p_ru);
+			ruadd(&pp->p_stats->p_cru, &p->p_ru->ru);
+#endif	/* !3839178 */
+			update_rusage_info_child(&pp->p_stats->ri_child, &p->p_ru->ri);
 			proc_unlock(pp);
 		}
-#endif	/* !3839178 */
 
 		/* kernel can reap this one, no need to move it to launchd */
 		proc_list_lock();
@@ -1077,7 +1089,8 @@ reap_child_locked(proc_t parent, proc_t child, int deadparent, int reparentedtoi
 		 */
 		if (!(parent->p_flag & P_NOCLDWAIT))
 #endif	/* 3839178 */
-			ruadd(&parent->p_stats->p_cru, child->p_ru);
+			ruadd(&parent->p_stats->p_cru, &child->p_ru->ru);
+		update_rusage_info_child(&parent->p_stats->ri_child, &child->p_ru->ri);
 		proc_unlock(parent);
 		FREE_ZONE(child->p_ru, sizeof *child->p_ru, M_ZOMBIE);
 		child->p_ru = NULL;
@@ -1246,14 +1259,14 @@ loop1:
 				} else {
 					if (IS_64BIT_PROCESS(q)) {
 						struct user64_rusage	my_rusage;
-						munge_user64_rusage(p->p_ru, &my_rusage);
+						munge_user64_rusage(&p->p_ru->ru, &my_rusage);
 						error = copyout((caddr_t)&my_rusage,
 							uap->rusage,
 							sizeof (my_rusage));
 					}
 					else {
 						struct user32_rusage	my_rusage;
-						munge_user32_rusage(p->p_ru, &my_rusage);
+						munge_user32_rusage(&p->p_ru->ru, &my_rusage);
 						error = copyout((caddr_t)&my_rusage,
 							uap->rusage,
 							sizeof (my_rusage));
@@ -1754,6 +1767,7 @@ vproc_exit(proc_t p)
 {
 	proc_t q;
 	proc_t pp;
+	struct rusage_superset *rup;
 	
 	vnode_t tvp;
 #ifdef FIXME
@@ -1763,8 +1777,10 @@ vproc_exit(proc_t p)
 	struct session *sessp;
 
 	/* XXX Zombie allocation may fail, in which case stats get lost */
-	MALLOC_ZONE(p->p_ru, struct rusage *,
-			sizeof (*p->p_ru), M_ZOMBIE, M_WAITOK);
+	MALLOC_ZONE(rup, struct rusage_superset *,
+			sizeof (*rup), M_ZOMBIE, M_WAITOK);
+	if (rup != NULL)
+		bzero(rup, sizeof(*rup));
 
 
 	proc_refdrain(p);
@@ -1919,10 +1935,10 @@ vproc_exit(proc_t p)
 	 * structure, this information is lost.
 	 */
 	/* No need for locking here as no one than this thread can access this */
-	if (p->p_ru != NULL) {
-	    *p->p_ru = p->p_stats->p_ru;
-	    timerclear(&p->p_ru->ru_utime);
-	    timerclear(&p->p_ru->ru_stime);
+	if (rup != NULL) {
+	    rup->ru = p->p_stats->p_ru;
+	    timerclear(&rup->ru.ru_utime);
+	    timerclear(&rup->ru.ru_stime);
 
 #ifdef  FIXME
 	    if (task) {
@@ -1934,10 +1950,10 @@ vproc_exit(proc_t p)
 		task_info_stuff	= MACH_TASK_BASIC_INFO_COUNT;
 		task_info(task, MACH_TASK_BASIC_INFO,
 			  &tinfo, &task_info_stuff);
-		p->p_ru->ru_utime.tv_sec = tinfo.user_time.seconds;
-		p->p_ru->ru_utime.tv_usec = tinfo.user_time.microseconds;
-		p->p_ru->ru_stime.tv_sec = tinfo.system_time.seconds;
-		p->p_ru->ru_stime.tv_usec = tinfo.system_time.microseconds;
+		rup->ru.ru_utime.tv_sec = tinfo.user_time.seconds;
+		rup->ru.ru_utime.tv_usec = tinfo.user_time.microseconds;
+		rup->ru.ru_stime.tv_sec = tinfo.system_time.seconds;
+		rup->ru.ru_stime.tv_usec = tinfo.system_time.microseconds;
 
 		task_ttimes_stuff = TASK_THREAD_TIMES_INFO_COUNT;
 		task_info(task, TASK_THREAD_TIMES_INFO,
@@ -1947,12 +1963,17 @@ vproc_exit(proc_t p)
 		ut.tv_usec = ttimesinfo.user_time.microseconds;
 		st.tv_sec = ttimesinfo.system_time.seconds;
 		st.tv_usec = ttimesinfo.system_time.microseconds;
-		timeradd(&ut,&p->p_ru->ru_utime,&p->p_ru->ru_utime);
-			timeradd(&st,&p->p_ru->ru_stime,&p->p_ru->ru_stime);
+		timeradd(&ut,&rup->ru.ru_utime,&rup->ru.ru_utime);
+			timeradd(&st,&rup->ru.ru_stime,&rup->ru.ru_stime);
 	    }
 #endif /* FIXME */
 
-	    ruadd(p->p_ru, &p->p_stats->p_cru);
+	    ruadd(&rup->ru, &p->p_stats->p_cru);
+	    gather_rusage_info_v2(p, &rup->ri, RUSAGE_INFO_V2);
+	    rup->ri.ri_phys_footprint = 0;
+	    rup->ri.ri_proc_exit_abstime = mach_absolute_time();
+	    OSMemoryBarrier();
+	    p->p_ru = rup;
 	}
 
 	/*

@@ -80,6 +80,10 @@
 #include <netinet/in_systm.h>
 #include <netinet/ip.h>
 #include <netinet/in_pcb.h>
+#include <flow_divert.h>
+#if FLOW_DIVERT
+#include <netinet/flow_divert.h>
+#endif
 
 #include <sys/event.h>
 #include <sys/eventvar.h>
@@ -299,6 +303,9 @@ const char *memname[] = {
 	"in6mfilter", 	/* 112 M_IN6MFILTER */
 	"ip6mopts",	/* 113 M_IP6MOPTS */
 	"ip6msource",	/* 114 M_IP6MSOURCE */
+	"proc_uuid_policy", /* 115 M_PROC_UUID_POLICY */
+	"flow_divert_pcb", /* 116 M_FLOW_DIVERT_PCB */
+	"flow_divert_group", /* 117 M_FLOW_DIVERT_GROUP */
 };
 
 /* for use with kmzones.kz_zalloczone */
@@ -323,7 +330,7 @@ struct kmzones {
 	{ M_MBUF,	KMZ_SHAREZONE, FALSE },		/* 5 M_RTABLE */
 	{ M_MBUF,	KMZ_SHAREZONE, FALSE },		/* 6 M_HTABLE */
 	{ M_MBUF,	KMZ_SHAREZONE, FALSE },		/* 7 M_FTABLE */
-	{ SOS(rusage),	KMZ_CREATEZONE, TRUE },		/* 8 M_ZOMBIE */
+	{ SOS(rusage_superset), KMZ_CREATEZONE, TRUE },	/* 8 M_ZOMBIE */
 	{ 0,		KMZ_MALLOC, FALSE },		/* 9 M_IFADDR */
 	{ M_MBUF,	KMZ_SHAREZONE, FALSE },		/* 10 M_SOOPTS */
 	{ 0,		KMZ_MALLOC, FALSE },		/* 11 M_SONAME */
@@ -481,6 +488,14 @@ struct kmzones {
 	{ 0,		KMZ_MALLOC, FALSE },		/* 112 M_IN6MFILTER */
 	{ 0,		KMZ_MALLOC, FALSE },		/* 113 M_IP6MOPTS */
 	{ 0,		KMZ_MALLOC, FALSE },		/* 114 M_IP6MSOURCE */
+	{ 0,		KMZ_MALLOC, FALSE },		/* 115 M_PROC_UUID_POLICY */
+#if FLOW_DIVERT
+	{ SOS(flow_divert_pcb), KMZ_CREATEZONE, FALSE }, /* 116 M_FLOW_DIVERT_PCB */
+	{ SOS(flow_divert_group), KMZ_CREATEZONE, FALSE }, /* 117 M_FLOW_DIVERT_GROUP */
+#else
+	{ 0,		KMZ_MALLOC, FALSE },		/* 116 M_FLOW_DIVERT_PCB */
+	{ 0,		KMZ_MALLOC, FALSE },		/* 117 M_FLOW_DIVERT_GROUP */
+#endif
 #undef	SOS
 #undef	SOX
 };

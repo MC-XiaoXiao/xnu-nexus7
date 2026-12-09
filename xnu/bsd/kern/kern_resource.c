@@ -99,6 +99,8 @@
 #include <mach/mach_vm.h>
 #include <mach/thread_act.h>  /* for thread_policy_set( ) */
 #include <kern/lock.h>
+#include <libkern/OSAtomic.h>
+#include <kern/assert.h>
 #include <kern/thread.h>
 
 #include <kern/task.h>
@@ -110,6 +112,7 @@
 
 int	donice(struct proc *curp, struct proc *chgp, int n);
 int	dosetrlimit(struct proc *p, u_int which, struct rlimit *limp);
+static int mach_to_bsd_rv(kern_return_t kr);
 int	uthread_get_background_state(uthread_t);
 static void do_background_socket(struct proc *p, thread_t thread, int priority);
 static int do_background_thread(struct proc *curp, thread_t thread, int priority);
@@ -119,6 +122,80 @@ void proc_restore_task_networkbg_internal(proc_t, thread_t);
 
 rlim_t maxdmap = MAXDSIZ;	/* XXX */ 
 rlim_t maxsmap = MAXSSIZ - PAGE_SIZE;	/* XXX */ 
+
+static int
+mach_to_bsd_rv(kern_return_t kr)
+{
+	switch (kr) {
+	case KERN_SUCCESS:
+		return (0);
+	case KERN_RESOURCE_SHORTAGE:
+		return (ENOMEM);
+	default:
+		return (EINVAL);
+	}
+}
+
+int
+proc_rlimit_control(__unused struct proc *p, struct proc_rlimit_control_args *uap,
+    int32_t *retval)
+{
+	proc_t targetp;
+	kauth_cred_t my_cred, target_cred;
+	struct proc_rlimit_control_wakeupmon wakeupmon_args;
+	uint32_t flags;
+	int error = 0;
+
+	*retval = 0;
+	targetp = proc_find(uap->pid == -1 ? proc_selfpid() : uap->pid);
+	if (targetp == PROC_NULL) {
+		*retval = -1;
+		return (ESRCH);
+	}
+	my_cred = kauth_cred_get();
+	target_cred = kauth_cred_proc_ref(targetp);
+	if (!kauth_cred_issuser(my_cred) && kauth_cred_getruid(my_cred) &&
+	    kauth_cred_getuid(my_cred) != kauth_cred_getuid(target_cred) &&
+	    kauth_cred_getruid(my_cred) != kauth_cred_getuid(target_cred)) {
+		error = EACCES;
+		goto out;
+	}
+
+	switch (uap->flavor) {
+	case RLIMIT_WAKEUPS_MONITOR:
+		error = copyin(uap->arg, &wakeupmon_args, sizeof(wakeupmon_args));
+		if (error)
+			break;
+		error = mach_to_bsd_rv(task_wakeups_monitor_ctl(targetp->task,
+		    &wakeupmon_args.wm_flags, &wakeupmon_args.wm_rate));
+		if (!error)
+			error = copyout(&wakeupmon_args, uap->arg, sizeof(wakeupmon_args));
+		break;
+	case RLIMIT_CPU_USAGE_MONITOR:
+		flags = (uint32_t)uap->arg;
+		error = mach_to_bsd_rv(task_cpu_usage_monitor_ctl(targetp->task, &flags));
+		break;
+	case 3:
+		/* ARM32 packs a thread CPU percentage and a refill period in ms. */
+		flags = (uint32_t)uap->arg;
+		if (uap->pid != -1 || (flags & 0xfc) > 99) {
+			error = EINVAL;
+			break;
+		}
+		error = mach_to_bsd_rv(thread_set_cpulimit(THREAD_CPULIMIT_BLOCK,
+		    (uint8_t)flags, (uint64_t)(flags >> 8) * NSEC_PER_MSEC));
+		break;
+	default:
+		error = EINVAL;
+		break;
+	}
+out:
+	proc_rele(targetp);
+	kauth_cred_unref(&target_cred);
+	if (error)
+		*retval = -1;
+	return (error);
+}
 
 /*
  * Limits on the number of open files per process, and the number
@@ -1184,69 +1261,142 @@ proc_limitreplace(proc_t p)
  *		EINVAL				Invalid command or invalid policy arguments
  *
  */
+static int iopolicysys_disk(struct proc *, int, int, int, struct _iopol_param_t *);
+static int iopolicysys_vfs(struct proc *, int, int, int, struct _iopol_param_t *);
+
 int
-iopolicysys(__unused struct proc *p, __unused struct iopolicysys_args *uap, __unused int32_t *retval)
+iopolicysys(struct proc *p, struct iopolicysys_args *uap, __unused int32_t *retval)
 {
-	int	error = 0;
+	int     error = 0;
 	struct _iopol_param_t iop_param;
-	int processwide = 0;
 
 	if ((error = copyin(uap->arg, &iop_param, sizeof(iop_param))) != 0)
 		goto out;
 
-	if (iop_param.iop_iotype != IOPOL_TYPE_DISK) {
-		error = EINVAL;
-		goto out;
-	}
-
-	switch (iop_param.iop_scope) {
-	case IOPOL_SCOPE_PROCESS:
-		processwide = 1;
-		break;
-	case IOPOL_SCOPE_THREAD:
-		processwide = 0;
-		break;
-	default:
-		error = EINVAL;
-		goto out;
-	}
-		
-	switch(uap->cmd) {
-	case IOPOL_CMD_SET:
-		switch (iop_param.iop_policy) {
-		case IOPOL_DEFAULT:
-		case IOPOL_NORMAL:
-		case IOPOL_THROTTLE:
-		case IOPOL_PASSIVE:
-		case IOPOL_UTILITY:
-			if(processwide != 0)
-				proc_apply_task_diskacc(current_task(), iop_param.iop_policy);
-			else
-				proc_apply_thread_selfdiskacc(iop_param.iop_policy);
-				
+	switch (iop_param.iop_iotype) {
+		case IOPOL_TYPE_DISK:
+			error = iopolicysys_disk(p, uap->cmd, iop_param.iop_scope, iop_param.iop_policy, &iop_param);
+			if (error)
+				goto out;
+			break;
+		case IOPOL_TYPE_VFS_HFS_CASE_SENSITIVITY:
+			error = iopolicysys_vfs(p, uap->cmd, iop_param.iop_scope, iop_param.iop_policy, &iop_param);
+			if (error)
+				goto out;
 			break;
 		default:
 			error = EINVAL;
 			goto out;
-		}
-		break;
-	
-	case IOPOL_CMD_GET:
-		if(processwide != 0)
-			iop_param.iop_policy = proc_get_task_disacc(current_task());
-		else
-			iop_param.iop_policy = proc_get_thread_selfdiskacc();
-			
-		error = copyout((caddr_t)&iop_param, uap->arg, sizeof(iop_param));
+	}
 
-		break;
-	default:
-		error = EINVAL; // unknown command
-		break;
+	/* Individual iotype handlers are expected to update iop_param, if requested with a GET command */
+	if (uap->cmd == IOPOL_CMD_GET) {
+		error = copyout((caddr_t)&iop_param, uap->arg, sizeof(iop_param));
+		if (error)
+			goto out;
 	}
 
 out:
-	*retval = error;
+	return (error);
+}
+
+static int
+iopolicysys_disk(struct proc *p __unused, int cmd, int scope, int policy, struct _iopol_param_t *iop_param)
+{
+	thread_t thread;
+
+	switch (scope) {
+	case IOPOL_SCOPE_PROCESS:
+		thread = THREAD_NULL;
+		break;
+	case IOPOL_SCOPE_THREAD:
+		thread = current_thread();
+		break;
+	case IOPOL_SCOPE_DARWIN_BG:
+		/* This scope is not exposed by the original embedded ARM kernel. */
+		return ENOTSUP;
+	default:
+		return EINVAL;
+	}
+	switch (cmd) {
+	case IOPOL_CMD_SET:
+		if (policy == IOPOL_DEFAULT)
+			policy = IOPOL_IMPORTANT;
+		else if (policy < IOPOL_IMPORTANT || policy > IOPOL_STANDARD)
+			return EINVAL;
+		if (thread == THREAD_NULL)
+			return proc_apply_task_diskacc(current_task(), policy);
+		return proc_apply_thread_selfdiskacc(policy);
+	case IOPOL_CMD_GET:
+		iop_param->iop_policy = proc_get_task_policy(current_task(), thread,
+		    TASK_POLICY_INTERNAL, TASK_POLICY_IOPOL);
+		return 0;
+	default:
+		return EINVAL;
+	}
+}
+
+static int
+iopolicysys_vfs(struct proc *p, int cmd, int scope, int policy, struct _iopol_param_t *iop_param)
+{
+	int			error = 0;
+
+	/* Validate scope */
+	switch (scope) {
+		case IOPOL_SCOPE_PROCESS:
+			/* Only process OK */
+			break;
+		default:
+			error = EINVAL;
+			goto out;
+	}
+
+	/* Validate policy */
+	if (cmd == IOPOL_CMD_SET) {
+		switch (policy) {
+			case IOPOL_VFS_HFS_CASE_SENSITIVITY_DEFAULT:
+				/* fall-through */
+			case IOPOL_VFS_HFS_CASE_SENSITIVITY_FORCE_CASE_SENSITIVE:
+				/* These policies are OK */
+				break;
+			default:
+				error = EINVAL;
+				goto out;
+		}
+	}
+
+	/* Perform command */
+	switch(cmd) {
+		case IOPOL_CMD_SET:
+			if (0 == kauth_cred_issuser(kauth_cred_get())) {
+				error = EPERM;
+				goto out;
+			}
+
+			switch (policy) {
+				case IOPOL_VFS_HFS_CASE_SENSITIVITY_DEFAULT:
+					OSBitAndAtomic16(~((uint32_t)P_VFS_IOPOLICY_FORCE_HFS_CASE_SENSITIVITY), &p->p_vfs_iopolicy);
+					break;
+				case IOPOL_VFS_HFS_CASE_SENSITIVITY_FORCE_CASE_SENSITIVE:
+					OSBitOrAtomic16((uint32_t)P_VFS_IOPOLICY_FORCE_HFS_CASE_SENSITIVITY, &p->p_vfs_iopolicy);
+					break;
+				default:
+					error = EINVAL;
+					goto out;
+			}
+			
+			break;
+		case IOPOL_CMD_GET:
+			iop_param->iop_policy = (p->p_vfs_iopolicy & P_VFS_IOPOLICY_FORCE_HFS_CASE_SENSITIVITY)
+				? IOPOL_VFS_HFS_CASE_SENSITIVITY_FORCE_CASE_SENSITIVE
+				: IOPOL_VFS_HFS_CASE_SENSITIVITY_DEFAULT;
+			break;
+		default:
+			error = EINVAL; /* unknown command */
+			break;
+	}
+
+out:
 	return (error);
 }
 
@@ -1256,7 +1406,7 @@ boolean_t thread_is_io_throttled(void);
 boolean_t
 thread_is_io_throttled(void) 
 {
-	return(proc_get_task_selfdiskacc() == IOPOL_THROTTLE);
+	return proc_get_effective_thread_policy(current_thread(), TASK_POLICY_IO) >= THROTTLE_LEVEL_THROTTLED;
 }
 
 void
@@ -1314,3 +1464,164 @@ proc_restore_task_networkbg_internal(proc_t p, thread_t thread)
 	}
 }
 
+
+
+int fill_task_rusage_v2(task_t, struct rusage_info_v2 *);
+
+void
+update_rusage_info_child(struct rusage_info_child *ri, struct rusage_info_v2 *ri2)
+{
+	ri->ri_child_user_time += (ri2->ri_user_time +
+					ri2->ri_child_user_time);
+	ri->ri_child_system_time += (ri2->ri_system_time +
+					ri2->ri_child_system_time);
+	ri->ri_child_pkg_idle_wkups += (ri2->ri_pkg_idle_wkups +
+					ri2->ri_child_pkg_idle_wkups);
+	ri->ri_child_interrupt_wkups += (ri2->ri_interrupt_wkups +
+					ri2->ri_child_interrupt_wkups);
+	ri->ri_child_pageins += (ri2->ri_pageins +
+					ri2->ri_child_pageins);
+	ri->ri_child_elapsed_abstime += ((ri2->ri_proc_exit_abstime -
+		ri2->ri_proc_start_abstime) + ri2->ri_child_elapsed_abstime);
+}
+
+void
+gather_rusage_info_v2(proc_t p, struct rusage_info_v2 *ru, int flavor)
+{
+	struct rusage_info_child *ri_child;
+
+	assert(p->p_stats != NULL);
+	switch(flavor) {
+	case RUSAGE_INFO_V2:
+		ru->ri_diskio_bytesread = p->p_stats->ri_diskiobytes.ri_bytesread;
+		ru->ri_diskio_byteswritten = p->p_stats->ri_diskiobytes.ri_byteswritten;
+		/* fall through */
+
+	case RUSAGE_INFO_V1:
+		/*
+		 * p->p_stats->ri_child statistics are protected under proc lock.
+		 */
+		proc_lock(p);
+
+		ri_child = &(p->p_stats->ri_child);
+		ru->ri_child_user_time = ri_child->ri_child_user_time;
+		ru->ri_child_system_time = ri_child->ri_child_system_time;
+		ru->ri_child_pkg_idle_wkups = ri_child->ri_child_pkg_idle_wkups;
+		ru->ri_child_interrupt_wkups = ri_child->ri_child_interrupt_wkups;
+		ru->ri_child_pageins = ri_child->ri_child_pageins;
+		ru->ri_child_elapsed_abstime = ri_child->ri_child_elapsed_abstime;
+
+		proc_unlock(p);
+		/* fall through */
+
+	case RUSAGE_INFO_V0:
+		proc_getexecutableuuid(p, (unsigned char *)&ru->ri_uuid, sizeof (ru->ri_uuid));
+		fill_task_rusage_v2(p->task, ru);
+		ru->ri_proc_start_abstime = p->p_stats->ps_start;
+	}
+}
+
+static void
+rusage_info_v2_to_v0(struct rusage_info_v0 *ri_v0, struct rusage_info_v2 *ri_v2)
+{
+	memcpy(&ri_v0->ri_uuid[0], &ri_v2->ri_uuid[0], sizeof(ri_v0->ri_uuid));
+	ri_v0->ri_user_time = ri_v2->ri_user_time;
+	ri_v0->ri_system_time = ri_v2->ri_system_time;
+	ri_v0->ri_pkg_idle_wkups = ri_v2->ri_pkg_idle_wkups;
+	ri_v0->ri_interrupt_wkups = ri_v2->ri_interrupt_wkups;
+	ri_v0->ri_pageins = ri_v2->ri_pageins;
+	ri_v0->ri_wired_size = ri_v2->ri_wired_size;
+	ri_v0->ri_resident_size = ri_v2->ri_resident_size;
+	ri_v0->ri_phys_footprint = ri_v2->ri_phys_footprint;
+	ri_v0->ri_proc_start_abstime = ri_v2->ri_proc_start_abstime;
+	ri_v0->ri_proc_exit_abstime = ri_v2->ri_proc_exit_abstime;
+}
+
+static void
+rusage_info_v2_to_v1(struct rusage_info_v1 *ri_v1, struct rusage_info_v2 *ri_v2)
+{
+	memcpy(&ri_v1->ri_uuid[0], &ri_v2->ri_uuid[0], sizeof(ri_v1->ri_uuid));
+	ri_v1->ri_user_time = ri_v2->ri_user_time;
+	ri_v1->ri_system_time = ri_v2->ri_system_time;
+	ri_v1->ri_pkg_idle_wkups = ri_v2->ri_pkg_idle_wkups;
+	ri_v1->ri_interrupt_wkups = ri_v2->ri_interrupt_wkups;
+	ri_v1->ri_pageins = ri_v2->ri_pageins;
+	ri_v1->ri_wired_size = ri_v2->ri_wired_size;
+	ri_v1->ri_resident_size = ri_v2->ri_resident_size;
+	ri_v1->ri_phys_footprint = ri_v2->ri_phys_footprint;
+	ri_v1->ri_proc_start_abstime = ri_v2->ri_proc_start_abstime;
+	ri_v1->ri_proc_exit_abstime = ri_v2->ri_proc_exit_abstime;
+	ri_v1->ri_child_user_time = ri_v2->ri_child_user_time;
+	ri_v1->ri_child_system_time = ri_v2->ri_child_system_time;
+	ri_v1->ri_child_pkg_idle_wkups = ri_v2->ri_child_pkg_idle_wkups;
+	ri_v1->ri_child_interrupt_wkups = ri_v2->ri_child_interrupt_wkups;
+	ri_v1->ri_child_pageins = ri_v2->ri_child_pageins;
+	ri_v1->ri_child_elapsed_abstime = ri_v2->ri_child_elapsed_abstime;
+}
+
+int
+proc_get_rusage(proc_t p, int flavor, user_addr_t buffer, int is_zombie)
+{
+	struct rusage_info_v0 ri_v0;
+	struct rusage_info_v1 ri_v1;
+	struct rusage_info_v2 ri_v2;
+
+	int error = 0;
+
+	/* A zombie can outlive a failed allocation of its cached statistics. */
+	if (is_zombie && p->p_ru == NULL &&
+	    flavor >= RUSAGE_INFO_V0 && flavor <= RUSAGE_INFO_V2)
+		return (ENOMEM);
+
+	switch (flavor) {
+	case RUSAGE_INFO_V0:
+		/*
+		 * If task is still alive, collect info from the live task itself.
+		 * Otherwise, look to the cached info in the zombie proc.
+		 */
+		if (p->p_ru == NULL) {
+			gather_rusage_info_v2(p, &ri_v2, flavor);
+			ri_v2.ri_proc_exit_abstime = 0;
+			rusage_info_v2_to_v0(&ri_v0, &ri_v2);
+		} else {
+			rusage_info_v2_to_v0(&ri_v0, &p->p_ru->ri);
+		}
+		error = copyout(&ri_v0, buffer, sizeof (ri_v0));
+		break;
+
+	case RUSAGE_INFO_V1:
+		/*
+		 * If task is still alive, collect info from the live task itself.
+		 * Otherwise, look to the cached info in the zombie proc.
+		 */
+		if (p->p_ru == NULL) {
+			gather_rusage_info_v2(p, &ri_v2, flavor);
+			ri_v2.ri_proc_exit_abstime = 0;
+			rusage_info_v2_to_v1(&ri_v1, &ri_v2);
+		} else {
+			rusage_info_v2_to_v1(&ri_v1, &p->p_ru->ri);
+		}
+		error = copyout(&ri_v1, buffer, sizeof (ri_v1));
+		break;
+
+	case RUSAGE_INFO_V2:
+		/*
+		 * If task is still alive, collect info from the live task itself.
+		 * Otherwise, look to the cached info in the zombie proc.
+		 */
+		if (p->p_ru == NULL) {
+			gather_rusage_info_v2(p, &ri_v2, flavor);
+			ri_v2.ri_proc_exit_abstime = 0;
+		} else {
+			ri_v2 = p->p_ru->ri;
+		}
+		error = copyout(&ri_v2, buffer, sizeof (ri_v2));
+		break;
+
+	default:
+		error = EINVAL;
+		break;
+	}
+
+	return (error);
+}

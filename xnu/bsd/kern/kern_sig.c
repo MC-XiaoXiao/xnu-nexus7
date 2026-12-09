@@ -2948,6 +2948,7 @@ bsd_ast(thread_t thread)
 
 	if (p == NULL)
 		return;
+	fd_guard_userret(p);
 
 	if ((p->p_flag & P_OWEUPC) && (p->p_flag & P_PROFIL)) {
 		pc = get_useraddr();

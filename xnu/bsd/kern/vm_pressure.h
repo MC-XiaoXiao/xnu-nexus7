@@ -40,8 +40,13 @@ void vm_knote_unregister(struct knote *);
 void consider_vm_pressure_events(void);
 void vm_pressure_proc_cleanup(proc_t);
 
-#if CONFIG_MEMORYSTATUS && (DEVELOPMENT || DEBUG)
+#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM
 boolean_t vm_dispatch_pressure_note_to_pid(pid_t pid);
+#endif
+
+#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM
+void vm_find_pressure_foreground_candidates(void);
+void vm_find_pressure_candidate(void);
 #endif
 
 #endif /* VM_PRESSURE_H */

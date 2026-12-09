@@ -350,13 +350,14 @@ struct	proc {
 
 	struct klist p_klist;  /* knote list (PL ?)*/
 
-	struct	rusage *p_ru;	/* Exit information. (PL) */
+	struct	rusage_superset *p_ru;	/* Exit information. (PL) */
 	int		p_sigwaitcnt;
 	thread_t 	p_signalholder;
 	thread_t 	p_transholder;
 
 	/* DEPRECATE following field  */
 	u_short	p_acflag;	/* Accounting flags. */
+	volatile u_short p_vfs_iopolicy;	/* VFS I/O policy flags. */
 
 	struct lctx *p_lctx;		/* Pointer to login context. */
 	LIST_ENTRY(proc) p_lclist;	/* List of processes in lctx. */
@@ -455,6 +456,9 @@ struct	proc {
 
 /* additional process flags */
 #define P_LADVLOCK		0x01
+
+/* p_vfs_iopolicy flags */
+#define P_VFS_IOPOLICY_FORCE_HFS_CASE_SENSITIVITY 0x0001
 
 /* defns for proc_iterate */
 #define PROC_ALLPROCLIST        1		/* walk the allproc list (procs not exited yet) */

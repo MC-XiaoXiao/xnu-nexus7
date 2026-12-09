@@ -211,7 +211,10 @@
 #define	M_IP6MOPTS	113	/* IPv6 multicast options */
 #define	M_IP6MSOURCE	114	/* IPv6 multicast MLD-layer source filter */
 
-#define	M_LAST		115	/* Must be last type + 1 */
+#define M_PROC_UUID_POLICY 115	/* Executable UUID policy entries */
+#define M_FLOW_DIVERT_PCB 116	/* Flow divert control blocks */
+#define M_FLOW_DIVERT_GROUP 117	/* Flow divert control groups */
+#define	M_LAST		118	/* Must be last type + 1 */
 
 #else /* BSD_KERNEL_PRIVATE */
 

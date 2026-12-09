@@ -2809,7 +2809,8 @@ sysctl_setthread_cpupercent
 	/*
 	 * If the caller is specifying a percentage of 0, this will unset the CPU limit, if present.
 	 */
-	if ((kret = thread_set_cpulimit(THREAD_CPULIMIT_BLOCK, percent, ms_refill * NSEC_PER_MSEC)) != 0)
+	if ((kret = thread_set_cpulimit(percent == 0 ? THREAD_CPULIMIT_DISABLE :
+	    THREAD_CPULIMIT_BLOCK, percent, (uint64_t)ms_refill * NSEC_PER_MSEC)) != 0)
 		return (EIO);
 	
 	return (0);

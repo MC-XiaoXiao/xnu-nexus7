@@ -112,6 +112,9 @@
 #include <sys/ubc_internal.h>		/* ubc_map() */
 #include <sys/spawn.h>
 #include <sys/spawn_internal.h>
+#if defined(__arm__)
+#include <arm/user_abi.h>
+#endif
 #include <sys/codesign.h>
 #include <crypto/sha1.h>
 
@@ -215,6 +218,8 @@ extern struct savearea *get_user_regs(thread_t);
 
 extern vm_map_t bsd_pageable_map;
 extern struct fileops vnops;
+
+static int exec_handle_spawnattr_apptype(proc_t p, int type);
 
 #if BOARD_CONFIG_ARMPBA8
 #include <libkern/OSAtomic.h>
@@ -899,7 +904,8 @@ grade:
 	if (load_result.csflags & CS_VALID) {
 		imgp->ip_csflags |= load_result.csflags &
 			(CS_VALID|
-			 CS_HARD|CS_KILL|CS_EXEC_SET_HARD|CS_EXEC_SET_KILL);
+			 CS_HARD|CS_KILL|CS_ENFORCEMENT|
+			 CS_EXEC_SET_HARD|CS_EXEC_SET_KILL|CS_EXEC_SET_ENFORCEMENT);
 	} else {
 		imgp->ip_csflags &= ~CS_VALID;
 	}
@@ -908,6 +914,8 @@ grade:
 		imgp->ip_csflags |= CS_HARD;
 	if (p->p_csflags & CS_EXEC_SET_KILL)
 		imgp->ip_csflags |= CS_KILL;
+	if (p->p_csflags & CS_EXEC_SET_ENFORCEMENT)
+		imgp->ip_csflags |= CS_ENFORCEMENT;
 
 
 	/*
@@ -1143,54 +1151,59 @@ grade:
 			proc_unlock(p);
 			(void) task_suspend(p->task);
 		}
+		if (psa->psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK) {
+			(void)exec_handle_spawnattr_apptype(p, psa->psa_apptype);
+		} else {
 #if CONFIG_EMBEDDED
-		if ((psa->psa_flags & POSIX_SPAWN_IOS_RESV1_APP_START) || (psa->psa_flags & POSIX_SPAWN_IOS_APPLE_DAEMON_START) || (psa->psa_flags & POSIX_SPAWN_IOS_APP_START)) {
-			if ((psa->psa_flags & POSIX_SPAWN_IOS_RESV1_APP_START))
-				apptype = PROC_POLICY_IOS_RESV1_APPTYPE;
-			else if (psa->psa_flags & POSIX_SPAWN_IOS_APPLE_DAEMON_START)
-				apptype = PROC_POLICY_IOS_APPLE_DAEMON;
-			else if (psa->psa_flags & POSIX_SPAWN_IOS_APP_START)
-				apptype = PROC_POLICY_IOS_APPTYPE;
-			else
-				apptype = PROC_POLICY_OSX_APPTYPE_NONE;
-			proc_set_task_apptype(p->task, apptype, imgp->ip_new_thread);
-			if (apptype == PROC_POLICY_IOS_RESV1_APPTYPE)
-				proc_apply_task_networkbg_internal(p, NULL);
-			}
+			if ((psa->psa_flags & POSIX_SPAWN_IOS_RESV1_APP_START) || (psa->psa_flags & POSIX_SPAWN_IOS_APPLE_DAEMON_START) || (psa->psa_flags & POSIX_SPAWN_IOS_APP_START)) {
+				if ((psa->psa_flags & POSIX_SPAWN_IOS_RESV1_APP_START))
+					apptype = PROC_POLICY_IOS_RESV1_APPTYPE;
+				else if (psa->psa_flags & POSIX_SPAWN_IOS_APPLE_DAEMON_START)
+					apptype = PROC_POLICY_IOS_APPLE_DAEMON;
+				else if (psa->psa_flags & POSIX_SPAWN_IOS_APP_START)
+					apptype = PROC_POLICY_IOS_APPTYPE;
+				else
+					apptype = PROC_POLICY_OSX_APPTYPE_NONE;
+				proc_set_task_apptype_legacy(p->task, apptype, imgp->ip_new_thread);
+				if (apptype == PROC_POLICY_IOS_RESV1_APPTYPE)
+					proc_apply_task_networkbg_internal(p, NULL);
+				}
 
-		if (psa->psa_apptype & POSIX_SPAWN_APPTYPE_IOS_APPLEDAEMON) {
-			apptype = PROC_POLICY_IOS_APPLE_DAEMON;
-			proc_set_task_apptype(p->task, apptype, imgp->ip_new_thread);
-		}
+			if (psa->psa_apptype & POSIX_SPAWN_APPTYPE_IOS_APPLEDAEMON) {
+				apptype = PROC_POLICY_IOS_APPLE_DAEMON;
+				proc_set_task_apptype_legacy(p->task, apptype, imgp->ip_new_thread);
+			}
 #else /* CONFIG_EMBEDDED */
-		if ((psa->psa_flags & POSIX_SPAWN_OSX_TALAPP_START) || (psa->psa_flags & POSIX_SPAWN_OSX_DBCLIENT_START)) {
-			if ((psa->psa_flags & POSIX_SPAWN_OSX_TALAPP_START))
-				apptype = PROC_POLICY_OSX_APPTYPE_TAL;
-			else if (psa->psa_flags & POSIX_SPAWN_OSX_DBCLIENT_START)
-				apptype = PROC_POLICY_OSX_APPTYPE_DBCLIENT;
-			else
-				apptype = PROC_POLICY_OSX_APPTYPE_NONE;
-			proc_set_task_apptype(p->task, apptype, NULL);
-			if ((apptype == PROC_POLICY_OSX_APPTYPE_TAL) || 
-				(apptype == PROC_POLICY_OSX_APPTYPE_DBCLIENT)) {
-				proc_apply_task_networkbg_internal(p, NULL);
+			if ((psa->psa_flags & POSIX_SPAWN_OSX_TALAPP_START) || (psa->psa_flags & POSIX_SPAWN_OSX_DBCLIENT_START)) {
+				if ((psa->psa_flags & POSIX_SPAWN_OSX_TALAPP_START))
+					apptype = PROC_POLICY_OSX_APPTYPE_TAL;
+				else if (psa->psa_flags & POSIX_SPAWN_OSX_DBCLIENT_START)
+					apptype = PROC_POLICY_OSX_APPTYPE_DBCLIENT;
+				else
+					apptype = PROC_POLICY_OSX_APPTYPE_NONE;
+				proc_set_task_apptype_legacy(p->task, apptype, NULL);
+				if ((apptype == PROC_POLICY_OSX_APPTYPE_TAL) ||
+					(apptype == PROC_POLICY_OSX_APPTYPE_DBCLIENT)) {
+					proc_apply_task_networkbg_internal(p, NULL);
+				}
 			}
-		}
-		if ((psa->psa_apptype & POSIX_SPAWN_APPTYPE_OSX_TAL) ||
-				(psa->psa_apptype & POSIX_SPAWN_APPTYPE_OSX_WIDGET)) {
-			if ((psa->psa_apptype & POSIX_SPAWN_APPTYPE_OSX_TAL))
-				apptype = PROC_POLICY_OSX_APPTYPE_TAL;
-			else if (psa->psa_flags & POSIX_SPAWN_APPTYPE_OSX_WIDGET)
-				apptype = PROC_POLICY_OSX_APPTYPE_DBCLIENT;
-			else
-				apptype = PROC_POLICY_OSX_APPTYPE_NONE;
-			proc_set_task_apptype(p->task, apptype, imgp->ip_new_thread);
-			if ((apptype == PROC_POLICY_OSX_APPTYPE_TAL) || 
-				(apptype == PROC_POLICY_OSX_APPTYPE_DBCLIENT)) {
-				proc_apply_task_networkbg_internal(p, NULL);
+			if ((psa->psa_apptype & POSIX_SPAWN_APPTYPE_OSX_TAL) ||
+					(psa->psa_apptype & POSIX_SPAWN_APPTYPE_OSX_WIDGET)) {
+				if ((psa->psa_apptype & POSIX_SPAWN_APPTYPE_OSX_TAL))
+					apptype = PROC_POLICY_OSX_APPTYPE_TAL;
+				else if (psa->psa_flags & POSIX_SPAWN_APPTYPE_OSX_WIDGET)
+					apptype = PROC_POLICY_OSX_APPTYPE_DBCLIENT;
+				else
+					apptype = PROC_POLICY_OSX_APPTYPE_NONE;
+				proc_set_task_apptype_legacy(p->task, apptype, imgp->ip_new_thread);
+				if ((apptype == PROC_POLICY_OSX_APPTYPE_TAL) ||
+					(apptype == PROC_POLICY_OSX_APPTYPE_DBCLIENT)) {
+					proc_apply_task_networkbg_internal(p, NULL);
+				}
 			}
-		}
 #endif /* CONFIG_EMBEDDED */
+		}
+
 	}
 
 	/*
@@ -1375,6 +1388,13 @@ encapsulated_binary:
 			}
 			mac_vnode_label_copy(imgp->ip_vp->v_label,
 					     imgp->ip_scriptlabelp);
+
+			/* Hold the script vnode through the credential transition. */
+			if (imgp->ip_scriptvp != NULL)
+				vnode_put(imgp->ip_scriptvp);
+			imgp->ip_scriptvp = NULL;
+			if (vnode_getwithref(imgp->ip_vp) == 0)
+				imgp->ip_scriptvp = imgp->ip_vp;
 #endif
 
 			nameidone(&nd);
@@ -1431,8 +1451,39 @@ bad_notrans:
  * 		EINVAL			Failure
  * 		ENOTSUP			Illegal posix_spawn attr flag was set
  */
+static int
+exec_handle_spawnattr_apptype(proc_t p, int type)
+{
+	int apptype;
+
+	switch (type & POSIX_SPAWN_PROC_TYPE_MASK) {
+	case POSIX_SPAWN_PROC_TYPE_APP_DEFAULT:
+		apptype = TASK_APPTYPE_APP_DEFAULT;
+		break;
+	case POSIX_SPAWN_PROC_TYPE_APP_TAL:
+		apptype = TASK_APPTYPE_APP_TAL;
+		break;
+	case POSIX_SPAWN_PROC_TYPE_DAEMON_STANDARD:
+		apptype = TASK_APPTYPE_DAEMON_STANDARD;
+		break;
+	case POSIX_SPAWN_PROC_TYPE_DAEMON_INTERACTIVE:
+		apptype = TASK_APPTYPE_DAEMON_INTERACTIVE;
+		break;
+	case POSIX_SPAWN_PROC_TYPE_DAEMON_BACKGROUND:
+		apptype = TASK_APPTYPE_DAEMON_BACKGROUND;
+		break;
+	case POSIX_SPAWN_PROC_TYPE_DAEMON_ADAPTIVE:
+		apptype = TASK_APPTYPE_DAEMON_ADAPTIVE;
+		break;
+	default:
+		return 0;
+	}
+	proc_set_task_apptype(p->task, apptype);
+	return 0;
+}
+
 static errno_t
-exec_handle_port_actions(struct image_params *imgp, short psa_flags)
+exec_handle_port_actions(struct image_params *imgp, short psa_flags, ipc_port_t *watchports)
 {
 	_posix_spawn_port_actions_t pacts = imgp->ip_px_spa;
 	proc_t p = vfs_context_proc(imgp->ip_vfs_context);
@@ -1444,26 +1495,10 @@ exec_handle_port_actions(struct image_params *imgp, short psa_flags)
 
 	for (i = 0; i < pacts->pspa_count; i++) {
 		act = &pacts->pspa_actions[i];
-#if IOS7_COMPAT_PLATFORM
-        {
-            if (ios7_compat_vmabi_enabled()) {
 #if BOARD_CONFIG_ARMPBA8
-                if (p->p_pid < 32)
-                    printf("IOS7LAB spawn_port pid=%d index=%d type=%d port=%x which=%d flags=%x\n",
-                           p->p_pid, i, act->port_type, act->new_port, act->which, (unsigned short)psa_flags);
-#endif
-                /* Apple added PSPA_IMP_WATCHPORTS=3 as an importance hint.
-                 * This private UI lab omits priority donation while retaining
-                 * the special/exception/audit port actions below. */
-                if ((int)act->port_type == 3) {
-#if BOARD_CONFIG_ARMPBA8
-                    if (p->p_pid < 32)
-                        printf("IOS7LAB spawn priority-watch hint bypassed\n");
-#endif
-                    continue;
-                }
-            }
-        }
+		if (p->p_pid < 32)
+			printf("IOS7LAB spawn_port pid=%d index=%d type=%d port=%x which=%d flags=%x\n",
+			    p->p_pid, i, act->port_type, act->new_port, act->which, (unsigned short)psa_flags);
 #endif
 
 		if (ipc_object_copyin(get_task_ipcspace(current_task()),
@@ -1501,11 +1536,10 @@ exec_handle_port_actions(struct image_params *imgp, short psa_flags)
 			break;
 #endif
 		case PSPA_IMP_WATCHPORTS:
-			/* iOS 6 launchd supplies these even for interactive daemons.
-			 * Match Apple's non-adaptive spawn path: validate COPY_SEND
-			 * above, then release it. This kernel has no importance-watch
-			 * machinery, so it cannot donate priority to adaptive tasks. */
-			ipc_port_release_send(port);
+			if (watchports != NULL)
+				watchports[i] = port;
+			else
+				ipc_port_release_send(port);
 			break;
 		default:
 			ret = EINVAL;
@@ -1716,6 +1750,214 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
 }
 
 
+#if CONFIG_MACF
+/*
+ * exec_spawnattr_getmacpolicyinfo
+ */
+void *
+exec_spawnattr_getmacpolicyinfo(const void *macextensions, const char *policyname, size_t *lenp)
+{
+	const struct _posix_spawn_mac_policy_extensions *psmx = macextensions;
+	int i;
+
+	if (psmx == NULL)
+		return NULL;
+
+	for (i = 0; i < psmx->psmx_count; i++) {
+		const _ps_mac_policy_extension_t *extension = &psmx->psmx_extensions[i];
+		if (strncmp(extension->policyname, policyname, sizeof(extension->policyname)) == 0) {
+			if (lenp != NULL)
+				*lenp = extension->datalen;
+			return extension->datap;
+		}
+	}
+
+	if (lenp != NULL)
+		*lenp = 0;
+	return NULL;
+}
+
+static int
+spawn_copyin_macpolicyinfo(const struct user__posix_spawn_args_desc *px_args, _posix_spawn_mac_policy_extensions_t *psmxp)
+{
+	_posix_spawn_mac_policy_extensions_t psmx = NULL;
+	int error = 0;
+	int copycnt = 0;
+	int i = 0;
+
+	*psmxp = NULL;
+
+	if (px_args->mac_extensions_size < PS_MAC_EXTENSIONS_SIZE(1) ||
+	    px_args->mac_extensions_size > PAGE_SIZE) {
+		error = EINVAL;
+		goto bad;
+	}
+
+	MALLOC(psmx, _posix_spawn_mac_policy_extensions_t, px_args->mac_extensions_size, M_TEMP, M_WAITOK);
+	if (psmx == NULL) {
+		error = ENOMEM;
+		goto bad;
+	}
+	if ((error = copyin(px_args->mac_extensions, psmx, px_args->mac_extensions_size)) != 0)
+		goto bad;
+
+	if (psmx->psmx_count < 0 || (size_t)psmx->psmx_count >
+	    (px_args->mac_extensions_size - PS_MAC_EXTENSIONS_SIZE(0)) /
+	    sizeof (_ps_mac_policy_extension_t)) {
+		error = EINVAL;
+		goto bad;
+	}
+
+	for (i = 0; i < psmx->psmx_count; i++) {
+		_ps_mac_policy_extension_t *extension = &psmx->psmx_extensions[i];
+		if (extension->datalen == 0 || extension->datalen > PAGE_SIZE) {
+			error = EINVAL;
+			goto bad;
+		}
+	}
+
+	for (copycnt = 0; copycnt < psmx->psmx_count; copycnt++) {
+		_ps_mac_policy_extension_t *extension = &psmx->psmx_extensions[copycnt];
+		void *data = NULL;
+
+		MALLOC(data, void *, extension->datalen, M_TEMP, M_WAITOK);
+		if (data == NULL) {
+			error = ENOMEM;
+			goto bad;
+		}
+		if ((error = copyin((user_addr_t)extension->data, data,
+		    extension->datalen)) != 0) {
+			FREE(data, M_TEMP);
+			goto bad;
+		}
+		extension->datap = data;
+	}
+
+	*psmxp = psmx;
+	return 0;
+
+bad:
+	if (psmx != NULL) {
+		for (i = 0; i < copycnt; i++)
+			FREE(psmx->psmx_extensions[i].datap, M_TEMP);
+		FREE(psmx, M_TEMP);
+	}
+	return error;
+}
+
+static void
+spawn_free_macpolicyinfo(_posix_spawn_mac_policy_extensions_t psmx)
+{
+	int i;
+
+	if (psmx == NULL)
+		return;
+	for (i = 0; i < psmx->psmx_count; i++)
+		FREE(psmx->psmx_extensions[i].datap, M_TEMP);
+	FREE(psmx, M_TEMP);
+}
+#endif /* CONFIG_MACF */
+
+
+static boolean_t
+exec_spawnattr_is_v2(int is_64)
+{
+#if defined(__arm__)
+	return !is_64 && arm_user_abi_is_ios7();
+#else
+#pragma unused(is_64)
+	return FALSE;
+#endif
+}
+
+static int
+exec_copyin_spawnargs(user_addr_t address, int is_64,
+	struct user__posix_spawn_args_desc *args)
+{
+	int error;
+
+	bzero(args, sizeof(*args));
+	if (exec_spawnattr_is_v2(is_64)) {
+		struct user32__posix_spawn_args_desc_v2 args32;
+
+		error = copyin(address, &args32, sizeof(args32));
+		if (error)
+			return error;
+		args->attr_size = args32.attr_size;
+		args->attrp = CAST_USER_ADDR_T(args32.attrp);
+		args->file_actions_size = args32.file_actions_size;
+		args->file_actions = CAST_USER_ADDR_T(args32.file_actions);
+		args->port_actions_size = args32.port_actions_size;
+		args->port_actions = CAST_USER_ADDR_T(args32.port_actions);
+		args->mac_extensions_size = args32.mac_extensions_size;
+		args->mac_extensions = CAST_USER_ADDR_T(args32.mac_extensions);
+		return 0;
+	}
+	if (is_64)
+		return copyin(address, args,
+		    __offsetof(struct user__posix_spawn_args_desc, mac_extensions_size));
+	else {
+		struct user32__posix_spawn_args_desc args32;
+
+		error = copyin(address, &args32, sizeof(args32));
+		if (error)
+			return error;
+		args->attr_size = args32.attr_size;
+		args->attrp = CAST_USER_ADDR_T(args32.attrp);
+		args->file_actions_size = args32.file_actions_size;
+		args->file_actions = CAST_USER_ADDR_T(args32.file_actions);
+		args->port_actions_size = args32.port_actions_size;
+		args->port_actions = CAST_USER_ADDR_T(args32.port_actions);
+		return 0;
+	}
+}
+
+static int
+exec_copyin_spawnattr(user_addr_t address, int is_64,
+	struct _posix_spawnattr *attr)
+{
+	int error;
+
+	bzero(attr, sizeof(*attr));
+	if (exec_spawnattr_is_v2(is_64)) {
+		struct user32__posix_spawnattr attr32;
+
+		/* The descriptor carries the ports; do not import user pointers. */
+		error = copyin(address, &attr32,
+		    __offsetof(struct user32__posix_spawnattr, psa_ports));
+		if (error)
+			return error;
+		bcopy(&attr32, attr, __offsetof(struct user32__posix_spawnattr, psa_jetsam_flags));
+#if CONFIG_MEMORYSTATUS || CONFIG_EMBEDDED
+		attr->psa_jetsam_flags = attr32.psa_jetsam_flags;
+		attr->psa_priority = attr32.psa_priority;
+		attr->psa_high_water_mark = attr32.psa_high_water_mark;
+#endif
+		return 0;
+	}
+	error = copyin(address, attr, sizeof(*attr));
+	attr->psa_ports = NULL;
+	return error;
+}
+
+#if CONFIG_EMBEDDED
+static void
+exec_handle_jetsam_attrs(proc_t p, struct _posix_spawnattr *attr, int is_64)
+{
+	if (exec_spawnattr_is_v2(is_64)) {
+		if (attr->psa_jetsam_flags & POSIX_SPAWN_JETSAM_SET)
+			(void)memorystatus_update_priority(p, attr->psa_priority, 0,
+			    attr->psa_jetsam_flags & POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY,
+			    TRUE, attr->psa_high_water_mark,
+			    attr->psa_jetsam_flags & POSIX_SPAWN_JETSAM_HIWATER_BACKGROUND);
+	} else {
+		(void)memorystatus_list_change(
+		    attr->psa_jetsam_flags & POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY,
+		    p->p_pid, attr->psa_priority, -1, attr->psa_high_water_mark);
+	}
+}
+#endif
+
 /*
  * posix_spawn
  *
@@ -1763,6 +2005,8 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 	struct _posix_spawnattr px_sa;
 	_posix_spawn_file_actions_t px_sfap = NULL;
 	_posix_spawn_port_actions_t px_spap = NULL;
+	ipc_port_t *watchports = NULL;
+	int watchport_count = 0;
 	struct __kern_sigaction vec;
 	boolean_t spawn_no_exec = FALSE;
 	boolean_t proc_transit_set = TRUE;
@@ -1811,24 +2055,7 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 	imgp->ip_seg = (is_64 ? UIO_USERSPACE64 : UIO_USERSPACE32);
 
 	if (uap->adesc != USER_ADDR_NULL) {
-		if(is_64) {
-			error = copyin(uap->adesc, &px_args, sizeof(px_args));
-		} else {
-			struct user32__posix_spawn_args_desc px_args32;
-
-			error = copyin(uap->adesc, &px_args32, sizeof(px_args32));
-
-			/*
-			 * Convert arguments descriptor from external 32 bit
-			 * representation to internal 64 bit representation
-			 */
-			px_args.attr_size = px_args32.attr_size;
-			px_args.attrp = CAST_USER_ADDR_T(px_args32.attrp);
-			px_args.file_actions_size = px_args32.file_actions_size;
-			px_args.file_actions = CAST_USER_ADDR_T(px_args32.file_actions);
-			px_args.port_actions_size = px_args32.port_actions_size;
-			px_args.port_actions = CAST_USER_ADDR_T(px_args32.port_actions);
-		}
+		error = exec_copyin_spawnargs(uap->adesc, is_64, &px_args);
 		if (error)
 			goto bad;
 
@@ -1839,12 +2066,9 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
                        p->p_pid, (unsigned)px_args.attr_size, (unsigned)sizeof(px_sa),
                        (unsigned)px_args.file_actions_size, (unsigned)px_args.port_actions_size);
 #endif
-			/* 
-			 * This could lose some of the port_actions pointer, 
-			 * but we already have it from px_args. 
-			 */
-			if ((error = copyin(px_args.attrp, &px_sa, sizeof(px_sa))) != 0)
-			goto bad;
+			error = exec_copyin_spawnattr(px_args.attrp, is_64, &px_sa);
+			if (error)
+				goto bad;
 
 			imgp->ip_px_sa = &px_sa;
 		}
@@ -1895,6 +2119,17 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 				goto bad;
 			}
 		}
+		if (px_args.mac_extensions_size != 0) {
+#if CONFIG_MACF
+			error = spawn_copyin_macpolicyinfo(&px_args,
+			    (_posix_spawn_mac_policy_extensions_t *)&imgp->ip_px_smpx);
+#else
+			error = ENOTSUP;
+#endif
+			if (error != 0)
+				goto bad;
+		}
+
 	}
 
 	/* set uthread to parent */
@@ -1963,8 +2198,19 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 		 * The check for the POSIX_SPAWN_SETEXEC flag is done in 
 		 * exec_handle_port_actions().
 		 */
+		if (imgp->ip_px_sa != NULL &&
+		    (px_sa.psa_apptype & POSIX_SPAWN_PROC_TYPE_MASK) == POSIX_SPAWN_PROC_TYPE_DAEMON_ADAPTIVE &&
+		    px_spap->pspa_count != 0) {
+			watchport_count = px_spap->pspa_count;
+			MALLOC(watchports, ipc_port_t *, sizeof(*watchports) * watchport_count,
+			    M_TEMP, M_WAITOK | M_ZERO);
+			if (watchports == NULL) {
+				error = ENOMEM;
+				goto bad;
+			}
+		}
 		if ((error = exec_handle_port_actions(imgp,
-		    imgp->ip_px_sa != NULL ? px_sa.psa_flags : 0)) != 0) 
+		    imgp->ip_px_sa != NULL ? px_sa.psa_flags : 0, watchports)) != 0)
 			goto bad;
 	}
 
@@ -2144,6 +2390,21 @@ posix_spawn(proc_t ap, struct posix_spawn_args *uap, int32_t *retval)
 	}
 
 bad:
+	if (watchports != NULL) {
+		int i;
+
+		for (i = 0; i < watchport_count; i++) {
+			if (watchports[i] != IPC_PORT_NULL) {
+				int boost = 0;
+				if (!error)
+					task_add_importance_watchport(p->task, p->p_pid, watchports[i], &boost);
+				ipc_port_release_send(watchports[i]);
+			}
+		}
+		FREE(watchports, M_TEMP);
+		watchports = NULL;
+	}
+
 #if BOARD_CONFIG_ARMPBA8
 	if ((ios7lab_preferences_spawn || ios7lab_parent_spawn) && !ios7lab_spawn_reported)
 		printf("IOS7LAB spawn trace parent=%d child=%d preferences=%d stage=preactivate error=%d path=%s\n",
@@ -2182,10 +2443,8 @@ bad:
 		
 #if CONFIG_EMBEDDED
 		/* Has jetsam attributes? */
-		if (imgp->ip_px_sa != NULL) {
-        		memorystatus_list_change((px_sa.psa_jetsam_flags & POSIX_SPAWN_JETSAM_USE_EFFECTIVE_PRIORITY),
-        				p->p_pid, px_sa.psa_priority, -1, px_sa.psa_high_water_mark);
-		}
+		if (imgp->ip_px_sa != NULL)
+			exec_handle_jetsam_attrs(p, &px_sa, is_64);
 #endif
 	}
 
@@ -2237,6 +2496,8 @@ bad:
 	if (imgp != NULL) {
 		if (imgp->ip_vp)
 			vnode_put(imgp->ip_vp);
+		if (imgp->ip_scriptvp != NULL)
+			vnode_put(imgp->ip_scriptvp);
 		if (imgp->ip_strings)
 			execargs_free(imgp);
 		if (imgp->ip_px_sfa != NULL)
@@ -2245,6 +2506,8 @@ bad:
 			FREE(imgp->ip_px_spa, M_TEMP);
 		
 #if CONFIG_MACF
+		if (imgp->ip_px_smpx != NULL)
+			spawn_free_macpolicyinfo(imgp->ip_px_smpx);
 		if (imgp->ip_execlabelp)
 			mac_cred_label_free(imgp->ip_execlabelp);
 		if (imgp->ip_scriptlabelp)
@@ -2486,6 +2749,8 @@ __mac_execve(proc_t p, struct __mac_execve_args *uap, int32_t *retval)
 	}	
 	if (imgp->ip_vp != NULLVP)
 		vnode_put(imgp->ip_vp);
+	if (imgp->ip_scriptvp != NULL)
+		vnode_put(imgp->ip_scriptvp);
 	if (imgp->ip_strings)
 		execargs_free(imgp);
 #if CONFIG_MACF
@@ -3395,8 +3660,9 @@ exec_handle_sugid(struct image_params *imgp)
 	mac_transition = mac_cred_check_label_update_execve(
 							imgp->ip_vfs_context,
 							imgp->ip_vp,
+							imgp->ip_scriptvp,
 							imgp->ip_scriptlabelp,
-							imgp->ip_execlabelp, p);
+							imgp->ip_execlabelp, p, imgp->ip_px_smpx);
 #endif
 
 	OSBitAndAtomic(~((uint32_t)P_SUGID), &p->p_flag);
@@ -3464,9 +3730,10 @@ handle_mac_transition:
 			kauth_cred_t	my_cred;
 			if (kauth_proc_label_update_execve(p,
 						imgp->ip_vfs_context,
-						imgp->ip_vp, 
+						imgp->ip_vp,
+						imgp->ip_scriptvp,
 						imgp->ip_scriptlabelp,
-						imgp->ip_execlabelp)) {
+						imgp->ip_execlabelp, imgp->ip_px_smpx)) {
 				/*
 				 * If updating the MAC label resulted in a
 				 * disjoint credential, flag that we need to
@@ -3726,6 +3993,9 @@ load_init_program(proc_t p)
 
 	(void) copyout((caddr_t) init_program_name, CAST_USER_ADDR_T(init_addr),
 			(unsigned) sizeof(init_program_name)+1);
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    printf("[nexus7-exec] init path copied\n");
+#endif
 
 	argv[argc++] = (uint32_t)init_addr;
 	init_addr += sizeof(init_program_name);
@@ -3757,6 +4027,9 @@ load_init_program(proc_t p)
 	 */
 	(void) copyout((caddr_t) argv, CAST_USER_ADDR_T(init_addr),
 			(unsigned) sizeof(argv));
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    printf("[nexus7-exec] init argv copied\n");
+#endif
 
 	/*
 	 * Set up argument block for fake call to execve.
@@ -3775,6 +4048,9 @@ load_init_program(proc_t p)
     printf("Leo boot: init execve begin path=%s\n", init_program_name);
 #endif
 	error = execve(p,&init_exec_args,retval);
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    printf("[nexus7-exec] init execve returned=%d\n", error);
+#endif
 #if defined(BOARD_CONFIG_QSD8250_LEO)
     printf("Leo boot: init execve returned errno=%d (kernel result only)\n", error);
 #endif

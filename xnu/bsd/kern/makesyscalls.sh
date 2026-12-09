@@ -243,6 +243,7 @@ s/\$//g
 		printf "void munge_wws(const void *, void *);  \n" > sysarg
 		printf "void munge_wwwsw(const void *, void *);  \n" > sysarg
 		printf "void munge_llllll(const void *, void *); \n" > sysarg
+		printf "void munge_ll(const void *, void *); \n" > sysarg
 		printf "#else \n" > sysarg
 		printf "/* ARM does not need mungers for BSD system calls. */\n" > sysarg
 		printf "#define munge_w  NULL \n" > sysarg
@@ -275,6 +276,7 @@ s/\$//g
 		printf "#define munge_wws  NULL \n" > sysarg
 		printf "#define munge_wwwsw  NULL \n" > sysarg
 		printf "#define munge_llllll  NULL \n" > sysarg
+		printf "#define munge_ll  NULL \n" > sysarg
 		printf "#endif /* __arm__ */\n" > sysarg
 		printf "\n" > sysarg
 		printf "/* Active 64-bit user ABIs do not need munging */\n" > sysarg

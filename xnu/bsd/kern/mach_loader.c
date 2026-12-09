@@ -1206,6 +1206,9 @@ load_threadstate(
      *  the mach-o file.
 	 */
 	while (total_size > 0) {
+		/* Validate both header words before reading a trailing record. */
+		if (total_size < 2 * sizeof(uint32_t))
+			return (LOAD_BADMACHO);
 		flavor = *ts++;
 		size = *ts++;
 		if (UINT32_MAX-2 < size ||
@@ -1245,6 +1248,9 @@ load_threadstack(
 	uint32_t	stack_size;
 
 	while (total_size > 0) {
+		/* Validate both header words before reading a trailing record. */
+		if (total_size < 2 * sizeof(uint32_t))
+			return (LOAD_BADMACHO);
 		flavor = *ts++;
 		size = *ts++;
 		if (UINT32_MAX-2 < size ||
@@ -1288,6 +1294,9 @@ load_threadentry(
 	 */
 	*entry_point = MACH_VM_MIN_ADDRESS;
 	while (total_size > 0) {
+		/* Validate both header words before reading a trailing record. */
+		if (total_size < 2 * sizeof(uint32_t))
+			return (LOAD_BADMACHO);
 		flavor = *ts++;
 		size = *ts++;
 		if (UINT32_MAX-2 < size ||

@@ -42,7 +42,12 @@
 #include <mach/task_info.h>
 #include <mach/host_priv.h>
 #include <sys/kern_event.h>
+#include <sys/filedesc.h>
+#include <sys/event.h>
+#include <sys/eventvar.h>
 #include <sys/proc.h>
+#include <sys/proc_info.h>
+#include <sys/kauth.h>
 #include <sys/signal.h>
 #include <sys/signalvar.h>
 #include <sys/sysctl.h>
@@ -51,6 +56,9 @@
 #include <sys/tree.h>
 #include <sys/priv.h>
 #include <pexpert/pexpert.h>
+#if VM_PRESSURE_EVENTS
+#include <kern/vm_pressure.h>
+#endif
 
 #if CONFIG_FREEZE
 #include <vm/vm_protos.h>
@@ -58,6 +66,9 @@
 #endif
 
 #include <sys/kern_memorystatus.h> 
+#if ARM_USER_ABI
+#include <arm/user_abi.h>
+#endif
 
 /* These are very verbose printfs(), enable with
  * MEMORYSTATUS_DEBUG_LOG
@@ -77,6 +88,7 @@ static void memorystatus_add_node(memorystatus_node *node);
 static void memorystatus_remove_node(memorystatus_node *node);
 static memorystatus_node *memorystatus_get_node(pid_t pid);
 static void memorystatus_release_node(memorystatus_node *node);
+static uint32_t memorystatus_build_state(memorystatus_node *node);
 
 int memorystatus_wakeup = 0;
 
@@ -96,6 +108,7 @@ static TAILQ_HEAD(memorystatus_list_head, memorystatus_node) memorystatus_list;
 static uint64_t memorystatus_idle_delay_time = 0;
 
 static unsigned int memorystatus_dirty_count = 0;
+static unsigned int memorystatus_suspended_count = 0;
 
 extern void proc_dirty_start(struct proc *p);
 extern void proc_dirty_end(struct proc *p);
@@ -110,6 +123,9 @@ extern unsigned int    vm_page_inactive_count;
 extern unsigned int    vm_page_throttled_count;
 extern unsigned int    vm_page_purgeable_count;
 extern unsigned int    vm_page_wire_count;
+extern unsigned int    vm_page_speculative_count;
+extern unsigned int    vm_page_internal_count;
+extern unsigned int    vm_page_external_count;
 
 static lck_mtx_t * exit_list_mlock;
 
@@ -126,6 +142,14 @@ unsigned int memorystatus_available_pages_highwater = 0;
 
 /* ...with the exception of the legacy level in percent. */
 unsigned int memorystatus_level = 0;
+int
+memorystatus_get_level(struct proc *p __unused,
+	struct memorystatus_get_level_args *uap, int32_t *retval __unused)
+{
+	unsigned int level = memorystatus_level;
+	return copyout(&level, uap->level, sizeof(level));
+}
+
 
 SYSCTL_UINT(_kern, OID_AUTO, memorystatus_kev_failure_count, CTLFLAG_RD, &memorystatus_kev_failure_count, 0, "");
 SYSCTL_INT(_kern, OID_AUTO, memorystatus_level, CTLFLAG_RD, &memorystatus_level, 0, "");
@@ -137,10 +161,96 @@ unsigned int memorystatus_jetsam_policy_offset_pages_more_free = 0;
 unsigned int memorystatus_jetsam_policy_offset_pages_diagnostic = 0;
 #endif
 
-static memorystatus_jetsam_snapshot_t memorystatus_jetsam_snapshot;
+/* Keep storage for the variable-length record, including every entry. */
+static union {
+	memorystatus_jetsam_snapshot_t snapshot;
+	uint8_t bytes[sizeof(memorystatus_jetsam_snapshot_t) +
+		(kMaxSnapshotEntries - 1) * sizeof(memorystatus_jetsam_snapshot_entry_t)];
+} memorystatus_snapshot_storage;
+#define memorystatus_jetsam_snapshot memorystatus_snapshot_storage.snapshot
 #define memorystatus_jetsam_snapshot_list memorystatus_jetsam_snapshot.entries
 
 static int memorystatus_jetsam_snapshot_list_count = 0;
+static union {
+	memorystatus_jetsam_snapshot_v2_t snapshot;
+	uint8_t bytes[sizeof(memorystatus_jetsam_snapshot_v2_t) +
+		kMaxSnapshotEntriesV2 * sizeof(memorystatus_jetsam_snapshot_entry_v2_t)];
+} memorystatus_snapshot_v2_storage;
+#define memorystatus_jetsam_snapshot_v2 memorystatus_snapshot_v2_storage.snapshot
+#define memorystatus_jetsam_snapshot_v2_list memorystatus_jetsam_snapshot_v2.entries
+static int memorystatus_jetsam_snapshot_v2_count;
+static uint64_t memorystatus_snapshot_generation;
+
+static size_t
+memorystatus_snapshot_size_locked(boolean_t modern)
+{
+	lck_mtx_assert(memorystatus_list_mlock, LCK_MTX_ASSERT_OWNED);
+	unsigned int count = modern ? memorystatus_jetsam_snapshot_v2_count :
+		memorystatus_jetsam_snapshot_list_count;
+	if (!count)
+		return 0;
+	if (modern)
+		return sizeof(memorystatus_jetsam_snapshot_v2_t) +
+			count * sizeof(memorystatus_jetsam_snapshot_entry_v2_t);
+	return sizeof(memorystatus_jetsam_snapshot_t) +
+		(count - 1) * sizeof(memorystatus_jetsam_snapshot_entry_t);
+}
+
+static void
+memorystatus_snapshot_discard_locked(void)
+{
+	lck_mtx_assert(memorystatus_list_mlock, LCK_MTX_ASSERT_OWNED);
+	memorystatus_jetsam_snapshot.entry_count = memorystatus_jetsam_snapshot_list_count = 0;
+	memorystatus_jetsam_snapshot_v2.entry_count = memorystatus_jetsam_snapshot_v2_count = 0;
+	memorystatus_snapshot_generation++;
+}
+
+static void
+memorystatus_snapshot_consume(uint64_t generation)
+{
+	lck_mtx_lock(memorystatus_list_mlock);
+	if (generation == memorystatus_snapshot_generation)
+		memorystatus_snapshot_discard_locked();
+	lck_mtx_unlock(memorystatus_list_mlock);
+}
+
+/* Copy a stable generation before faulting user memory; no lock crosses copyout. */
+static int
+memorystatus_get_snapshot(boolean_t modern, void **snapshot, size_t *allocated,
+	size_t *size, uint64_t *generation, boolean_t size_only)
+{
+	size_t capacity = *size;
+	int error = 0;
+
+	*snapshot = NULL;
+	*allocated = 0;
+	lck_mtx_lock(memorystatus_list_mlock);
+	*size = memorystatus_snapshot_size_locked(modern);
+	*generation = memorystatus_snapshot_generation;
+	lck_mtx_unlock(memorystatus_list_mlock);
+	if (size_only || !*size)
+		return 0;
+	if (modern && capacity < *size)
+		return EINVAL;
+	*allocated = modern ? sizeof(memorystatus_snapshot_v2_storage) :
+		sizeof(memorystatus_snapshot_storage);
+	*snapshot = kalloc(*allocated);
+	if (!*snapshot) {
+		*allocated = 0;
+		return ENOMEM;
+	}
+	lck_mtx_lock(memorystatus_list_mlock);
+	*size = memorystatus_snapshot_size_locked(modern);
+	*generation = memorystatus_snapshot_generation;
+	if (modern && capacity < *size) {
+		error = EINVAL;
+	} else {
+		memcpy(*snapshot, modern ? (void *)&memorystatus_jetsam_snapshot_v2 :
+			(void *)&memorystatus_jetsam_snapshot, *size);
+	}
+	lck_mtx_unlock(memorystatus_list_mlock);
+	return error;
+}
 
 int memorystatus_jetsam_wakeup = 0;
 unsigned int memorystatus_jetsam_running = 1;
@@ -170,11 +280,30 @@ typedef enum vm_pressure_level {
 } vm_pressure_level_t;
 
 static vm_pressure_level_t memorystatus_vm_pressure_level = kVMPressureNormal;
+static vm_pressure_level_t memorystatus_last_pressure_kevent = kVMPressureNormal;
 
 unsigned int memorystatus_available_pages_pressure = 0;
+static unsigned int memorystatus_last_foreground_pressure_pages = (unsigned int)-1;
 
 static inline boolean_t memorystatus_get_pressure_locked(void);
-static void memorystatus_check_pressure_reset(void);
+static boolean_t memorystatus_issue_pressure_kevent(boolean_t pressured);
+
+static struct klist memorystatus_klist;
+static lck_mtx_t memorystatus_klist_mutex;
+static int filt_memorystatusattach(struct knote *kn);
+static void filt_memorystatusdetach(struct knote *kn);
+static int filt_memorystatus(struct knote *kn, long hint);
+
+struct filterops memorystatus_filtops = {
+	.f_attach = filt_memorystatusattach,
+	.f_detach = filt_memorystatusdetach,
+	.f_event = filt_memorystatus,
+};
+
+enum {
+	kMemorystatusNoPressure = 1,
+	kMemorystatusPressure = 2
+};
 
 #endif /* VM_PRESSURE_EVENTS */
 
@@ -185,7 +314,6 @@ static void memorystatus_check_pressure_reset(void);
 #if CONFIG_FREEZE
 
 static unsigned int memorystatus_suspended_resident_count = 0;
-static unsigned int memorystatus_suspended_count = 0;
 
 boolean_t memorystatus_freeze_enabled = FALSE;
 int memorystatus_freeze_wakeup = 0;
@@ -520,9 +648,10 @@ memorystatus_remove_node(memorystatus_node *node)
 
 	if (node->state & kProcessSuspended) {
 		memorystatus_suspended_resident_count -= node->resident_pages;
-		memorystatus_suspended_count--;
 	}
 #endif
+	if (node->state & kProcessSuspended)
+		memorystatus_suspended_count--;
 
 	memorystatus_list_count--;
 }
@@ -555,9 +684,35 @@ memorystatus_release_node(memorystatus_node *node)
 	lck_mtx_unlock(memorystatus_list_mlock);	
 }
 
+/* Preserve the legacy ordering while exposing the newer bounded bands. */
+static int
+memorystatus_priority_for_legacy(int priority)
+{
+	int64_t value = (int64_t)JETSAM_PRIORITY_DEFAULT + DEFAULT_JETSAM_PRIORITY - priority;
+	if (value < JETSAM_PRIORITY_IDLE)
+		return JETSAM_PRIORITY_IDLE;
+	if (value > JETSAM_PRIORITY_MAX)
+		return JETSAM_PRIORITY_MAX;
+	return (int)value;
+}
+
 /* 
  * List manipulation
  */
+
+#if CONFIG_JETSAM
+static kern_return_t
+memorystatus_update_task_limit_locked(proc_t p, memorystatus_node *node)
+{
+	int64_t limit = -1;
+
+	lck_mtx_assert(memorystatus_list_mlock, LCK_MTX_ASSERT_OWNED);
+	if (node->hiwat_pages >= 0 && !(node->hiwat_background &&
+	    node->priority_v2 >= JETSAM_PRIORITY_FOREGROUND))
+		limit = node->hiwat_pages * PAGE_SIZE_64;
+	return task_set_phys_footprint_limit_internal_bytes(p->task, limit, TRUE);
+}
+#endif
  
 kern_return_t 
 memorystatus_list_add(pid_t pid, int priority, int high_water_mark)
@@ -579,52 +734,51 @@ memorystatus_list_add(pid_t pid, int priority, int high_water_mark)
     
 	new_node->pid = pid;
 	new_node->priority = priority;
+	new_node->priority_v2 = memorystatus_priority_for_legacy(priority);
 #if CONFIG_JETSAM
 	new_node->hiwat_pages = high_water_mark;
+	new_node->hiwat_background = FALSE;
 #endif    
 
 	lck_mtx_lock(memorystatus_list_mlock);
     
 	memorystatus_add_node(new_node);
+#if CONFIG_JETSAM
+	if (high_water_mark != -1) {
+		proc_t p = proc_find(pid);
+		if (p != PROC_NULL) {
+			(void)memorystatus_update_task_limit_locked(p, new_node);
+			proc_rele(p);
+		}
+	}
+#endif
         
 	lck_mtx_unlock(memorystatus_list_mlock);
 	
 	return KERN_SUCCESS;
 }
 
-kern_return_t
-memorystatus_list_change(boolean_t effective, pid_t pid, int priority, int state_flags, int high_water_mark)
+static kern_return_t
+memorystatus_update_priority_locked(proc_t p, memorystatus_node *node, int priority,
+	int state_flags, boolean_t update_memlimit)
 {
 
 #if !CONFIG_JETSAM
-#pragma unused(high_water_mark)
+#pragma unused(p, update_memlimit)
 #endif
 	
 	kern_return_t ret;
-	memorystatus_node *node, *search;
+	memorystatus_node *search;
 
-	MEMORYSTATUS_DEBUG(1, "memorystatus_list_change: changing process %d to priority %d with flags %d\n", pid, priority, state_flags);
-
-	lck_mtx_lock(memorystatus_list_mlock);
-
-	TAILQ_FOREACH(node, &memorystatus_list, link) {
-		if (node->pid == pid) {
-			break;
-		}
-	}
-    
-	if (!node) {
-		ret = KERN_FAILURE;
-		goto out;             
-	}
-
-	if (effective && (node->state & kProcessPriorityUpdated)) {
-		MEMORYSTATUS_DEBUG(1, "memorystatus_list_change: effective change specified for pid %d, but change already occurred.\n", pid);
-		ret = KERN_FAILURE;
-		goto out;             
-	}
+	lck_mtx_assert(memorystatus_list_mlock, LCK_MTX_ASSERT_OWNED);
+#if CONFIG_JETSAM
+	boolean_t apply_limit = update_memlimit || (node->hiwat_background &&
+	    ((node->priority_v2 >= JETSAM_PRIORITY_FOREGROUND) !=
+	    (memorystatus_priority_for_legacy(priority) >= JETSAM_PRIORITY_FOREGROUND)));
+#endif
 
 	node->state |= kProcessPriorityUpdated;
+	node->priority_v2 = memorystatus_priority_for_legacy(priority);
  
 	if (state_flags != -1) {
 		node->state &= ~(kProcessActive|kProcessForeground);
@@ -636,15 +790,9 @@ memorystatus_list_change(boolean_t effective, pid_t pid, int priority, int state
 		}
 	}
 
-#if CONFIG_JETSAM        
-	if (high_water_mark != -1) {
-		node->hiwat_pages = high_water_mark;
-	}
-#endif
-
 	if (node->priority == priority) {
 		/* Priority unchanged */
-		MEMORYSTATUS_DEBUG(1, "memorystatus_list_change: same priority set for pid %d\n", pid);
+		MEMORYSTATUS_DEBUG(1, "memorystatus_list_change: same priority set for pid %d\n", node->pid);
 		ret = KERN_SUCCESS;
 		goto out;
 	}
@@ -683,8 +831,88 @@ memorystatus_list_change(boolean_t effective, pid_t pid, int priority, int state
 	ret = KERN_SUCCESS;
 
 out:
-	lck_mtx_unlock(memorystatus_list_mlock);
+#if CONFIG_JETSAM
+	if (apply_limit && p != PROC_NULL)
+		ret = memorystatus_update_task_limit_locked(p, node);
+#endif
 	return ret;
+}
+
+kern_return_t
+memorystatus_list_change(boolean_t effective, pid_t pid, int priority,
+	int state_flags, int high_water_mark)
+{
+	memorystatus_node *node;
+	kern_return_t ret = KERN_FAILURE;
+	proc_t p = proc_find(pid);
+
+	node = memorystatus_get_node(pid);
+	if (!node) {
+		if (p != PROC_NULL)
+			proc_rele(p);
+		return ret;
+	}
+	if (!effective || !(node->state & kProcessPriorityUpdated)) {
+#if CONFIG_JETSAM
+		if (high_water_mark != -1) {
+			node->hiwat_pages = high_water_mark;
+			node->hiwat_background = FALSE;
+		}
+#endif
+		ret = memorystatus_update_priority_locked(p, node, priority, state_flags,
+		    high_water_mark != -1);
+	}
+	memorystatus_release_node(node);
+	if (p != PROC_NULL)
+		proc_rele(p);
+	return ret;
+}
+
+int
+memorystatus_update_priority(proc_t p, int priority, uint64_t user_data,
+	boolean_t effective, boolean_t update_memlimit, int32_t memlimit,
+	boolean_t memlimit_background)
+{
+	memorystatus_node *node;
+	int legacy_priority, state_flags;
+	kern_return_t kr;
+#if CONFIG_JETSAM
+	int64_t limit = -1;
+#endif
+
+	if (priority == -1)
+		priority = JETSAM_PRIORITY_DEFAULT;
+	else if (priority == JETSAM_PRIORITY_IDLE_DEFERRED)
+		priority = JETSAM_PRIORITY_IDLE;
+	else if (priority < 0 || priority > JETSAM_PRIORITY_MAX)
+		return EINVAL;
+#if CONFIG_JETSAM
+	if (update_memlimit && memlimit > 0)
+		limit = ((int64_t)memlimit * 1024 * 1024) / PAGE_SIZE_64;
+#else
+#pragma unused(update_memlimit, memlimit, memlimit_background)
+#endif
+	node = memorystatus_get_node(p->p_pid);
+	if (!node)
+		return ESRCH;
+	if (effective && (node->state & kProcessPriorityUpdated)) {
+		memorystatus_release_node(node);
+		return EALREADY;
+	}
+	legacy_priority = DEFAULT_JETSAM_PRIORITY + JETSAM_PRIORITY_DEFAULT - priority;
+	state_flags = priority >= JETSAM_PRIORITY_FOREGROUND ?
+		kMemorystatusFlagsFrontmost | kMemorystatusFlagsActive : 0;
+#if CONFIG_JETSAM
+	if (update_memlimit) {
+		node->hiwat_pages = limit;
+		node->hiwat_background = memlimit_background != FALSE;
+	}
+#endif
+	kr = memorystatus_update_priority_locked(p, node, legacy_priority, state_flags,
+	    update_memlimit);
+	node->user_data = user_data;
+	memorystatus_release_node(node);
+	return kr == KERN_SUCCESS ? 0 : EINVAL;
 }
 
 kern_return_t memorystatus_list_remove(pid_t pid)
@@ -745,6 +973,11 @@ memorystatus_on_track_dirty(int pid, boolean_t track)
 		return KERN_FAILURE;
 	}
 	
+	if (track)
+		node->state |= kProcessTrackingDirty;
+	else
+		node->state &= ~kProcessTrackingDirty;
+
 	if (track & !(node->state & kProcessSupportsIdleExit)) {
 		node->state |= kProcessSupportsIdleExit;
 		node->clean_time = mach_absolute_time() + memorystatus_idle_delay_time;
@@ -760,7 +993,24 @@ memorystatus_on_track_dirty(int pid, boolean_t track)
 	return ret;	
 }
 
-kern_return_t 
+int
+memorystatus_dirty_track(struct proc *p, uint32_t pcontrol)
+{
+	memorystatus_node *node = memorystatus_get_node(p->p_pid);
+	if (!node)
+		return ESRCH;
+	if (pcontrol & PROC_DIRTY_TRACK)
+		node->state |= kProcessTrackingDirty;
+	if ((pcontrol & PROC_DIRTY_ALLOW_IDLE_EXIT) &&
+		!(node->state & kProcessSupportsIdleExit)) {
+		node->state |= kProcessSupportsIdleExit;
+		node->clean_time = mach_absolute_time() + memorystatus_idle_delay_time;
+	}
+	memorystatus_release_node(node);
+	return 0;
+}
+
+kern_return_t
 memorystatus_on_dirty(int pid, boolean_t dirty)
 {
 	kern_return_t ret = KERN_FAILURE;
@@ -797,7 +1047,7 @@ memorystatus_on_suspend(int pid)
 {	
 	memorystatus_node *node = memorystatus_get_node((pid_t)pid);
 
-	if (node) {
+	if (node && !(node->state & kProcessSuspended)) {
 #if CONFIG_FREEZE
 		proc_t p;
 
@@ -808,13 +1058,12 @@ memorystatus_on_suspend(int pid)
 			node->resident_pages = pages;
 			memorystatus_suspended_resident_count += pages;
 		}
-		memorystatus_suspended_count++;
 #endif
-
+		memorystatus_suspended_count++;
 		node->state |= kProcessSuspended;
-
-		memorystatus_release_node(node);
 	}
+	if (node)
+		memorystatus_release_node(node);
 }
 
 void
@@ -827,10 +1076,16 @@ memorystatus_on_resume(int pid)
 		boolean_t frozen = (node->state & kProcessFrozen);
 		if (node->state & (kProcessFrozen)) {
 			memorystatus_frozen_count--;
+			node->state |= kProcessWasThawed;
 		}
-		memorystatus_suspended_resident_count -= node->resident_pages;
-		memorystatus_suspended_count--;
 #endif
+		if (node->state & kProcessSuspended) {
+			memorystatus_suspended_count--;
+#if CONFIG_FREEZE
+			memorystatus_suspended_resident_count -= node->resident_pages;
+			node->resident_pages = 0;
+#endif
+		}
 
 		node->state &= ~(kProcessSuspended | kProcessFrozen | kProcessIgnored);
 
@@ -878,6 +1133,8 @@ memorystatus_thread(void *param __unused, wait_result_t wr __unused)
 	
 	if (memorystatus_dirty_count) {
 		TAILQ_FOREACH(node, &memorystatus_list, link) {
+			if (node->pid <= 1)
+				continue;
 			if ((node->state & kProcessSupportsIdleExit) && !(node->state & (kProcessDirty|kProcessIgnoreIdleExit))) {				
 				if (current_time >= node->clean_time) {
 					victim_pid = node->pid;
@@ -919,15 +1176,29 @@ static uint32_t
 memorystatus_task_page_count(task_t task)
 {
 	kern_return_t ret;
-	static task_info_data_t data;
-	static struct task_basic_info *info = (struct task_basic_info *)&data;
-	static mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
+	struct task_basic_info data;
+	mach_msg_type_number_t count = TASK_BASIC_INFO_COUNT;
 
 	ret = task_info(task, TASK_BASIC_INFO, (task_info_t)&data, &count);
 	if (ret == KERN_SUCCESS) {
-		return info->resident_size / PAGE_SIZE;
+		return data.resident_size / PAGE_SIZE;
 	}
 	return 0;
+}
+
+static void
+memorystatus_get_task_page_counts(task_t task, uint32_t *footprint, uint32_t *max_footprint)
+{
+	uint64_t pages, maximum;
+
+	pages = get_task_phys_footprint(task) / PAGE_SIZE_64;
+	*footprint = pages > UINT32_MAX ? UINT32_MAX : (uint32_t)pages;
+	if (max_footprint) {
+		maximum = get_task_phys_footprint_max(task) / PAGE_SIZE_64;
+		if (maximum < pages)
+			maximum = pages;
+		*max_footprint = maximum > UINT32_MAX ? UINT32_MAX : (uint32_t)maximum;
+	}
 }
 
 static int
@@ -952,6 +1223,30 @@ memorystatus_send_note(int event_code, void *data, size_t data_length) {
 	}
 	
     return ret;
+}
+
+static void
+memorystatus_snapshot_notify(void)
+{
+	size_t size;
+	boolean_t modern = FALSE;
+	uint64_t now;
+
+#if ARM_USER_ABI
+	/* The event carries the byte size of the firmware's snapshot layout. */
+	modern = arm_user_abi_is_ios7();
+#endif
+	lck_mtx_lock(memorystatus_list_mlock);
+	size = memorystatus_snapshot_size_locked(modern);
+	if (size) {
+		now = mach_absolute_time();
+		memorystatus_jetsam_snapshot.notification_time = now;
+		memorystatus_jetsam_snapshot_v2.notification_time = now;
+		memorystatus_snapshot_generation++;
+	}
+	lck_mtx_unlock(memorystatus_list_mlock);
+	if (size)
+		(void)memorystatus_send_note(kMemorystatusSnapshotNote, &size, sizeof(size));
 }
 
 static uint32_t
@@ -1011,74 +1306,137 @@ void memorystatus_update(unsigned int pages_avail)
 	}
 }
 
-static boolean_t
-memorystatus_get_snapshot_properties_for_proc_locked(proc_t p, memorystatus_jetsam_snapshot_entry_t *entry)
-{	
-	memorystatus_node *node;
-    
-	TAILQ_FOREACH(node, &memorystatus_list, link) {
-		if (node->pid == p->p_pid) {
-			break;
-		}
-	}
-	
-	if (!node) {
-		return FALSE;
-	}
-	
+static void
+memorystatus_get_snapshot_properties_for_proc_locked(proc_t p, memorystatus_node *node,
+	memorystatus_jetsam_snapshot_entry_v2_t *entry)
+{
+	bzero(entry, sizeof(*entry));
 	entry->pid = p->p_pid;
-	strlcpy(&entry->name[0], p->p_comm, MAXCOMLEN+1);
-	entry->priority = node->priority;
-	entry->pages = memorystatus_task_page_count(p->task);
-	entry->flags = memorystatus_build_flags_from_state(node->state);
-	memcpy(&entry->uuid[0], &p->p_uuid[0], sizeof(p->p_uuid));
+	strlcpy(entry->name, p->p_comm, sizeof(entry->name));
+	entry->priority = node->priority_v2;
+	entry->state = memorystatus_build_state(node);
+	entry->user_data = node->user_data;
+	memcpy(entry->uuid, p->p_uuid, sizeof(entry->uuid));
+	memorystatus_get_task_page_counts(p->task, &entry->pages, &entry->max_pages);
+}
 
-	return TRUE;	
+static void
+memorystatus_snapshot_entry_legacy(proc_t p, memorystatus_jetsam_snapshot_entry_v2_t *entry,
+	memorystatus_node *node, memorystatus_jetsam_snapshot_entry_t *legacy)
+{
+	bzero(legacy, sizeof(*legacy));
+	legacy->pid = entry->pid;
+	memcpy(legacy->name, entry->name, sizeof(legacy->name));
+	legacy->priority = node->priority;
+	legacy->pages = memorystatus_task_page_count(p->task);
+	legacy->flags = memorystatus_build_flags_from_state(node->state);
+	memcpy(legacy->uuid, entry->uuid, sizeof(legacy->uuid));
 }
 
 static void
 memorystatus_jetsam_snapshot_procs_locked(void)
 {
 	proc_t p;
-	int i = 0;
+	memorystatus_node *node;
+	unsigned int i = 0, legacy_count = 0;
+	uint64_t now;
+	memorystatus_kernel_stats_v2_t *stats = &memorystatus_jetsam_snapshot_v2.stats;
 
-	memorystatus_jetsam_snapshot.stats.free_pages = vm_page_free_count;
-	memorystatus_jetsam_snapshot.stats.active_pages = vm_page_active_count;
-	memorystatus_jetsam_snapshot.stats.inactive_pages = vm_page_inactive_count;
-	memorystatus_jetsam_snapshot.stats.throttled_pages = vm_page_throttled_count;
-	memorystatus_jetsam_snapshot.stats.purgeable_pages = vm_page_purgeable_count;
-	memorystatus_jetsam_snapshot.stats.wired_pages = vm_page_wire_count;
+	lck_mtx_assert(memorystatus_list_mlock, LCK_MTX_ASSERT_OWNED);
+	bzero(stats, sizeof(*stats));
+	stats->free_pages = memorystatus_jetsam_snapshot.stats.free_pages = vm_page_free_count;
+	stats->active_pages = memorystatus_jetsam_snapshot.stats.active_pages = vm_page_active_count;
+	stats->inactive_pages = memorystatus_jetsam_snapshot.stats.inactive_pages = vm_page_inactive_count;
+	stats->throttled_pages = memorystatus_jetsam_snapshot.stats.throttled_pages = vm_page_throttled_count;
+	stats->purgeable_pages = memorystatus_jetsam_snapshot.stats.purgeable_pages = vm_page_purgeable_count;
+	stats->wired_pages = memorystatus_jetsam_snapshot.stats.wired_pages = vm_page_wire_count;
+	stats->speculative_pages = vm_page_speculative_count;
+	stats->filebacked_pages = vm_page_external_count;
+	stats->anonymous_pages = vm_page_internal_count;
+	/* This VM has no compressor; its counters remain zero. */
 	proc_list_lock();
 	LIST_FOREACH(p, &allproc, p_list) {
-		if (FALSE == memorystatus_get_snapshot_properties_for_proc_locked(p, &memorystatus_jetsam_snapshot_list[i])) {
-			continue;
+		TAILQ_FOREACH(node, &memorystatus_list, link) {
+			if (node->pid == p->p_pid)
+				break;
 		}
-		
-		MEMORYSTATUS_DEBUG(0, "jetsam snapshot pid = %d, uuid = %02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
-			p->p_pid, 
-			p->p_uuid[0], p->p_uuid[1], p->p_uuid[2], p->p_uuid[3], p->p_uuid[4], p->p_uuid[5], p->p_uuid[6], p->p_uuid[7],
-			p->p_uuid[8], p->p_uuid[9], p->p_uuid[10], p->p_uuid[11], p->p_uuid[12], p->p_uuid[13], p->p_uuid[14], p->p_uuid[15]);
-
-		if (++i == kMaxSnapshotEntries) {
+		if (!node)
+			continue;
+		memorystatus_get_snapshot_properties_for_proc_locked(p, node,
+			&memorystatus_jetsam_snapshot_v2_list[i]);
+		if (legacy_count < kMaxSnapshotEntries) {
+			memorystatus_snapshot_entry_legacy(p, &memorystatus_jetsam_snapshot_v2_list[i], node,
+				&memorystatus_jetsam_snapshot_list[legacy_count++]);
+		}
+		if (++i == kMaxSnapshotEntriesV2)
 			break;
-		} 	
 	}
-	proc_list_unlock();	
-	memorystatus_jetsam_snapshot.snapshot_time = mach_absolute_time();
-	memorystatus_jetsam_snapshot.entry_count = memorystatus_jetsam_snapshot_list_count = i - 1;
+	proc_list_unlock();
+	now = mach_absolute_time();
+	memorystatus_jetsam_snapshot.snapshot_time = now;
+	memorystatus_jetsam_snapshot.notification_time = 0;
+	memorystatus_jetsam_snapshot_v2.snapshot_time = now;
+	memorystatus_jetsam_snapshot_v2.notification_time = 0;
+	memorystatus_jetsam_snapshot.entry_count = memorystatus_jetsam_snapshot_list_count = legacy_count;
+	memorystatus_jetsam_snapshot_v2.entry_count = memorystatus_jetsam_snapshot_v2_count = i;
+	memorystatus_snapshot_generation++;
 }
 
 static void
-memorystatus_mark_pid_in_snapshot(pid_t pid, int flags)
+memorystatus_mark_pid_in_snapshot(proc_t p, memorystatus_node *node, int flags)
 {
-	int i = 0;
+	unsigned int i;
+	uint32_t cause = kMemorystatusKilled;
+	memorystatus_jetsam_snapshot_entry_v2_t *entry;
 
-	for (i = 0; i < memorystatus_jetsam_snapshot_list_count; i++) {
-		if (memorystatus_jetsam_snapshot_list[i].pid == pid) {
+	lck_mtx_assert(memorystatus_list_mlock, LCK_MTX_ASSERT_OWNED);
+	memorystatus_snapshot_generation++;
+
+	if (flags & kMemorystatusFlagsSuspForDiagnosis)
+		cause = kMemorystatusKilledDiagnostic;
+	else if (flags & kMemorystatusFlagsKilledHiwat)
+		cause = kMemorystatusKilledHiwat;
+	else if (flags & kMemorystatusFlagsKilledVnodes)
+		cause = kMemorystatusKilledVnodes;
+	else if (flags & kMemorystatusFlagsKilledVM)
+		cause = kMemorystatusKilledVMPageShortage;
+	for (i = 0; i < (unsigned int)memorystatus_jetsam_snapshot_list_count; i++) {
+		if (memorystatus_jetsam_snapshot_list[i].pid == p->p_pid) {
 			memorystatus_jetsam_snapshot_list[i].flags |= flags;
-			return;
+			break;
 		}
 	}
+	for (i = 0; i < (unsigned int)memorystatus_jetsam_snapshot_v2_count; i++) {
+		if (memorystatus_jetsam_snapshot_v2_list[i].pid == p->p_pid)
+			break;
+	}
+	if (i == (unsigned int)memorystatus_jetsam_snapshot_v2_count) {
+		if (i == kMaxSnapshotEntriesV2) {
+			/* Retain earlier victims; replace a non-victim diagnostic row. */
+			while (i && memorystatus_jetsam_snapshot_v2_list[i - 1].killed)
+				i--;
+			if (!i)
+				return;
+			i--;
+		} else {
+			memorystatus_jetsam_snapshot_v2.entry_count = ++memorystatus_jetsam_snapshot_v2_count;
+		}
+		memorystatus_get_snapshot_properties_for_proc_locked(p, node,
+			&memorystatus_jetsam_snapshot_v2_list[i]);
+	}
+	entry = &memorystatus_jetsam_snapshot_v2_list[i];
+	if (entry->priority != node->priority_v2) {
+		entry->priority = node->priority_v2;
+		strlcpy(entry->name, p->p_comm, sizeof(entry->name));
+		entry->state = memorystatus_build_state(node);
+		entry->user_data = node->user_data;
+		proc_fdlock(p);
+		entry->fds = p->p_fd ? p->p_fd->fd_nfiles : 0;
+		proc_fdunlock(p);
+	}
+	entry->killed = cause;
+	if (flags & kMemorystatusFlagsSuspForDiagnosis)
+		entry->state |= kMemorystatusSuspended;
 }
 
 int
@@ -1118,7 +1476,7 @@ memorystatus_kill_top_proc(boolean_t any, uint32_t cause)
 		aPid = node->pid;
 
 		/* skip empty slots in the list */
-		if (aPid == 0  || (node->state & kProcessKilled)) {
+		if (aPid <= 1 || (node->state & kProcessKilled)) {
 			continue; // with lock held
 		}
 
@@ -1155,7 +1513,7 @@ memorystatus_kill_top_proc(boolean_t any, uint32_t cause)
 				if ((memorystatus_jetsam_policy & kPolicyDiagnoseActive) && activeProcess) {
 					MEMORYSTATUS_DEBUG(1, "jetsam: suspending pid %d [%s] (active) for diagnosis - memory_status_level: %d\n",
 						aPid, (p->p_comm ? p->p_comm: "(unknown)"), memorystatus_level);
-					memorystatus_mark_pid_in_snapshot(aPid, kMemorystatusFlagsSuspForDiagnosis);
+					memorystatus_mark_pid_in_snapshot(p, node, kMemorystatusFlagsSuspForDiagnosis);
 					node->state |= kProcessSuspendedForDiag;
 					if (memorystatus_jetsam_policy & kPolicyDiagnoseFirst) {
 						jetsam_diagnostic_suspended_one_active_proc = 1;
@@ -1171,8 +1529,8 @@ memorystatus_kill_top_proc(boolean_t any, uint32_t cause)
 					printf("memorystatus: jetsam killing pid %d [%s] - memorystatus_available_pages: %d\n", 
 						aPid, (p->p_comm ? p->p_comm : "(unknown)"), memorystatus_available_pages);
 					/* Shift queue, update stats */
+					memorystatus_mark_pid_in_snapshot(p, node, flags);
 					memorystatus_move_node_to_exit_list(node);
-					memorystatus_mark_pid_in_snapshot(aPid, flags);
 					lck_mtx_unlock(memorystatus_list_mlock);
 					exit1_internal(p, W_EXITCODE(0, SIGKILL), (int *)NULL, FALSE, FALSE);
 					proc_rele(p);
@@ -1182,18 +1540,69 @@ memorystatus_kill_top_proc(boolean_t any, uint32_t cause)
 		}
 	}
 	
-	lck_mtx_unlock(memorystatus_list_mlock);
-	
-	// If we didn't kill anything, toss any newly-created snapshot
+	/* If no victim was found, discard only our newly-created snapshot. */
 	if (!pending_snapshot) {
-	    memorystatus_jetsam_snapshot.entry_count = memorystatus_jetsam_snapshot_list_count = 0;
+	    memorystatus_snapshot_discard_locked();
 	}
-	
+	lck_mtx_unlock(memorystatus_list_mlock);
 	return -1;
 }
 
 int memorystatus_kill_top_proc_from_VM(void) {
 	return memorystatus_kill_top_proc(TRUE, kMemorystatusFlagsKilledVM);
+}
+
+/* Ledger callbacks run on the task's own thread, which keeps its proc alive. */
+void
+memorystatus_on_ledger_footprint_exceeded(boolean_t warning, int max_footprint_mb)
+{
+	proc_t p = current_proc();
+	memorystatus_node *node, unlisted;
+	boolean_t listed = TRUE;
+	unsigned int i;
+
+	if (p == PROC_NULL || p->p_pid <= 1 || (p->p_flag & P_SYSTEM))
+		return;
+	printf("process %d (%s) %s physical memory footprint limit of %d MB\n",
+	    p->p_pid, p->p_comm, warning ? "approaching" : "exceeded", max_footprint_mb);
+	if (warning) {
+#if VM_PRESSURE_EVENTS
+		(void)memorystatus_warn_process(p->p_pid);
+#endif
+		return;
+	}
+	lck_mtx_lock(memorystatus_list_mlock);
+	TAILQ_FOREACH(node, &memorystatus_list, link) {
+		if (node->pid == p->p_pid)
+			break;
+	}
+	if (node && ((node->hiwat_pages > 0 && !(node->hiwat_background &&
+	    node->priority_v2 >= JETSAM_PRIORITY_FOREGROUND)) || (node->state & kProcessKilled))) {
+		/* Advisory high watermarks are reclaimed by the normal jetsam scan. */
+		lck_mtx_unlock(memorystatus_list_mlock);
+		return;
+	}
+	if (!node) {
+		bzero(&unlisted, sizeof(unlisted));
+		unlisted.pid = p->p_pid;
+		unlisted.priority_v2 = JETSAM_PRIORITY_DEFAULT;
+		node = &unlisted;
+		listed = FALSE;
+	}
+	if (!memorystatus_jetsam_snapshot_list_count)
+		memorystatus_jetsam_snapshot_procs_locked();
+	memorystatus_mark_pid_in_snapshot(p, node, kMemorystatusFlagsKilled);
+	for (i = 0; i < (unsigned int)memorystatus_jetsam_snapshot_v2_count; i++) {
+		if (memorystatus_jetsam_snapshot_v2_list[i].pid == p->p_pid) {
+			memorystatus_jetsam_snapshot_v2_list[i].killed = kMemorystatusKilledPerProcessLimit;
+			break;
+		}
+	}
+	if (listed)
+		memorystatus_move_node_to_exit_list(node);
+	lck_mtx_unlock(memorystatus_list_mlock);
+	(void)exit1_internal(p, W_EXITCODE(0, SIGKILL), NULL, FALSE, FALSE);
+	memorystatus_snapshot_notify();
 }
 
 static int
@@ -1215,7 +1624,7 @@ memorystatus_kill_hiwat_proc(void)
 	
 	while (next_hiwat_node) {
 		pid_t aPid;
-		int32_t hiwat;
+		int64_t hiwat;
 		memorystatus_node *node;
         
 		node = next_hiwat_node;
@@ -1225,14 +1634,17 @@ memorystatus_kill_hiwat_proc(void)
 		hiwat = node->hiwat_pages;
 		
 		/* skip empty or non-hiwat slots in the list */
-		if (aPid == 0 || (hiwat < 0) || (node->state & kProcessKilled)) {
+		if (aPid <= 1 || (hiwat < 0) || (node->state & kProcessKilled)) {
 			continue; // with lock held
 		}
+		if (node->hiwat_background &&
+		    node->priority_v2 >= JETSAM_PRIORITY_FOREGROUND)
+			continue;
 		
 		p = proc_find(aPid);
 		if (p != NULL) {
-			int32_t pages = (int32_t)memorystatus_task_page_count(p->task);
-			boolean_t skip = (pages <= hiwat);
+			uint64_t footprint = get_task_phys_footprint(p->task);
+			boolean_t skip = footprint <= (uint64_t)hiwat * PAGE_SIZE_64;
 #if DEVELOPMENT || DEBUG
 			if (!skip && (memorystatus_jetsam_policy & kPolicyDiagnoseActive)) {
 				if (node->state & kProcessSuspendedForDiag) {
@@ -1253,11 +1665,12 @@ memorystatus_kill_hiwat_proc(void)
 #endif
 
 			if (!skip) {
-				MEMORYSTATUS_DEBUG(1, "jetsam: %s pid %d [%s] - %d pages > 1 (%d)\n",
-					(memorystatus_jetsam_policy & kPolicyDiagnoseActive) ? "suspending": "killing", aPid, p->p_comm, pages, hiwat);
+				MEMORYSTATUS_DEBUG(1, "jetsam: %s pid %d [%s] - %llu pages > %lld\n",
+					(memorystatus_jetsam_policy & kPolicyDiagnoseActive) ? "suspending": "killing", aPid, p->p_comm,
+					(unsigned long long)(footprint / PAGE_SIZE_64), (long long)hiwat);
 #if DEVELOPMENT || DEBUG
 				if (memorystatus_jetsam_policy & kPolicyDiagnoseActive) {
-				    memorystatus_mark_pid_in_snapshot(aPid, kMemorystatusFlagsSuspForDiagnosis);
+				    memorystatus_mark_pid_in_snapshot(p, node, kMemorystatusFlagsSuspForDiagnosis);
 					node->state |= kProcessSuspendedForDiag;
 					lck_mtx_unlock(memorystatus_list_mlock);
 					task_suspend(p->task);
@@ -1269,8 +1682,8 @@ memorystatus_kill_hiwat_proc(void)
 					printf("memorystatus: jetsam killing pid %d [%s] (highwater) - memorystatus_available_pages: %d\n", 
 						aPid, (p->p_comm ? p->p_comm : "(unknown)"), memorystatus_available_pages);
 					/* Shift queue, update stats */
+					memorystatus_mark_pid_in_snapshot(p, node, kMemorystatusFlagsKilledHiwat);
 					memorystatus_move_node_to_exit_list(node);
-					memorystatus_mark_pid_in_snapshot(aPid, kMemorystatusFlagsKilledHiwat);
 					lck_mtx_unlock(memorystatus_list_mlock);		    
 					exit1(p, W_EXITCODE(0, SIGKILL), (int *)NULL);
 					proc_rele(p);
@@ -1283,13 +1696,11 @@ memorystatus_kill_hiwat_proc(void)
 		}
 	}
 	
-	lck_mtx_unlock(memorystatus_list_mlock);
-	
-	// If we didn't kill anything, toss any newly-created snapshot
+	/* If no victim was found, discard only our newly-created snapshot. */
 	if (!pending_snapshot) {
-		memorystatus_jetsam_snapshot.entry_count = memorystatus_jetsam_snapshot_list_count = 0;
+		memorystatus_snapshot_discard_locked();
 	}
-	
+	lck_mtx_unlock(memorystatus_list_mlock);
 	return -1;
 }
 
@@ -1351,11 +1762,8 @@ memorystatus_jetsam_thread(void *param __unused, wait_result_t wr __unused)
 		
 		last_available_pages = memorystatus_available_pages;
 
-		if (post_snapshot) {
-			size_t snapshot_size = sizeof(memorystatus_jetsam_snapshot_t) + sizeof(memorystatus_jetsam_snapshot_entry_t) * (memorystatus_jetsam_snapshot_list_count - 1);
-			memorystatus_jetsam_snapshot.notification_time = mach_absolute_time();
-			memorystatus_send_note(kMemorystatusSnapshotNote, &snapshot_size, sizeof(snapshot_size));
-		}
+		if (post_snapshot)
+			memorystatus_snapshot_notify();
 
 		if (memorystatus_available_pages >= (last_available_pages + memorystatus_delta) ||
 		    last_available_pages >= (memorystatus_available_pages + memorystatus_delta)) {
@@ -1363,7 +1771,7 @@ memorystatus_jetsam_thread(void *param __unused, wait_result_t wr __unused)
 		}
 
 #if VM_PRESSURE_EVENTS
-		memorystatus_check_pressure_reset();
+		memorystatus_update_vm_pressure(TRUE);
 #endif
 
 		memorystatus_jetsam_thread_block();
@@ -1672,16 +2080,35 @@ memorystatus_get_pressure_locked(void) {
 	return kVMPressureUrgent;
 }
 
+static inline boolean_t
+memorystatus_update_pressure_locked(boolean_t *pressured)
+{
+	vm_pressure_level_t level = memorystatus_get_pressure_locked();
+	lck_mtx_assert(memorystatus_list_mlock, LCK_MTX_ASSERT_OWNED);
+	*pressured = (level != kVMPressureNormal);
+	if (level == memorystatus_vm_pressure_level)
+		return FALSE;
+	memorystatus_vm_pressure_level = level;
+	if (!*pressured) {
+		memorystatus_node *node;
+		memorystatus_last_foreground_pressure_pages = (unsigned int)-1;
+		TAILQ_FOREACH(node, &memorystatus_list, link)
+			node->state &= ~kProcessNotifiedForPressure;
+	}
+	return TRUE;
+}
+
 pid_t
 memorystatus_request_vm_pressure_candidate(void) {
 	memorystatus_node *node;
 	pid_t pid = -1;
+	boolean_t changed, pressured;
 
 	lck_mtx_lock(memorystatus_list_mlock);
 
 	/* Are we in a low memory state? */
-	memorystatus_vm_pressure_level = memorystatus_get_pressure_locked();
-	if (kVMPressureNormal != memorystatus_vm_pressure_level) {
+	changed = memorystatus_update_pressure_locked(&pressured);
+	if (pressured) {
 		TAILQ_FOREACH(node, &memorystatus_list, link) {
 			/* Skip ineligible processes */
 			if (node->state & (kProcessKilled | kProcessLocked | kProcessSuspended | kProcessFrozen | kProcessNotifiedForPressure)) {
@@ -1694,8 +2121,16 @@ memorystatus_request_vm_pressure_candidate(void) {
 	}
     
 	lck_mtx_unlock(memorystatus_list_mlock);
+	if (changed)
+		memorystatus_issue_pressure_kevent(pressured);
 
 	return pid;
+}
+
+boolean_t
+memorystatus_warn_process(pid_t pid)
+{
+	return vm_dispatch_pressure_note_to_pid(pid);
 }
 
 void
@@ -1703,21 +2138,151 @@ memorystatus_send_pressure_note(pid_t pid) {
     memorystatus_send_note(kMemorystatusPressureNote, &pid, sizeof(pid));
 }
 
-static void
-memorystatus_check_pressure_reset() {        
+/* Foreground warnings follow page drops; background warnings follow scans. */
+kern_return_t
+memorystatus_update_vm_pressure(boolean_t target_foreground)
+{
+	boolean_t changed, pressured, warn = FALSE;
+
 	lck_mtx_lock(memorystatus_list_mlock);
-	
-	if (kVMPressureNormal != memorystatus_vm_pressure_level) {
-		memorystatus_vm_pressure_level = memorystatus_get_pressure_locked();
-		if (kVMPressureNormal == memorystatus_vm_pressure_level) {
-			memorystatus_node *node;
-			TAILQ_FOREACH(node, &memorystatus_list, link) {
-				node->state &= ~kProcessNotifiedForPressure;
-			}
+	changed = memorystatus_update_pressure_locked(&pressured);
+	if (pressured) {
+		if (target_foreground) {
+			warn = memorystatus_available_pages < memorystatus_last_foreground_pressure_pages;
+			memorystatus_last_foreground_pressure_pages = memorystatus_available_pages;
+		} else {
+			warn = TRUE;
 		}
 	}
-    
 	lck_mtx_unlock(memorystatus_list_mlock);
+	if (warn) {
+		if (target_foreground)
+			vm_find_pressure_foreground_candidates();
+		else
+			vm_find_pressure_candidate();
+	}
+	if (changed)
+		memorystatus_issue_pressure_kevent(pressured);
+	return KERN_SUCCESS;
+}
+
+boolean_t
+memorystatus_is_foreground(proc_t p)
+{
+	memorystatus_node *node = memorystatus_get_node(p->p_pid);
+	boolean_t foreground = FALSE;
+	if (node) {
+		foreground = (node->state & kProcessForeground) ||
+			node->priority_v2 == JETSAM_PRIORITY_FOREGROUND ||
+			node->priority_v2 == JETSAM_PRIORITY_FOREGROUND_SUPPORT;
+		memorystatus_release_node(node);
+	}
+	return foreground;
+}
+
+boolean_t
+memorystatus_bg_pressure_eligible(proc_t p)
+{
+	memorystatus_node *node = memorystatus_get_node(p->p_pid);
+	boolean_t eligible = FALSE;
+	if (node) {
+		eligible = !(node->state & (kProcessKilled | kProcessLocked | kProcessSuspended |
+			kProcessFrozen | kProcessForeground)) &&
+			node->priority_v2 != JETSAM_PRIORITY_FOREGROUND &&
+			node->priority_v2 != JETSAM_PRIORITY_FOREGROUND_SUPPORT;
+		memorystatus_release_node(node);
+	}
+	return eligible;
+}
+
+static void
+memorystatus_klist_lock(void)
+{
+	lck_mtx_lock(&memorystatus_klist_mutex);
+}
+
+static void
+memorystatus_klist_unlock(void)
+{
+	lck_mtx_unlock(&memorystatus_klist_mutex);
+}
+
+void
+memorystatus_kevent_init(lck_grp_t *grp, lck_attr_t *attr)
+{
+	lck_mtx_init(&memorystatus_klist_mutex, grp, attr);
+	klist_init(&memorystatus_klist);
+}
+
+static int
+filt_memorystatusattach(struct knote *kn)
+{
+	kn->kn_flags |= EV_CLEAR;
+	return memorystatus_knote_register(kn);
+}
+
+static void
+filt_memorystatusdetach(struct knote *kn)
+{
+	memorystatus_knote_unregister(kn);
+}
+
+static int
+filt_memorystatus(struct knote *kn, long hint)
+{
+	switch (hint) {
+	case kMemorystatusNoPressure:
+		kn->kn_fflags |= kn->kn_sfflags & NOTE_MEMORYSTATUS_PRESSURE_NORMAL;
+		break;
+	case kMemorystatusPressure:
+		/* The ARM iOS 7 jetsam filter reports pressure as WARN. */
+		kn->kn_fflags |= kn->kn_sfflags & NOTE_MEMORYSTATUS_PRESSURE_WARN;
+		break;
+	default:
+		break;
+	}
+	return kn->kn_fflags != 0;
+}
+
+int
+memorystatus_knote_register(struct knote *kn)
+{
+	int error;
+	if (!(kn->kn_sfflags & (NOTE_MEMORYSTATUS_PRESSURE_NORMAL |
+	    NOTE_MEMORYSTATUS_PRESSURE_WARN | NOTE_MEMORYSTATUS_PRESSURE_CRITICAL)))
+		return ENOTSUP;
+	error = priv_check_cred(kauth_cred_get(), PRIV_VM_PRESSURE, 0);
+	if (error)
+		return error;
+	memorystatus_klist_lock();
+	KNOTE_ATTACH(&memorystatus_klist, kn);
+	memorystatus_klist_unlock();
+	return 0;
+}
+
+void
+memorystatus_knote_unregister(struct knote *kn)
+{
+	memorystatus_klist_lock();
+	KNOTE_DETACH(&memorystatus_klist, kn);
+	memorystatus_klist_unlock();
+}
+
+static boolean_t
+memorystatus_issue_pressure_kevent(boolean_t pressured)
+{
+	boolean_t changed;
+	memorystatus_klist_lock();
+	/* Foreground and pageout workers can finish in a different order. */
+	lck_mtx_lock(memorystatus_list_mlock);
+	pressured = (memorystatus_vm_pressure_level != kVMPressureNormal);
+	changed = (memorystatus_last_pressure_kevent != memorystatus_vm_pressure_level);
+	memorystatus_last_pressure_kevent = memorystatus_vm_pressure_level;
+	lck_mtx_unlock(memorystatus_list_mlock);
+	if (changed)
+		KNOTE(&memorystatus_klist, pressured ? kMemorystatusPressure : kMemorystatusNoPressure);
+	memorystatus_klist_unlock();
+	return TRUE;
 }
 
 #endif /* VM_PRESSURE_EVENTS */
@@ -1732,7 +2297,7 @@ sysctl_memorystatus_list_change SYSCTL_HANDLER_ARGS
 
 #pragma unused(oidp, arg1, arg2)
 
-	if (!req->newptr || req->newlen > sizeof(entry)) {
+	if (!req->newptr || req->newlen != sizeof(entry)) {
 		return EINVAL;
 	}
 
@@ -1760,6 +2325,8 @@ sysctl_memorystatus_priority_list(__unused struct sysctl_oid *oid, __unused void
         
  	/* Races, but this is only for diagnostic purposes */
  	list_count = memorystatus_list_count;
+	if (!list_count)
+		return req->oldptr ? EINVAL : SYSCTL_OUT(req, NULL, 0);
 	allocated_size = sizeof(memorystatus_priority_entry_t) * list_count;
  	list = kalloc(allocated_size);
 	if (!list) {
@@ -1774,7 +2341,7 @@ sysctl_memorystatus_priority_list(__unused struct sysctl_oid *oid, __unused void
 		list[i].pid = node->pid;
 		list[i].priority = node->priority; 
 		list[i].flags = memorystatus_build_flags_from_state(node->state);
-		list[i].hiwat_pages = node->hiwat_pages;
+		list[i].hiwat_pages = node->hiwat_pages > INT32_MAX ? INT32_MAX : (int32_t)node->hiwat_pages;
 		list_size += sizeof(memorystatus_priority_entry_t);
 		if (++i >= list_count) {
 			break;
@@ -1786,6 +2353,7 @@ sysctl_memorystatus_priority_list(__unused struct sysctl_oid *oid, __unused void
 	if (!list_size) {
 		if (req->oldptr) {
 			MEMORYSTATUS_DEBUG(1, "kern.memorystatus_priority_list returning EINVAL\n");
+			kfree(list, allocated_size);
 			return EINVAL;
 		}
 		else {
@@ -1862,32 +2430,255 @@ SYSCTL_PROC(_kern, OID_AUTO, memorystatus_jetsam_policy_more_free, CTLTYPE_INT|C
     0, 0, &sysctl_memorystatus_jetsam_policy_more_free, "I", "");
 
 static int
-sysctl_handle_memorystatus_snapshot(__unused struct sysctl_oid *oid, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+sysctl_handle_memorystatus_snapshot(__unused struct sysctl_oid *oid,
+	__unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	int ret;
-	size_t currentsize = 0;
+	void *snapshot;
+	size_t allocated, size = req->oldlen;
+	uint64_t generation;
+	int error;
 
-	if (memorystatus_jetsam_snapshot_list_count > 0) {
-		currentsize = sizeof(memorystatus_jetsam_snapshot_t) + sizeof(memorystatus_jetsam_snapshot_entry_t) * (memorystatus_jetsam_snapshot_list_count - 1);
+	error = memorystatus_get_snapshot(FALSE, &snapshot, &allocated, &size, &generation,
+		req->oldptr == USER_ADDR_NULL);
+	if (!error && req->oldptr && !size)
+		error = EINVAL;
+	if (!error) {
+		error = SYSCTL_OUT(req, snapshot, size);
+		if (!error && req->oldptr && size)
+			memorystatus_snapshot_consume(generation);
 	}
-	if (!currentsize) {
-		if (req->oldptr) {
-			MEMORYSTATUS_DEBUG(1, "kern.memorystatus_snapshot returning EINVAL\n");
-			return EINVAL;
-		}
-		else {
-			MEMORYSTATUS_DEBUG(1, "kern.memorystatus_snapshot returning 0 for size\n");
-		}
-	} else {
-		MEMORYSTATUS_DEBUG(1, "kern.memorystatus_snapshot returning %ld for size\n", (long)currentsize);
-	}	
-	ret = SYSCTL_OUT(req, &memorystatus_jetsam_snapshot, currentsize);
-	if (!ret && req->oldptr) {
-		memorystatus_jetsam_snapshot.entry_count = memorystatus_jetsam_snapshot_list_count = 0;
-	}
-	return ret;
+	if (snapshot)
+		kfree(snapshot, allocated);
+	return error;
 }
 
 SYSCTL_PROC(_kern, OID_AUTO, memorystatus_snapshot, CTLTYPE_OPAQUE|CTLFLAG_RD, 0, 0, sysctl_handle_memorystatus_snapshot, "S,memorystatus_snapshot", "");
 
 #endif /* CONFIG_JETSAM */
+
+/*
+ * The syscall uses the newer record format. The existing sysctls above keep
+ * their original layouts and priority scale for older launchd clients.
+ */
+static uint32_t
+memorystatus_build_state(memorystatus_node *node)
+{
+	uint32_t state = 0;
+	if (node->state & kProcessSuspended)
+		state |= kMemorystatusSuspended;
+	if (node->state & kProcessFrozen)
+		state |= kMemorystatusFrozen;
+	if (node->state & kProcessWasThawed)
+		state |= kMemorystatusWasThawed;
+	if (node->state & kProcessTrackingDirty)
+		state |= kMemorystatusTracked;
+	if (node->state & kProcessSupportsIdleExit)
+		state |= kMemorystatusSupportsIdleExit;
+	if (node->state & kProcessDirty)
+		state |= kMemorystatusDirty;
+	return state;
+}
+
+static int
+memorystatus_cmd_get_priority_list(user_addr_t buffer, size_t buffer_size,
+	int32_t *retval)
+{
+	memorystatus_priority_entry_v2_t *list;
+	memorystatus_node *node;
+	size_t allocated_size, list_size;
+	unsigned int count, i = 0;
+	int error;
+
+	lck_mtx_lock(memorystatus_list_mlock);
+	count = memorystatus_list_count;
+	lck_mtx_unlock(memorystatus_list_mlock);
+	if (count > INT32_MAX / sizeof(*list))
+		return EOVERFLOW;
+	allocated_size = count * sizeof(*list);
+	if (buffer == USER_ADDR_NULL || !allocated_size) {
+		*retval = allocated_size;
+		return 0;
+	}
+	if (buffer_size < allocated_size)
+		return EINVAL;
+	list = kalloc(allocated_size);
+	if (!list)
+		return ENOMEM;
+	bzero(list, allocated_size);
+
+	lck_mtx_lock(memorystatus_list_mlock);
+	TAILQ_FOREACH(node, &memorystatus_list, link) {
+		if (i == count)
+			break;
+		list[i].pid = node->pid;
+		list[i].priority = node->priority_v2;
+		list[i].user_data = node->user_data;
+		list[i].limit = -1;
+#if CONFIG_JETSAM
+		if (node->hiwat_pages > 0 && !(node->hiwat_background &&
+		    node->priority_v2 >= JETSAM_PRIORITY_FOREGROUND)) {
+			list[i].limit = (((uint64_t)node->hiwat_pages << PAGE_SHIFT) +
+				((1U << 20) - 1)) >> 20;
+		} else {
+			proc_t p = proc_find(node->pid);
+			if (p != PROC_NULL) {
+				(void)task_get_phys_footprint_limit(p->task, &list[i].limit);
+				proc_rele(p);
+			}
+		}
+#endif
+		list[i].state = memorystatus_build_state(node);
+		i++;
+	}
+	lck_mtx_unlock(memorystatus_list_mlock);
+	list_size = i * sizeof(*list);
+	error = copyout(list, buffer, list_size);
+	if (!error)
+		*retval = list_size;
+	kfree(list, allocated_size);
+	return error;
+}
+
+#if CONFIG_JETSAM
+static int
+memorystatus_cmd_get_jetsam_snapshot(user_addr_t buffer, size_t buffer_size,
+	int32_t *retval)
+{
+	void *snapshot;
+	size_t allocated, size = buffer_size;
+	uint64_t generation;
+	boolean_t size_only = buffer == USER_ADDR_NULL;
+	int error;
+
+	error = memorystatus_get_snapshot(TRUE, &snapshot, &allocated, &size, &generation, size_only);
+	if (!error && !size_only && size) {
+		error = copyout(snapshot, buffer, size);
+		if (!error)
+			memorystatus_snapshot_consume(generation);
+	}
+	if (!error)
+		*retval = size;
+	if (snapshot)
+		kfree(snapshot, allocated);
+	return error;
+}
+
+static int
+memorystatus_cmd_set_priority_properties(pid_t pid, user_addr_t buffer,
+	size_t buffer_size, int32_t *retval __unused)
+{
+	memorystatus_priority_properties_t entries[2];
+	memorystatus_node *node;
+	proc_t target;
+	unsigned int i, count;
+	int priority, legacy_priority, state_flags, error;
+
+	if (!pid || buffer == USER_ADDR_NULL || !buffer_size ||
+		buffer_size % sizeof(entries[0]) || buffer_size > sizeof(entries))
+		return EINVAL;
+	error = copyin(buffer, entries, buffer_size);
+	if (error)
+		return error;
+	count = buffer_size / sizeof(entries[0]);
+	for (i = 0; i < count; i++) {
+		priority = entries[i].priority;
+		if (priority == -1)
+			priority = JETSAM_PRIORITY_DEFAULT;
+		else if (priority == JETSAM_PRIORITY_IDLE_DEFERRED)
+			priority = JETSAM_PRIORITY_IDLE;
+		else if (priority < 0 || priority > JETSAM_PRIORITY_MAX)
+			return EINVAL;
+		target = proc_find(pid);
+		if (!target)
+			return ESRCH;
+		if (pid == 1 || (target->p_flag & P_SYSTEM)) {
+			proc_rele(target);
+			return EPERM;
+		}
+		node = memorystatus_get_node(pid);
+		if (!node) {
+			proc_rele(target);
+			return ESRCH;
+		}
+		legacy_priority = DEFAULT_JETSAM_PRIORITY + JETSAM_PRIORITY_DEFAULT - priority;
+		state_flags = priority >= JETSAM_PRIORITY_FOREGROUND ?
+			kMemorystatusFlagsFrontmost | kMemorystatusFlagsActive : 0;
+		(void)memorystatus_update_priority_locked(target, node, legacy_priority, state_flags, FALSE);
+		node->user_data = entries[i].user_data;
+		memorystatus_release_node(node);
+		proc_rele(target);
+	}
+	return 0;
+}
+
+static int
+memorystatus_cmd_set_jetsam_high_water_mark(pid_t pid, int32_t high_water_mark,
+	int32_t *retval __unused)
+{
+	memorystatus_node *node;
+	proc_t target;
+	int64_t limit = -1;
+	kern_return_t kr;
+
+	if (high_water_mark > 0)
+		limit = ((int64_t)high_water_mark * 1024 * 1024) / PAGE_SIZE_64;
+	target = proc_find(pid);
+	if (!target)
+		return ESRCH;
+	if (pid == 1 || (target->p_flag & P_SYSTEM)) {
+		proc_rele(target);
+		return EPERM;
+	}
+	node = memorystatus_get_node(pid);
+	if (!node) {
+		proc_rele(target);
+		return ESRCH;
+	}
+	node->hiwat_pages = limit;
+	kr = memorystatus_update_task_limit_locked(target, node);
+	memorystatus_release_node(node);
+	proc_rele(target);
+	return kr == KERN_SUCCESS ? 0 : EINVAL;
+}
+
+#if VM_PRESSURE_EVENTS
+static int
+memorystatus_cmd_get_pressure_status(int32_t *retval)
+{
+	int error = priv_check_cred(kauth_cred_get(), PRIV_VM_PRESSURE, 0);
+	if (!error)
+		*retval = memorystatus_vm_pressure_level != kVMPressureNormal;
+	return error;
+}
+#endif
+#endif
+
+int
+memorystatus_control(struct proc *p __unused, struct memorystatus_control_args *args,
+	int32_t *retval)
+{
+	if (!kauth_cred_issuser(kauth_cred_get()))
+		return EPERM;
+	if (args->buffersize > MEMORYSTATUS_BUFFERSIZE_MAX)
+		return EINVAL;
+	switch (args->command) {
+	case MEMORYSTATUS_CMD_GET_PRIORITY_LIST:
+		return memorystatus_cmd_get_priority_list(args->buffer, args->buffersize, retval);
+#if CONFIG_JETSAM
+	case MEMORYSTATUS_CMD_GET_JETSAM_SNAPSHOT:
+		return memorystatus_cmd_get_jetsam_snapshot(args->buffer, args->buffersize, retval);
+	case MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES:
+		return memorystatus_cmd_set_priority_properties(args->pid, args->buffer,
+			args->buffersize, retval);
+	case MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK:
+		return memorystatus_cmd_set_jetsam_high_water_mark(args->pid, (int32_t)args->flags,
+			retval);
+#if VM_PRESSURE_EVENTS
+	case MEMORYSTATUS_CMD_GET_PRESSURE_STATUS:
+		return memorystatus_cmd_get_pressure_status(retval);
+#endif
+#endif
+	default:
+		return EINVAL;
+	}
+}

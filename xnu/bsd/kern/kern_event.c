@@ -98,6 +98,9 @@
 #if VM_PRESSURE_EVENTS
 #include <kern/vm_pressure.h>
 #endif
+#if CONFIG_MEMORYSTATUS
+#include <sys/kern_memorystatus.h>
+#endif
 
 MALLOC_DEFINE(M_KQUEUE, "kqueue", "memory for kqueue system");
 
@@ -203,6 +206,10 @@ static struct filterops vm_filtops = {
 };
 #endif /* VM_PRESSURE_EVENTS */
 
+#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM && VM_PRESSURE_EVENTS
+extern struct filterops memorystatus_filtops;
+#endif
+
 extern struct filterops fs_filtops;
 
 extern struct filterops sig_filtops;
@@ -283,6 +290,11 @@ static struct filterops *sysfilt_ops[] = {
 	&bad_filtops,			/* EVFILT_VM */
 #endif
 	&file_filtops,			/* EVFILT_SOCK */
+#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM && VM_PRESSURE_EVENTS
+	&memorystatus_filtops,		/* EVFILT_MEMORYSTATUS */
+#else
+	&bad_filtops,			/* EVFILT_MEMORYSTATUS */
+#endif
 };
 
 /*
@@ -1160,8 +1172,10 @@ kqueue_dealloc(struct kqueue *kq)
 	FREE_ZONE(kq, sizeof(struct kqueue), M_KQUEUE);
 }
 
+/* The fd remains reserved until its guard and flags are installed. */
 int
-kqueue(struct proc *p, __unused struct kqueue_args *uap, int32_t *retval)
+kqueue_body(struct proc *p, uint64_t guard, uint32_t guardflags,
+    int32_t *retval)
 {
 	struct kqueue *kq;
 	struct fileproc *fp;
@@ -1184,12 +1198,25 @@ kqueue(struct proc *p, __unused struct kqueue_args *uap, int32_t *retval)
 	fp->f_data = (caddr_t)kq;
 
 	proc_fdlock(p);
+	*fdflags(p, fd) |= UF_EXCLOSE;
+	if (guardflags) {
+		fp->f_guard = guard;
+		fp->f_guardflags = guardflags;
+		if (guardflags & GUARD_CLOSE)
+			*fdflags(p, fd) |= UF_FORKCLOSE;
+	}
 	procfdtbl_releasefd(p, fd, NULL);
 	fp_drop(p, fd, fp, 1);
 	proc_fdunlock(p);
 
 	*retval = fd;
 	return (error);
+}
+
+int
+kqueue(struct proc *p, __unused struct kqueue_args *uap, int32_t *retval)
+{
+	return kqueue_body(p, 0, 0, retval);
 }
 
 static int
@@ -2693,6 +2720,9 @@ knote_init(void)
 #if VM_PRESSURE_EVENTS
 	/* Initialize the vm pressure list lock */
 	vm_pressure_init(kq_lck_grp, kq_lck_attr);
+#endif
+#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM && VM_PRESSURE_EVENTS
+	memorystatus_kevent_init(kq_lck_grp, kq_lck_attr);
 #endif
 }
 SYSINIT(knote, SI_SUB_PSEUDO, SI_ORDER_ANY, knote_init, NULL)

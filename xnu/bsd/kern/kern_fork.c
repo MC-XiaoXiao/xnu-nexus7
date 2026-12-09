@@ -114,6 +114,7 @@ extern void dtrace_lazy_dofs_duplicate(proc_t, proc_t);
 #include <kern/kalloc.h>
 #include <kern/mach_param.h>
 #include <kern/task.h>
+#include <mach/mach_time.h>
 #include <kern/thread.h>
 #include <kern/thread_call.h>
 #include <kern/zalloc.h>
@@ -1297,12 +1298,9 @@ retry:
 
 	/* Intialize new process stats, including start time */
 	/* <rdar://6640543> non-zeroed portion contains garbage AFAICT */
-	bzero(&child_proc->p_stats->pstat_startzero,
-	    (unsigned) ((caddr_t)&child_proc->p_stats->pstat_endzero -
-	    (caddr_t)&child_proc->p_stats->pstat_startzero));
-	bzero(&child_proc->p_stats->user_p_prof, sizeof(struct user_uprof));
+	bzero(child_proc->p_stats, sizeof(*child_proc->p_stats));
 	microtime(&child_proc->p_start);
-	child_proc->p_stats->p_start = child_proc->p_start;     /* for compat */
+	child_proc->p_stats->ps_start = mach_absolute_time();
 
 	if (parent_proc->p_sigacts != NULL)
 		(void)memcpy(child_proc->p_sigacts,

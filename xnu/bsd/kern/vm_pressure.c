@@ -58,7 +58,9 @@ static void vm_pressure_klist_lock(void);
 static void vm_pressure_klist_unlock(void);
 
 static void vm_dispatch_memory_pressure(void);
+#if !(CONFIG_MEMORYSTATUS && CONFIG_JETSAM)
 static kern_return_t vm_try_pressure_candidates(void);
+#endif
 static void vm_reset_active_list(void);
 
 static lck_mtx_t vm_pressure_klist_mutex;
@@ -131,26 +133,20 @@ void vm_knote_unregister(struct knote *kn) {
 
 void vm_pressure_proc_cleanup(proc_t p)
 {
-	struct knote *kn = NULL;
+	struct knote *kn, *next;
 
 	vm_pressure_klist_lock();
 	
 	VM_PRESSURE_DEBUG(0, "[vm_pressure] process %d exiting pressure notification\n", p->p_pid);
 	
-	SLIST_FOREACH(kn, &vm_pressure_klist, kn_selnext) {
-		if (kn->kn_kq->kq_p == p) {
+	SLIST_FOREACH_SAFE(kn, &vm_pressure_klist, kn_selnext, next) {
+		if (kn->kn_kq->kq_p == p)
 			KNOTE_DETACH(&vm_pressure_klist, kn);
-			vm_pressure_klist_unlock();
-			return;
-		}
 	}
 	
-	SLIST_FOREACH(kn, &vm_pressure_klist_dormant, kn_selnext) {
-		if (kn->kn_kq->kq_p == p) {
+	SLIST_FOREACH_SAFE(kn, &vm_pressure_klist_dormant, kn_selnext, next) {
+		if (kn->kn_kq->kq_p == p)
 			KNOTE_DETACH(&vm_pressure_klist_dormant, kn);
-			vm_pressure_klist_unlock();
-			return;
-		}
 	}
 	
 	vm_pressure_klist_unlock();
@@ -163,6 +159,9 @@ void consider_vm_pressure_events(void)
 
 static void vm_dispatch_memory_pressure(void)
 {
+#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM
+	memorystatus_update_vm_pressure(FALSE);
+#else
 	vm_pressure_klist_lock();
 	
 	if (!SLIST_EMPTY(&vm_pressure_klist)) {
@@ -181,87 +180,141 @@ static void vm_dispatch_memory_pressure(void)
 	vm_reset_active_list();
 	
 	vm_pressure_klist_unlock();
+#endif
 }
 
-#if CONFIG_JETSAM
+#if CONFIG_MEMORYSTATUS && CONFIG_JETSAM
 
-/* Jetsam aware version. Called with lock held */
+static struct knote *
+vm_find_knote_from_pid(pid_t pid, struct klist *list)
+{
+	struct knote *kn;
+	SLIST_FOREACH(kn, list, kn_selnext) {
+		if (kn->kn_kq->kq_p->p_pid == pid)
+			return kn;
+	}
+	return NULL;
+}
 
-static struct knote * vm_find_knote_from_pid(pid_t pid) {
-	struct knote *kn = NULL;
-    
-	SLIST_FOREACH(kn, &vm_pressure_klist, kn_selnext) {
-		struct proc *p;
-		pid_t current_pid;
+/* The klist lock protects each knote; the caller retains the process. */
+static void
+vm_pressure_dispatch_knote(struct klist *source, struct knote *kn, proc_t p)
+{
+	struct klist dispatch_klist = { NULL };
 
-		p = kn->kn_kq->kq_p;
-		current_pid = p->p_pid;
+	KNOTE_DETACH(source, kn);
+	KNOTE_ATTACH(&dispatch_klist, kn);
+	KNOTE(&dispatch_klist, p->p_pid);
+	KNOTE_DETACH(&dispatch_klist, kn);
+	KNOTE_ATTACH(&vm_pressure_klist_dormant, kn);
+	microuptime(&p->vm_pressure_last_notify_tstamp);
+	memorystatus_send_pressure_note(p->p_pid);
+}
 
-		if (current_pid == pid) {
-			break;
+void
+vm_find_pressure_foreground_candidates(void)
+{
+	struct knote *kn, *next;
+	struct klist dispatch_klist = { NULL };
+
+	vm_pressure_klist_lock();
+	SLIST_FOREACH_SAFE(kn, &vm_pressure_klist, kn_selnext, next) {
+		if (memorystatus_is_foreground(kn->kn_kq->kq_p)) {
+			KNOTE_DETACH(&vm_pressure_klist, kn);
+			KNOTE_ATTACH(&dispatch_klist, kn);
 		}
 	}
-    
-	return kn;
+	SLIST_FOREACH_SAFE(kn, &vm_pressure_klist_dormant, kn_selnext, next) {
+		if (memorystatus_is_foreground(kn->kn_kq->kq_p)) {
+			KNOTE_DETACH(&vm_pressure_klist_dormant, kn);
+			KNOTE_ATTACH(&dispatch_klist, kn);
+		}
+	}
+	SLIST_FOREACH_SAFE(kn, &dispatch_klist, kn_selnext, next) {
+		proc_t p = kn->kn_kq->kq_p;
+		proc_list_lock();
+		if (p == proc_ref_locked(p)) {
+			proc_list_unlock();
+			vm_pressure_dispatch_knote(&dispatch_klist, kn, p);
+			proc_rele(p);
+		} else {
+			proc_list_unlock();
+			KNOTE_DETACH(&dispatch_klist, kn);
+			KNOTE_ATTACH(&vm_pressure_klist_dormant, kn);
+		}
+	}
+	vm_pressure_klist_unlock();
 }
 
-static kern_return_t vm_try_pressure_candidates(void)
+void
+vm_find_pressure_candidate(void)
 {
-        struct knote *kn = NULL;
-        pid_t target_pid = (pid_t)-1;
+	struct knote *kn, *kn_max = NULL;
+	proc_t target_proc = PROC_NULL;
+	uint64_t resident_max = 0;
+	struct timeval now;
 
-        /* If memory is low, and there's a pid to target... */
-        target_pid = memorystatus_request_vm_pressure_candidate();
-        while (target_pid != -1) {
-                /* ...look it up in the list, and break if found... */
-                if ((kn = vm_find_knote_from_pid(target_pid))) {
-                        break;
-                }
-
-                /* ...otherwise, go round again. */
-                target_pid = memorystatus_request_vm_pressure_candidate();
-        }
-
-        if (NULL == kn) {
-                VM_PRESSURE_DEBUG(0, "[vm_pressure] can't find candidate pid\n");
-                return KERN_FAILURE;
-        }
-
-        /* ...and dispatch the note */
-        VM_PRESSURE_DEBUG(1, "[vm_pressure] sending event to pid %d, free pages %d\n", kn->kn_kq->kq_p->p_pid, memorystatus_available_pages);
-
-        KNOTE(&vm_pressure_klist, target_pid);
-        
-        memorystatus_send_pressure_note(target_pid);
-
-        return KERN_SUCCESS;
-}
-
-static void vm_reset_active_list(void) {
-        /* No-op */
-}
-
-#if DEVELOPMENT || DEBUG
-
-/* Test purposes only */
-boolean_t vm_dispatch_pressure_note_to_pid(pid_t pid) {
-	struct knote *kn;
-    
+	microuptime(&now);
 	vm_pressure_klist_lock();
-    
-	kn = vm_find_knote_from_pid(pid);
+	SLIST_FOREACH(kn, &vm_pressure_klist, kn_selnext) {
+		struct mach_task_basic_info info;
+		mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+		struct timeval elapsed = now;
+		proc_t p = kn->kn_kq->kq_p;
+		int64_t elapsed_msecs;
+
+		proc_list_lock();
+		if (p != proc_ref_locked(p)) {
+			proc_list_unlock();
+			continue;
+		}
+		proc_list_unlock();
+		/* Each candidate is compared with the same monotonic snapshot. */
+		timevalsub(&elapsed, &p->vm_pressure_last_notify_tstamp);
+		elapsed_msecs = (int64_t)elapsed.tv_sec * 1000 + elapsed.tv_usec / 1000;
+		if (elapsed_msecs < VM_PRESSURE_NOTIFY_WAIT_PERIOD ||
+		    !memorystatus_bg_pressure_eligible(p) ||
+		    task_info(p->task, MACH_TASK_BASIC_INFO, (task_info_t)&info, &count) != KERN_SUCCESS ||
+		    info.resident_size < (uint64_t)VM_PRESSURE_MINIMUM_RSIZE * 1024 * 1024 ||
+		    info.resident_size <= resident_max) {
+			proc_rele(p);
+			continue;
+		}
+		if (target_proc != PROC_NULL)
+			proc_rele(target_proc);
+		resident_max = info.resident_size;
+		kn_max = kn;
+		target_proc = p;
+	}
+	if (kn_max) {
+		/* Retaining the selected process avoids a PID reuse race. */
+		vm_pressure_dispatch_knote(&vm_pressure_klist, kn_max, target_proc);
+		proc_rele(target_proc);
+	} else {
+		/* A completed pass can retry dormant clients after their cooldown. */
+		vm_reset_active_list();
+	}
+	vm_pressure_klist_unlock();
+}
+
+boolean_t
+vm_dispatch_pressure_note_to_pid(pid_t pid)
+{
+	struct knote *kn;
+	vm_pressure_klist_lock();
+	kn = vm_find_knote_from_pid(pid, &vm_pressure_klist);
 	if (kn) {
 		KNOTE(&vm_pressure_klist, pid);
+	} else {
+		kn = vm_find_knote_from_pid(pid, &vm_pressure_klist_dormant);
+		if (kn)
+			KNOTE(&vm_pressure_klist_dormant, pid);
 	}
-    
 	vm_pressure_klist_unlock();
-    
-	return kn ? TRUE : FALSE;
+	return kn != NULL;
 }
 
-#endif /* DEVELOPMENT || DEBUG */
-
-#else /* CONFIG_MEMORYSTATUS */
+#else /* !(CONFIG_MEMORYSTATUS && CONFIG_JETSAM) */
 
 static kern_return_t vm_try_pressure_candidates(void)
 {
@@ -349,6 +402,8 @@ static kern_return_t vm_try_pressure_candidates(void)
         return KERN_SUCCESS;
 }
 
+#endif /* CONFIG_MEMORYSTATUS && CONFIG_JETSAM */
+
 /*
  * Remove all elements from the dormant list and place them on the active list.
  * Called with klist lock held.
@@ -367,5 +422,3 @@ static void vm_reset_active_list(void) {
 		}
 	}
 }
-
-#endif /* CONFIG_MEMORYSTATUS */

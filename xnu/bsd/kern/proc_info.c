@@ -37,6 +37,7 @@
 #include <sys/malloc.h>
 #include <sys/proc_internal.h>
 #include <sys/kauth.h>
+#include <sys/priv.h>
 #include <sys/file_internal.h>
 #include <sys/vnode_internal.h>
 #include <sys/unistd.h>
@@ -137,6 +138,8 @@ void proc_dirty_end(struct proc *p);
 int fill_vnodeinfo(vnode_t vp, struct vnode_info *vinfo);
 void  fill_fileinfo(struct fileproc * fp, int closeonexec, struct proc_fileinfo * finfo);
 static int proc_security_policy(proc_t p);
+int proc_get_rusage(proc_t, int, user_addr_t, int);
+int proc_pid_rusage(int, int, user_addr_t, int32_t *);
 static void munge_vinfo_stat(struct stat64 *sbp, struct vinfo_stat *vsbp);
 
 extern int cansignal(struct proc *, kauth_cred_t, struct proc *, int, int);
@@ -182,6 +185,8 @@ proc_info_internal(int callnum, int pid, int flavor, uint64_t arg, user_addr_t b
 			return(proc_terminate(pid, retval));
 		case 8: /* proc_dirtycontrol */
 			return(proc_dirtycontrol(pid, flavor, arg, retval));
+		case PROC_INFO_CALL_PIDRUSAGE:
+			return(proc_pid_rusage(pid, flavor, buffer, retval));
 		default:
 				return(EINVAL);
 	}
@@ -1879,9 +1884,7 @@ proc_dirtycontrol(int pid, int flavor, uint64_t arg, int32_t *retval) {
 					((pcontrol & PROC_DIRTY_TRACK) ? P_DIRTY_TRACK : 0) |
 					((pcontrol & PROC_DIRTY_ALLOW_IDLE_EXIT) ? P_DIRTY_ALLOW_IDLE_EXIT : 0);	
 #if CONFIG_MEMORYSTATUS
-				if ((target_p->p_dirty & P_DIRTY_CAN_IDLE_EXIT) == P_DIRTY_CAN_IDLE_EXIT) {
-					memorystatus_on_track_dirty(pid, TRUE);
-				}
+				(void)memorystatus_dirty_track(target_p, pcontrol);
 #endif
 			} else {
 				error = EINVAL;
@@ -2088,4 +2091,46 @@ munge_vinfo_stat(struct stat64 *sbp, struct vinfo_stat *vsbp)
 	vsbp->vst_rdev = sbp->st_rdev;
 	vsbp->vst_qspare[0] = sbp->st_qspare[0];
 	vsbp->vst_qspare[1] = sbp->st_qspare[1];
+}
+
+
+int
+proc_pid_rusage(int pid, int flavor, user_addr_t buffer, __unused int32_t *retval)
+{
+	proc_t p;
+	int error;
+	int zombie = 0;
+	kauth_cred_t target_cred;
+	uid_t target_uid;
+
+	if ((p = proc_find(pid)) == PROC_NULL) {
+		if ((p = proc_find_zombref(pid)) == PROC_NULL)
+			return (ESRCH);
+		zombie = 1;
+	}
+
+#if CONFIG_MACF
+	error = mac_proc_check_proc_info(current_proc(), p,
+	    PROC_INFO_CALL_PIDRUSAGE, flavor);
+	if (error)
+		goto out;
+#endif
+	if (priv_check_cred(kauth_cred_get(), PRIV_GLOBAL_PROC_INFO, 0) != 0) {
+		target_cred = kauth_cred_proc_ref(p);
+		target_uid = kauth_cred_getuid(target_cred);
+		kauth_cred_unref(&target_cred);
+		if (kauth_cred_getuid(kauth_cred_get()) != target_uid) {
+			error = EPERM;
+			goto out;
+		}
+	}
+
+	error = proc_get_rusage(p, flavor, buffer, zombie);
+
+out:
+	if (zombie)
+		proc_drop_zombref(p);
+	else
+		proc_rele(p);
+	return (error);
 }

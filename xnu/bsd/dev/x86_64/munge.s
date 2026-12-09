@@ -367,6 +367,7 @@ ENTRY(munge_wwwsw)
 	xorl	%edx,%edx
 	jmp	Lw3
 
+ENTRY(munge_ll)
 ENTRY(munge_llllll)
 	ret						// nothing to do here, either - all args are already
 							// 64-bit and do not require sign/zero extension

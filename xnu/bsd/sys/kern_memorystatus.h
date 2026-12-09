@@ -37,6 +37,47 @@
 
 #define DEFAULT_JETSAM_PRIORITY -100
 
+/* memorystatus_control priorities; the older sysctls retain their scale. */
+#define JETSAM_PRIORITY_IDLE                     0
+#define JETSAM_PRIORITY_IDLE_DEFERRED             1
+#define JETSAM_PRIORITY_BACKGROUND               3
+#define JETSAM_PRIORITY_FOREGROUND_SUPPORT        9
+#define JETSAM_PRIORITY_FOREGROUND               10
+#define JETSAM_PRIORITY_DEFAULT                  18
+#define JETSAM_PRIORITY_MAX                      21
+
+#define MEMORYSTATUS_BUFFERSIZE_MAX             65536
+#define MEMORYSTATUS_CMD_GET_PRIORITY_LIST          1
+#define MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES    2
+#define MEMORYSTATUS_CMD_GET_JETSAM_SNAPSHOT         3
+#define MEMORYSTATUS_CMD_GET_PRESSURE_STATUS         4
+#define MEMORYSTATUS_CMD_SET_JETSAM_HIGH_WATER_MARK  5
+
+/* The sysctl record below remains the legacy wire format. */
+typedef struct memorystatus_priority_entry_v2 {
+	pid_t pid;
+	int32_t priority;
+	uint64_t user_data;
+	int32_t limit;
+	uint32_t state;
+} memorystatus_priority_entry_v2_t;
+
+typedef struct memorystatus_priority_properties {
+	int32_t priority;
+	uint64_t user_data;
+} memorystatus_priority_properties_t;
+
+#define kMemorystatusSuspended        0x01
+#define kMemorystatusFrozen           0x02
+#define kMemorystatusWasThawed        0x04
+#define kMemorystatusTracked          0x08
+#define kMemorystatusSupportsIdleExit 0x10
+#define kMemorystatusDirty            0x20
+
+#ifndef KERNEL
+int memorystatus_control(uint32_t, int32_t, uint32_t, void *, size_t);
+#endif
+
 enum {
 	kMemorystatusFlagsFrontmost =         (1 << 0),
 	kMemorystatusFlagsKilled =            (1 << 1),
@@ -125,6 +166,56 @@ typedef struct jetsam_snapshot {
 	memorystatus_jetsam_snapshot_entry_t entries[1];
 } memorystatus_jetsam_snapshot_t;
 
+/* memorystatus_control snapshot format; legacy sysctls retain the types above. */
+#define kMaxSnapshotEntriesV2 192
+typedef struct memorystatus_kernel_stats_v2 {
+	uint32_t free_pages;
+	uint32_t active_pages;
+	uint32_t inactive_pages;
+	uint32_t throttled_pages;
+	uint32_t purgeable_pages;
+	uint32_t wired_pages;
+	uint32_t speculative_pages;
+	uint32_t filebacked_pages;
+	uint32_t anonymous_pages;
+	uint32_t compressor_pages;
+	uint64_t compressions;
+	uint64_t decompressions;
+	uint64_t total_uncompressed_pages_in_compressor;
+} memorystatus_kernel_stats_v2_t;
+
+typedef struct memorystatus_jetsam_snapshot_entry_v2 {
+	pid_t pid;
+	char name[MAXCOMLEN+1];
+	int32_t priority;
+	uint32_t pages;
+	uint32_t max_pages;
+	uint32_t state;
+	uint32_t killed;
+	uint64_t user_data;
+	uint8_t uuid[16];
+	uint32_t fds;
+} memorystatus_jetsam_snapshot_entry_v2_t;
+
+typedef struct memorystatus_jetsam_snapshot_v2 {
+	uint64_t snapshot_time;
+	uint64_t notification_time;
+	memorystatus_kernel_stats_v2_t stats;
+	size_t entry_count;
+	memorystatus_jetsam_snapshot_entry_v2_t entries[];
+} memorystatus_jetsam_snapshot_v2_t;
+
+enum {
+	kMemorystatusKilled = 1,
+	kMemorystatusKilledHiwat,
+	kMemorystatusKilledVnodes,
+	kMemorystatusKilledVMPageShortage,
+	kMemorystatusKilledVMThrashing,
+	kMemorystatusKilledPerProcessLimit,
+	kMemorystatusKilledDiagnostic,
+	kMemorystatusKilledIdleExit
+};
+
 typedef memorystatus_priority_entry_t 		jetsam_priority_entry_t;
 typedef memorystatus_jetsam_snapshot_t 		jetsam_snapshot_t;
 typedef memorystatus_jetsam_snapshot_entry_t 	jetsam_snapshot_entry_t;
@@ -171,16 +262,21 @@ enum {
 	kProcessSuspendedForDiag      = (1 << 10),
 	kProcessSupportsIdleExit      = (1 << 11),
 	kProcessDirty                 = (1 << 12),
-	kProcessIgnoreIdleExit        = (1 << 13)
+	kProcessIgnoreIdleExit        = (1 << 13),
+	kProcessTrackingDirty         = (1 << 14),
+	kProcessWasThawed             = (1 << 15)
 };
 
 typedef struct memorystatus_node {
 	TAILQ_ENTRY(memorystatus_node) link;
 	pid_t pid;
 	int32_t priority;
+	int32_t priority_v2;
+	uint64_t user_data;
 	uint32_t state;
 #if CONFIG_JETSAM
-	int32_t hiwat_pages;
+	int64_t hiwat_pages;
+	boolean_t hiwat_background;
 #endif
 #if CONFIG_FREEZE
 	uint32_t resident_pages;
@@ -200,9 +296,13 @@ extern void memorystatus_init(void) __attribute__((section("__TEXT, initcode")))
 
 extern kern_return_t memorystatus_list_add(int pid, int priority, int high_water_mark);
 extern kern_return_t memorystatus_list_change(boolean_t effective, int pid, int priority, int state_flags, int high_water_mark);
+extern int memorystatus_update_priority(proc_t p, int priority, uint64_t user_data,
+	boolean_t effective, boolean_t update_memlimit, int32_t memlimit,
+	boolean_t memlimit_background);
 extern kern_return_t memorystatus_list_remove(int pid);
 
 extern kern_return_t memorystatus_on_track_dirty(int pid, boolean_t track);
+extern int memorystatus_dirty_track(struct proc *p, uint32_t pcontrol);
 extern kern_return_t memorystatus_on_dirty(int pid, boolean_t dirty);
 
 extern void memorystatus_on_suspend(int pid);
@@ -226,13 +326,22 @@ extern int memorystatus_kill_top_proc(boolean_t any, uint32_t reason);
 extern int memorystatus_kill_top_proc_from_VM(void);
 
 extern void memorystatus_update(unsigned int pages_avail);
+extern void memorystatus_on_ledger_footprint_exceeded(boolean_t warning, int max_footprint_mb);
 
 #if VM_PRESSURE_EVENTS
 
 #define MEMORYSTATUS_SUSPENDED_THRESHOLD  4
 
+struct knote;
 extern int memorystatus_request_vm_pressure_candidate(void);
 extern void memorystatus_send_pressure_note(int pid);
+extern kern_return_t memorystatus_update_vm_pressure(boolean_t target_foreground);
+extern boolean_t memorystatus_is_foreground(proc_t p);
+extern boolean_t memorystatus_bg_pressure_eligible(proc_t p);
+extern boolean_t memorystatus_warn_process(pid_t pid);
+extern void memorystatus_kevent_init(lck_grp_t *grp, lck_attr_t *attr);
+extern int memorystatus_knote_register(struct knote *kn);
+extern void memorystatus_knote_unregister(struct knote *kn);
 
 #endif /* VM_PRESSURE_EVENTS */
 

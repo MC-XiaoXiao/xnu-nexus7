@@ -80,6 +80,7 @@ static int handle_hwaccess(int scope, int action, int policy, int policy_subtype
 static int handle_lowresrouce(int scope, int action, int policy, int policy_subtype, user_addr_t attrp, proc_t proc, uint64_t target_threadid);
 static int handle_resourceuse(int scope, int action, int policy, int policy_subtype, user_addr_t attrp, proc_t proc, uint64_t target_threadid);
 static int handle_apptype(int scope, int action, int policy, int policy_subtype, user_addr_t attrp, proc_t proc, uint64_t target_threadid);
+static int handle_boost(int scope, int action, int subtype, proc_t proc);
 
 extern kern_return_t task_suspend(task_t);
 extern kern_return_t task_resume(task_t);
@@ -121,7 +122,10 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
 	if ((scope != PROC_POLICY_SCOPE_PROCESS) && (scope != PROC_POLICY_SCOPE_THREAD)) {
 		return(EINVAL);
 	}
-	target_proc = proc_find(target_pid);
+	if (target_pid == 0 || target_pid == proc_selfpid())
+		target_proc = proc_self();
+	else
+		target_proc = proc_find(target_pid);
 	if (target_proc == PROC_NULL)  {
 		return(ESRCH);
 	}
@@ -151,7 +155,8 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
 #if CONFIG_MACF
 #if CONFIG_EMBEDDED
 	/* Lifecycle management will invoke approp macf checks */
-	if (policy != PROC_POLICY_APP_LIFECYCLE) {
+	if (policy != PROC_POLICY_APP_LIFECYCLE && policy != PROC_POLICY_BOOST &&
+	    policy != PROC_POLICY_APPTYPE) {
 #endif /* CONFIG_EMBEDDED */
 		error = mac_proc_check_sched(curp, target_proc);
 		if (error) 
@@ -182,6 +187,9 @@ process_policy(__unused struct proc *p, struct process_policy_args * uap, __unus
 #endif /* CONFIG_EMBEDDED */
 		case PROC_POLICY_APPTYPE:
 			error = handle_apptype(scope, action, policy, policy_subtype, attrp, target_proc, target_threadid);
+			break;
+		case PROC_POLICY_BOOST:
+			error = handle_boost(scope, action, policy_subtype, target_proc);
 			break;
 		default:
 			error = EINVAL;
@@ -501,10 +509,57 @@ out:
 #endif /* CONFIG_EMBEDDED */
 
 
-static int 
-handle_apptype(__unused int scope, int action, __unused int policy, int policy_subtype, __unused user_addr_t attrp, proc_t target_proc, __unused uint64_t target_threadid)
+static int
+handle_boost(int scope, int action, int subtype, proc_t target_proc)
+{
+	int error;
+
+	if (scope != PROC_POLICY_SCOPE_PROCESS || target_proc != current_proc())
+		return EINVAL;
+	if (subtype == PROC_POLICY_IMP_DONATION) {
+		if (action != PROC_POLICY_ACTION_SET)
+			return EINVAL;
+#if CONFIG_MACF
+		error = mac_proc_check_sched(current_proc(), target_proc);
+		if (error)
+			return error;
+#else
+#pragma unused(error)
+#endif
+		task_importance_mark_donor(target_proc->task, TRUE);
+		return 0;
+	}
+	if (subtype != PROC_POLICY_IMP_IMPORTANT)
+		return EINVAL;
+	if (!task_is_importance_receiver(target_proc->task))
+		return EINVAL;
+	if (action == PROC_POLICY_ACTION_HOLD)
+		return task_importance_hold_external_assertion(target_proc->task, 1);
+	if (action == PROC_POLICY_ACTION_DROP)
+		return task_importance_drop_external_assertion(target_proc->task, 1);
+	return EINVAL;
+}
+
+static int
+handle_apptype(int scope, int action, __unused int policy, int policy_subtype, __unused user_addr_t attrp, proc_t target_proc, __unused uint64_t target_threadid)
 {
 	int error = 0;
+
+	if (policy_subtype >= PROC_POLICY_IOS_DONATEIMP &&
+	    policy_subtype <= PROC_POLICY_IOS_DROPIMP) {
+		if (scope != PROC_POLICY_SCOPE_PROCESS ||
+		    action != PROC_POLICY_ACTION_ENABLE || target_proc != current_proc())
+			return EINVAL;
+		if (policy_subtype == PROC_POLICY_IOS_DONATEIMP) {
+			task_importance_mark_donor(target_proc->task, TRUE);
+			return 0;
+		}
+		if (!task_is_importance_receiver(target_proc->task))
+			return EINVAL;
+		if (policy_subtype == PROC_POLICY_IOS_HOLDIMP)
+			return task_importance_hold_external_assertion(target_proc->task, 1);
+		return task_importance_drop_external_assertion(target_proc->task, 1);
+	}
 
 	switch(policy_subtype) {
 #if !CONFIG_EMBEDDED

@@ -115,6 +115,10 @@ __BEGIN_DECLS
 #endif
 #include <kern/thread.h>
 #include <kern/debug.h>
+#ifdef XNU_KERNEL_PRIVATE
+void *exec_spawnattr_getmacpolicyinfo(const void *, const char *, size_t *);
+#endif
+
 __END_DECLS
 
 #ifdef BSD_KERNEL_PRIVATE
@@ -230,6 +234,9 @@ void	throttle_info_release(void *throttle_info);
 void	throttle_info_update(void *throttle_info, int flags);
 uint32_t throttle_lowpri_io(int sleep_amount);
 void	throttle_set_thread_io_policy(int policy);
+#define THROTTLE_IO_DISABLE 0
+#define THROTTLE_IO_ENABLE 1
+void	sys_override_io_throttle(int flag);
 
 typedef struct __throttle_info_handle *throttle_info_handle_t;
 int	throttle_info_ref_by_mask(uint64_t throttle_mask, throttle_info_handle_t *throttle_info_handle);
@@ -241,7 +248,7 @@ void throttle_legacy_process_decr(void);
 
 /*
  * 'throttle_info_handle' acquired via 'throttle_info_ref_by_mask'
- * 'policy' should be specified as either IOPOL_UTILITY or IPOL_THROTTLE,
+ * 'policy' should be IOPOL_STANDARD, IOPOL_UTILITY or IOPOL_THROTTLE;
  * all other values will be treated as IOPOL_NORMAL (i.e. no throttling)
  */
 int	throttle_info_io_will_be_throttled(void *throttle_info_handle, int policy);

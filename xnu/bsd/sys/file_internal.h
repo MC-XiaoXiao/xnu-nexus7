@@ -75,6 +75,7 @@
 #include <sys/cdefs.h>
 #include <sys/lock.h>
 #include <sys/file.h>
+#include <sys/guarded.h>
 
 struct proc;
 struct uio;
@@ -93,7 +94,21 @@ struct fileproc {
 	int32_t f_iocount;
 	struct fileglob * f_fglob;
 	void *	f_waddr;
+	/* Descriptor guards, installed before the reserved fd is published.
+	 * Keep the layout identical for every kernel component. */
+	uint64_t f_guard;
+	uint32_t f_guardflags;
 };
+
+#define GFD_CLOSE      0x01U
+#define GFD_DUP        0x02U
+#define GFD_SOCKET_IPC 0x04U
+#define GFD_FILEPORT   0x08U
+#define GFD_ISSET(fp, flags) (((fp)->f_guardflags & (flags)) != 0)
+int fd_guard_violation(struct proc *, int, struct fileproc *, unsigned int);
+void fd_guard_userret(struct proc *);
+int kqueue_body(struct proc *, uint64_t, uint32_t, int32_t *);
+
 
 #define FILEPROC_NULL (struct fileproc *)0
 
