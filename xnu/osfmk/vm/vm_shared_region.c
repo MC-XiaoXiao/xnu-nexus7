@@ -99,6 +99,7 @@
 
 #include <debug.h>
 #include <arm/ios7_compat.h>
+#include <arm/user_abi.h>
 
 #include <kern/ipc_tt.h>
 #include <kern/kalloc.h>
@@ -623,6 +624,10 @@ vm_shared_region_create(
 			size = SHARED_REGION_SIZE_ARM;
 			pmap_nesting_start = SHARED_REGION_NESTING_BASE_ARM;
 			pmap_nesting_size = SHARED_REGION_NESTING_SIZE_ARM;
+#if ARM_USER_ABI
+            base_address = arm_user_abi_get()->shared_region_base;
+            size = arm_user_abi_get()->shared_region_size;
+#endif
 #if IOS7_COMPAT_PLATFORM
             {
                 /* Runtime ABI selector is shared. */

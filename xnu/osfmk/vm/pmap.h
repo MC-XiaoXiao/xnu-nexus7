@@ -383,15 +383,20 @@ extern kern_return_t	(pmap_attribute)(	/* Get/Set special memory
 	MACRO_BEGIN							\
 	pmap_t		__pmap = (pmap);				\
 	vm_page_t	__page = (page);				\
+	unsigned int	__options = 0;					\
 									\
 	PMAP_ENTER_CHECK(__pmap, __page)				\
-	pmap_enter(__pmap,						\
+	if (__page->object->internal)					\
+		__options |= PMAP_OPTIONS_INTERNAL;			\
+	if (__page->reusable || __page->object->all_reusable)		\
+		__options |= PMAP_OPTIONS_REUSABLE;			\
+	(void)pmap_enter_options(__pmap,				\
 		(virtual_address),					\
 		__page->phys_page,					\
 		(protection),						\
 		(fault_type),						\
 		(flags),						\
-		(wired));						\
+		(wired), __options);						\
 	MACRO_END
 #endif	/* !PMAP_ENTER */
 
@@ -401,8 +406,13 @@ extern kern_return_t	(pmap_attribute)(	/* Get/Set special memory
 	MACRO_BEGIN							\
 	pmap_t		__pmap = (pmap);				\
 	vm_page_t	__page = (page);				\
+	unsigned int	__extra_options = 0;				\
 									\
 	PMAP_ENTER_CHECK(__pmap, __page)				\
+	if (__page->object->internal)					\
+		__extra_options |= PMAP_OPTIONS_INTERNAL;		\
+	if (__page->reusable || __page->object->all_reusable)		\
+		__extra_options |= PMAP_OPTIONS_REUSABLE;		\
 	result = pmap_enter_options(__pmap,				\
 		(virtual_address),					\
 		__page->phys_page,					\
@@ -410,7 +420,7 @@ extern kern_return_t	(pmap_attribute)(	/* Get/Set special memory
 		(fault_type),						\
 		(flags),						\
 		(wired),						\
-		options);						\
+		(options) | __extra_options);						\
 	MACRO_END
 #endif	/* !PMAP_ENTER_OPTIONS */
 
@@ -529,6 +539,14 @@ extern pmap_t	kernel_pmap;			/* The kernel's map */
 
 #define VM_MEM_SUPERPAGE	0x100		/* map a superpage instead of a base page */
 #define VM_MEM_STACK		0x200
+
+#define PMAP_OPTIONS_INTERNAL	0x8	/* page from internal object */
+#define PMAP_OPTIONS_REUSABLE	0x10	/* page is reusable */
+
+#if defined(__arm__)
+extern unsigned int pmap_query_resident(pmap_t, vm_map_offset_t, vm_map_offset_t);
+extern void pmap_reusable(pmap_t, vm_map_offset_t, vm_map_offset_t, boolean_t);
+#endif
 
 #define PMAP_OPTIONS_NOWAIT	0x1		/* don't block, return 
 						 * KERN_RESOURCE_SHORTAGE 

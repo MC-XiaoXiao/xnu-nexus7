@@ -1955,6 +1955,21 @@ memory_object_signed(
 }
 
 boolean_t
+memory_object_is_signed(memory_object_control_t control)
+{
+	vm_object_t object;
+	boolean_t is_signed;
+
+	object = memory_object_control_to_vm_object(control);
+	if (object == VM_OBJECT_NULL)
+		return FALSE;
+	vm_object_lock_shared(object);
+	is_signed = object->code_signed;
+	vm_object_unlock(object);
+	return is_signed;
+}
+
+boolean_t
 memory_object_is_slid(
 	memory_object_control_t	control)
 {

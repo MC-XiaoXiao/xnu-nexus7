@@ -592,6 +592,9 @@ vm_object_bootstrap(void)
 	vm_object_template.pageout = FALSE;
 	vm_object_template.alive = TRUE;
 	vm_object_template.purgable = VM_PURGABLE_DENY;
+	vm_object_template.purgeable_queue_type = PURGEABLE_Q_TYPE_MAX;
+	vm_object_template.purgeable_queue_group = 0;
+	vm_object_template.vo_purgeable_owner = TASK_NULL;
 	vm_object_template.shadowed = FALSE;
 	vm_object_template.silent_overwrite = FALSE;
 	vm_object_template.advisory_pageout = FALSE;

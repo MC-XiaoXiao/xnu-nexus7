@@ -126,6 +126,7 @@ struct vm_object_fault_info {
 #define vo_cache_pages_to_scan	vo_un1.vou_cache_pages_to_scan
 #define vo_shadow_offset	vo_un2.vou_shadow_offset
 #define vo_cache_ts		vo_un2.vou_cache_ts
+#define vo_purgeable_owner	vo_un2.vou_purgeable_owner
 
 struct vm_object {
 	queue_head_t		memq;		/* Resident memory */
@@ -162,6 +163,7 @@ struct vm_object {
 		clock_sec_t	   vou_cache_ts;	/* age of an external object
 							 * present in cache
 							 */
+		struct task	*vou_purgeable_owner;	/* owner while volatile */
 	} vo_un2;
 
 	memory_object_t		pager;		/* Where to get data */
@@ -327,7 +329,9 @@ struct vm_object {
 		all_reusable:1,
 		blocked_access:1,
 		set_cache_attr:1,
-		__object2_unused_bits:15;	/* for expansion */
+		purgeable_queue_type:2,
+		purgeable_queue_group:3,
+		__object2_unused_bits:10;	/* for expansion */
 
 	uint32_t		scan_collisions;
 

@@ -28,6 +28,7 @@
 #include <vm/vm_purgeable_internal.h>
 #include <sys/kdebug.h>
 #include <kern/sched_prim.h>
+#include <kern/task.h>
 
 struct token {
 	token_cnt_t     count;
@@ -632,6 +633,14 @@ vm_purgeable_object_find_and_lock(purgeable_q_t queue, int group)
 			/* Locked. Great. We'll take it. Remove and return. */
 			queue_remove(&queue->objq[group], object,
 				     vm_object_t, objq);
+			if (object->vo_purgeable_owner != TASK_NULL) {
+				task_t owner = object->vo_purgeable_owner;
+				assert(owner->task_volatile_objects > 0);
+				OSAddAtomic(-1, &owner->task_volatile_objects);
+				object->vo_purgeable_owner = TASK_NULL;
+			}
+			object->purgeable_queue_type = PURGEABLE_Q_TYPE_MAX;
+			object->purgeable_queue_group = 0;
 			object->objq.next = 0;
 			object->objq.prev = 0;
 #if MACH_ASSERT
@@ -794,16 +803,31 @@ purge_now:
 void
 vm_purgeable_object_add(vm_object_t object, purgeable_q_t queue, int group)
 {
+	task_t	owner;
+
 	vm_object_lock_assert_exclusive(object);
 	lck_mtx_lock(&vm_purgeable_queue_lock);
 
 	if (queue->type == PURGEABLE_Q_TYPE_OBSOLETE)
 		group = 0;
+
 	if (queue->type != PURGEABLE_Q_TYPE_LIFO)	/* fifo and obsolete are
 							 * fifo-queued */
 		queue_enter(&queue->objq[group], object, vm_object_t, objq);	/* last to die */
 	else
 		queue_enter_first(&queue->objq[group], object, vm_object_t, objq);	/* first to die */
+
+	object->purgeable_queue_type = queue->type;
+	object->purgeable_queue_group = group;
+
+	/* set ownership when enqueueing purgeable object */
+	assert(object->vo_purgeable_owner == NULL);
+	owner = current_task();
+	if (current_task() != kernel_task) {
+		OSAddAtomic(+1, &owner->task_volatile_objects);
+		assert(owner->task_volatile_objects > 0);
+		object->vo_purgeable_owner = owner;
+	}
 
 #if MACH_ASSERT
 	queue->debug_count_objects++;
@@ -823,39 +847,155 @@ vm_purgeable_object_add(vm_object_t object, purgeable_q_t queue, int group)
 purgeable_q_t
 vm_purgeable_object_remove(vm_object_t object)
 {
-	enum purgeable_q_type i;
-	int             group;
+	int group;
+	task_t owner;
+	enum purgeable_q_type type;
+	purgeable_q_t queue;
 
 	vm_object_lock_assert_exclusive(object);
+
+	type = object->purgeable_queue_type;
+	group = object->purgeable_queue_group;
+
+	if (type == PURGEABLE_Q_TYPE_MAX) {
+		if (object->objq.prev || object->objq.next)
+			panic("unmarked object on purgeable q");
+
+		return NULL;
+	} else if (!(object->objq.prev && object->objq.next))
+		panic("marked object not on purgeable q");
+
 	lck_mtx_lock(&vm_purgeable_queue_lock);
-	
-	for (i = PURGEABLE_Q_TYPE_OBSOLETE; i < PURGEABLE_Q_TYPE_MAX; i++) {
-		purgeable_q_t   queue = &purgeable_queues[i];
-		for (group = 0; group < NUM_VOLATILE_GROUPS; group++) {
-			vm_object_t     o;
-			for (o = (vm_object_t) queue_first(&queue->objq[group]);
-			 !queue_end(&queue->objq[group], (queue_entry_t) o);
-			     o = (vm_object_t) queue_next(&o->objq)) {
-				if (o == object) {
-					queue_remove(&queue->objq[group], object,
-						     vm_object_t, objq);
+
+	queue = &purgeable_queues[type];
+
+	/* clear ownership when dequeueing purgeable object */
+	owner = object->vo_purgeable_owner;
+	if (owner) {
+		assert(owner->task_volatile_objects > 0);
+		OSAddAtomic(-1, &owner->task_volatile_objects);
+		object->vo_purgeable_owner = NULL;
+	}
+
+	queue_remove(&queue->objq[group], object, vm_object_t, objq);
+
 #if MACH_ASSERT
-					queue->debug_count_objects--;
-					KERNEL_DEBUG_CONSTANT((MACHDBG_CODE(DBG_MACH_VM, OBJECT_REMOVE)),
-							      0,
-					  tokens[queue->token_q_head].count,
-							      queue->type,
-							      group,
-							      0);
+	queue->debug_count_objects--;
+	KERNEL_DEBUG_CONSTANT((MACHDBG_CODE(DBG_MACH_VM, OBJECT_REMOVE)),
+			      0,
+			      tokens[queue->token_q_head].count,
+			      queue->type,
+			      group,
+			      0);
 #endif
-					lck_mtx_unlock(&vm_purgeable_queue_lock);
-					object->objq.next = 0;
-					object->objq.prev = 0;
-					return &purgeable_queues[i];
-				}
+
+	lck_mtx_unlock(&vm_purgeable_queue_lock);
+
+	object->purgeable_queue_type = PURGEABLE_Q_TYPE_MAX;
+	object->purgeable_queue_group = 0;
+
+	object->objq.next = NULL;
+	object->objq.prev = NULL;
+
+	return &purgeable_queues[type];
+}
+
+
+static void
+vm_purgeable_stats_helper(vm_purgeable_stat_t *stat, purgeable_q_t queue, int group, task_t target_task)
+{
+	lck_mtx_assert(&vm_purgeable_queue_lock, LCK_MTX_ASSERT_OWNED);
+
+	stat->count = stat->size = 0;
+	vm_object_t     object;
+	for (object = (vm_object_t) queue_first(&queue->objq[group]);
+	     !queue_end(&queue->objq[group], (queue_entry_t) object);
+	     object = (vm_object_t) queue_next(&object->objq)) {
+			if (!target_task || object->vo_purgeable_owner == target_task) {
+				stat->count++;
+				stat->size += ((uint64_t)object->resident_page_count * PAGE_SIZE);
 			}
+	}
+	return;
+}
+
+
+void
+vm_purgeable_stats(vm_purgeable_info_t info, task_t target_task)
+{
+	purgeable_q_t	queue;
+	int             group;
+
+	lck_mtx_lock(&vm_purgeable_queue_lock);
+
+	/* Populate fifo_data */
+	queue = &purgeable_queues[PURGEABLE_Q_TYPE_FIFO];
+	for (group = 0; group < NUM_VOLATILE_GROUPS; group++)
+		vm_purgeable_stats_helper(&(info->fifo_data[group]), queue, group, target_task);
+
+	/* Populate lifo_data */
+	queue = &purgeable_queues[PURGEABLE_Q_TYPE_LIFO];
+	for (group = 0; group < NUM_VOLATILE_GROUPS; group++)
+		vm_purgeable_stats_helper(&(info->lifo_data[group]), queue, group, target_task);
+
+	/* Populate obsolete data */
+	queue = &purgeable_queues[PURGEABLE_Q_TYPE_OBSOLETE];
+	vm_purgeable_stats_helper(&(info->obsolete_data), queue, 0, target_task);
+
+	lck_mtx_unlock(&vm_purgeable_queue_lock);
+	return;
+}
+
+
+static void
+vm_purgeable_queue_disown(
+	purgeable_q_t	queue,
+	int		group,
+	task_t		task)
+{
+	vm_object_t	object;
+	int		num_objects;
+
+	lck_mtx_assert(&vm_purgeable_queue_lock, LCK_MTX_ASSERT_OWNED);
+
+	num_objects = 0;
+	for (object = (vm_object_t) queue_first(&queue->objq[group]);
+	     !queue_end(&queue->objq[group], (queue_entry_t) object);
+	     object = (vm_object_t) queue_next(&object->objq)) {
+		if (object->vo_purgeable_owner == task) {
+			object->vo_purgeable_owner = NULL;
+			num_objects++;
 		}
 	}
+	assert(task->task_volatile_objects >= num_objects);
+	OSAddAtomic(-num_objects, &task->task_volatile_objects);
+	return;
+}
+
+
+void
+vm_purgeable_disown(
+	task_t	task)
+{
+	purgeable_q_t	queue;
+	int		group;
+
+	if (task == NULL) {
+		return;
+	}
+
+	lck_mtx_lock(&vm_purgeable_queue_lock);
+
+	queue = &purgeable_queues[PURGEABLE_Q_TYPE_OBSOLETE];
+	vm_purgeable_queue_disown(queue, 0, task);
+
+	queue = &purgeable_queues[PURGEABLE_Q_TYPE_FIFO];
+	for (group = 0; group < NUM_VOLATILE_GROUPS; group++)
+		vm_purgeable_queue_disown(queue, group, task);
+
+	queue = &purgeable_queues[PURGEABLE_Q_TYPE_LIFO];
+	for (group = 0; group < NUM_VOLATILE_GROUPS; group++)
+		vm_purgeable_queue_disown(queue, group, task);
+
 	lck_mtx_unlock(&vm_purgeable_queue_lock);
-	return 0;
 }

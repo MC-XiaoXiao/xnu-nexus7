@@ -246,6 +246,8 @@ queue_head_t	vm_page_queue_free[MAX_COLORS];
 unsigned int	vm_page_free_wanted;
 unsigned int	vm_page_free_wanted_privileged;
 unsigned int	vm_page_free_count;
+unsigned int vm_page_internal_count;
+unsigned int vm_page_external_count;
 unsigned int	vm_page_fictitious_count;
 
 unsigned int	vm_page_free_count_minimum;	/* debugging */
@@ -1100,6 +1102,10 @@ vm_page_insert_internal(
 	 */
 
 	object->resident_page_count++;
+	if (object->internal)
+		OSAddAtomic(1, &vm_page_internal_count);
+	else
+		OSAddAtomic(1, &vm_page_external_count);
 	if (VM_PAGE_WIRED(mem)) {
 		object->wired_page_count++;
 	}
@@ -1299,6 +1305,13 @@ vm_page_remove(
 
 	assert(mem->object->resident_page_count > 0);
 	mem->object->resident_page_count--;
+	if (mem->object->internal) {
+		assert(vm_page_internal_count);
+		OSAddAtomic(-1, &vm_page_internal_count);
+	} else {
+		assert(vm_page_external_count);
+		OSAddAtomic(-1, &vm_page_external_count);
+	}
 
 	if (!mem->object->internal && (mem->object->objq.next || mem->object->objq.prev)) {
 		if (mem->object->resident_page_count == 0)
@@ -3946,7 +3959,14 @@ did_consider:
 
 				color = m1->phys_page & vm_color_mask;
 #if MACH_ASSERT
-				vm_page_verify_free_list(&vm_page_queue_free[color], color, m1, TRUE);
+				/* Keep removal checks constant-time unless the full free-list
+				 * diagnostic is enabled. Walking the entire color queue twice
+				 * for each page makes large contiguous allocations quadratic. */
+				assert(m1->busy);
+				assert(queue_next(queue_prev(&m1->pageq)) == &m1->pageq);
+				assert(queue_prev(queue_next(&m1->pageq)) == &m1->pageq);
+				if (vm_page_verify_free_lists_enabled)
+					vm_page_verify_free_list(&vm_page_queue_free[color], color, m1, TRUE);
 #endif
 				queue_remove(&vm_page_queue_free[color],
 					     m1,
@@ -3955,7 +3975,8 @@ did_consider:
 				m1->pageq.next = NULL;
 				m1->pageq.prev = NULL;
 #if MACH_ASSERT
-				vm_page_verify_free_list(&vm_page_queue_free[color], color, VM_PAGE_NULL, FALSE);
+				if (vm_page_verify_free_lists_enabled)
+					vm_page_verify_free_list(&vm_page_queue_free[color], color, VM_PAGE_NULL, FALSE);
 #endif
 				/*
 				 * Clear the "free" bit so that this page

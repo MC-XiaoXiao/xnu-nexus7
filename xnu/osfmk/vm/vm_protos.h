@@ -432,6 +432,8 @@ extern void log_unnest_badness(vm_map_t, vm_map_offset_t, vm_map_offset_t);
 
 extern int cs_allow_invalid(struct proc *p);
 extern int cs_invalid_page(addr64_t vaddr);
+struct proc;
+extern int cs_enforcement(struct proc *);
 extern boolean_t cs_validate_page(void *blobs,
 				  memory_object_t pager,
 				  memory_object_offset_t offset, 

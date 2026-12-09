@@ -180,7 +180,7 @@ unsigned long vm_cs_bitmap_validated = 0;
 #if CONFIG_ENFORCE_SIGNED_CODE
 int cs_enforcement_disable=0;
 #else
-static const int cs_enforcement_disable=1;
+const int cs_enforcement_disable=1;
 #endif
 
 /*
@@ -2323,6 +2323,7 @@ vm_fault_enter(vm_page_t m,
 	boolean_t	previously_pmapped = m->pmapped;
 	boolean_t	must_disconnect = 0;
 	boolean_t	map_is_switched, map_is_switch_protected;
+	int		cs_enforcement_enabled;
 	
 	vm_object_lock_assert_held(m->object);
 #if DEBUG
@@ -2415,7 +2416,8 @@ vm_fault_enter(vm_page_t m,
 	 * from the current map. We do that below right before we do the 
 	 * PMAP_ENTER.
 	 */
-	if(!cs_enforcement_disable && map_is_switched && 
+	cs_enforcement_enabled = cs_enforcement(NULL);
+	if(cs_enforcement_enabled && map_is_switched &&
 	   map_is_switch_protected && page_immutable(m, prot) && 
 	   (prot & VM_PROT_WRITE))
 	{
@@ -2433,7 +2435,7 @@ vm_fault_enter(vm_page_t m,
 	 *   code can be created
 	 */
 	if (m->cs_tainted ||
-	    (( !cs_enforcement_disable && !cs_bypass ) &&
+	    ((cs_enforcement_enabled && !cs_bypass) &&
 	     (/* The page is unsigned and wants to be executable */
 	      (!m->cs_validated && (prot & VM_PROT_EXECUTE))  ||
 	      /* The page should be immutable, but is in danger of being modified
@@ -2542,7 +2544,7 @@ vm_fault_enter(vm_page_t m,
 				 * We can only get here 
 				 * because of the CSE logic
 				 */
-				assert(cs_enforcement_disable == FALSE);
+				assert(cs_enforcement_enabled);
 				pmap_disconnect(m->phys_page);
 				/* 
 				 * If we are faulting for a write, we can clear
@@ -2588,6 +2590,9 @@ vm_fault_enter(vm_page_t m,
 			 * at the level above us, so 
 			 * use the blocking version instead. Requires marking
 			 * the page busy and unlocking the object */
+#if defined(__arm__)
+			vm_object_lock_assert_exclusive(m->object);
+#endif
 			boolean_t was_busy = m->busy;
 			m->busy = TRUE;
 			vm_object_unlock(m->object);
@@ -3248,6 +3253,27 @@ upgrade_for_validation:
 					object_lock_type = cur_object_lock_type;
 				}
 FastPmapEnter:
+#if defined(__arm__)
+				/*
+				 * ARM's NOWAIT pmap enter can need page-table or PV
+				 * storage.  Without a top object, vm_fault_enter then
+				 * marks the page busy and drops the object lock.  A
+				 * shared lock would let another soft fault pass the
+				 * busy check and overwrite or clear that busy bit.
+				 * A failed upgrade drops the lock: relookup the page
+				 * rather than retaining m across that gap.
+				 */
+				if (top_object == VM_OBJECT_NULL &&
+				    object_lock_type == OBJECT_LOCK_SHARED) {
+					object_lock_type = OBJECT_LOCK_EXCLUSIVE;
+					if (!vm_object_lock_upgrade(object)) {
+						vm_map_unlock_read(map);
+						if (real_map != map)
+							vm_map_unlock(real_map);
+						goto RetryFault;
+					}
+				}
+#endif
 				/*
 				 * prepare for the pmap_enter...
 				 * object and map are both locked

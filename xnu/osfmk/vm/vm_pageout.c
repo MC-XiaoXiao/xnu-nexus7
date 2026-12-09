@@ -277,6 +277,10 @@ unsigned int	vm_pageout_scan_event_counter = 0;
  */
 
 static void vm_pressure_thread(void);
+
+#if VM_PRESSURE_EVENTS
+static void vm_pressure_thread_wakeup(void);
+#endif
 static void vm_pageout_garbage_collect(int);
 static void vm_pageout_iothread_continue(struct vm_pageout_queue *);
 static void vm_pageout_iothread_external(void);
@@ -415,6 +419,24 @@ int	vm_debug_events	= 0;
 
 #if CONFIG_MEMORYSTATUS
 extern int memorystatus_wakeup;
+#endif
+
+#if VM_PRESSURE_EVENTS
+/* Only the pageout scan calls this producer, including embedded builds. */
+static void
+vm_pressure_thread_wakeup(void)
+{
+	static uint64_t last_time_ns;
+	uint64_t now;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now);
+	if (now - last_time_ns >= 250000000ULL) {
+		last_time_ns = now;
+		thread_wakeup((event_t)&vm_pressure_thread);
+#if CONFIG_MEMORYSTATUS
+		thread_wakeup((event_t)&memorystatus_wakeup);
+#endif
+	}
+}
 #endif
 #if CONFIG_JETSAM
 extern int memorystatus_kill_top_proc_from_VM(void);
@@ -1765,6 +1787,9 @@ vm_pageout_scan_delay:
 				goto consider_inactive;
 			}
 			VM_CHECK_MEMORYSTATUS;
+#if VM_PRESSURE_EVENTS
+			vm_pressure_thread_wakeup();
+#endif
 
 			if (flow_control.state != FCS_IDLE)
 				vm_pageout_scan_throttle++;
@@ -2538,23 +2563,15 @@ throttle_inactive:
 			 * OK, at this point we have found a page we are going to free.
 			 */
 
-#ifndef CONFIG_EMBEDDED
-
-#define VM_PRESSURE_INTERVAL_NS		250000000	/* nanoseconds; == .25 seconds */
+#if VM_PRESSURE_EVENTS
+#if !CONFIG_EMBEDDED
 			if (vm_pageout_need_to_refill_clean_queue == TRUE || page_prev_state == PAGE_STATE_CLEAN) {
-				static uint64_t vm_pressure_last_time_ns = 0;
-				uint64_t cur_time_ns = 0;
-				absolutetime_to_nanoseconds(mach_absolute_time(), &cur_time_ns);
-				if (cur_time_ns >= vm_pressure_last_time_ns + VM_PRESSURE_INTERVAL_NS) {
-					vm_pressure_last_time_ns = cur_time_ns;
-					thread_wakeup(&vm_pressure_thread);
-#if CONFIG_MEMORYSTATUS
-					/* Wake up idle-exit thread */
-					thread_wakeup((event_t)&memorystatus_wakeup);
 #endif
-				}
+				vm_pressure_thread_wakeup();
+#if !CONFIG_EMBEDDED
 			}
-#endif /* !CONFIG_EMBEDDED */
+#endif
+#endif /* VM_PRESSURE_EVENTS */
 
 			goto reclaim_page;
 		}

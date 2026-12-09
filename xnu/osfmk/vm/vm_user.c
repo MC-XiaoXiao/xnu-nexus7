@@ -188,6 +188,13 @@ mach_vm_allocate(
 	kern_return_t	result;
 	boolean_t	anywhere;
 
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    /* A wide wire argument must never wrap in the native 32-bit map. */
+    if (size > UINT32_MAX ||
+        (!(flags & VM_FLAGS_ANYWHERE) && *addr > UINT32_MAX))
+        return KERN_INVALID_ARGUMENT;
+#endif
+
 	/* filter out any kernel-only flags */   
    	if (flags & ~VM_FLAGS_USER_ALLOCATE)
 		return KERN_INVALID_ARGUMENT;
@@ -317,6 +324,10 @@ mach_vm_deallocate(
 	mach_vm_offset_t	start,
 	mach_vm_size_t	size)
 {
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    if (start > UINT32_MAX || size > UINT32_MAX || start + size > UINT32_MAX)
+        return KERN_INVALID_ARGUMENT;
+#endif
 	if ((map == VM_MAP_NULL) || (start + size < start))
 		return(KERN_INVALID_ARGUMENT);
 
@@ -413,6 +424,10 @@ mach_vm_protect(
 	boolean_t		set_maximum,
 	vm_prot_t		new_protection)
 {
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    if (start > UINT32_MAX || size > UINT32_MAX || start + size > UINT32_MAX)
+        return KERN_INVALID_ARGUMENT;
+#endif
 	if ((map == VM_MAP_NULL) || (start + size < start) ||
 	    (new_protection & ~(VM_PROT_ALL | VM_PROT_COPY)))
 		return(KERN_INVALID_ARGUMENT);

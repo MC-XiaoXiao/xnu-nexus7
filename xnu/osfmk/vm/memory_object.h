@@ -138,6 +138,8 @@ extern kern_return_t	memory_object_pages_resident(
 	memory_object_control_t		control,
 	boolean_t			*		has_pages_resident);
 
+extern boolean_t memory_object_is_signed(memory_object_control_t);
+
 extern kern_return_t	memory_object_signed(
 	memory_object_control_t		control,
 	boolean_t			is_signed);

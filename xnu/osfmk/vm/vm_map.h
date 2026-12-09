@@ -1125,8 +1125,15 @@ extern kern_return_t vm_map_thaw(
                 vm_map_t map);
 #endif
 
+#if defined(__arm__)
+extern kern_return_t vm_map_query_volatile(vm_map_t, uint64_t *, uint64_t *, uint64_t *);
+#endif
+
+extern void vm_map_iokit_mapped_region(vm_map_t, vm_size_t);
+extern void vm_map_iokit_unmapped_region(vm_map_t, vm_size_t);
+
 __END_DECLS
 
 #endif	/* KERNEL_PRIVATE */
- 
+
 #endif	/* _VM_VM_MAP_H_ */

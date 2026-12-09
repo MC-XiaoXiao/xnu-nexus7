@@ -1362,7 +1362,7 @@ vm_map_find_space(
 	return(KERN_SUCCESS);
 }
 
-int vm_map_pmap_enter_print = TRUE;
+int vm_map_pmap_enter_print = FALSE;
 int vm_map_pmap_enter_enable = TRUE;
 
 /*
@@ -1412,7 +1412,7 @@ vm_map_pmap_enter(
 			return;
 		}
 
-		{
+		if (vm_map_pmap_enter_print) {
 			kprintf("vm_map_pmap_enter:");
 			kprintf("map: %p, addr: %llx, object: %p, offset: %llx\n",
 			       map, (unsigned long long)addr, object, (unsigned long long)offset);
@@ -2147,6 +2147,7 @@ StartAgain: ;
 	}
 
 	if ((object != VM_OBJECT_NULL) &&
+	    (!is_submap) && /* A submap pointer is not a resident-page VM object. */
 	    (vm_map_pmap_enter_enable) &&
 	    (!anywhere)	 &&
 	    (!needs_copy) && 
@@ -7178,7 +7179,15 @@ vm_map_copyout_kernel_buffer(
 	/*
 	 * Copyout the data from the kernel buffer to the target map.
 	 */	
-	if (thread->map == map) {
+	if (vm_map_pmap(map) == pmap_kernel()) {
+		/* ARM copyout deliberately rejects kernel addresses. OOL kernel
+		 * buffers destined for kernel_map (including IOKit properties)
+		 * must use the map-aware kernel copy, after vm_map_enter above. */
+		assert((vm_size_t) copy->size == copy->size);
+		kr = copyoutmap(map, copy->cpy_kdata, *addr,
+				(vm_size_t) copy->size);
+	}
+	else if (thread->map == map) {
 	
 		/*
 		 * If the target map is the current map, just do
@@ -10824,6 +10833,10 @@ vm_map_reuse_pages(
 
 		object = entry->object.vm_object;
 		if (object != VM_OBJECT_NULL) {
+#if defined(__arm__)
+			pmap_reusable(map->pmap, MAX(start, entry->vme_start),
+			    MIN(end, entry->vme_end), FALSE);
+#endif
 			vm_object_lock(object);
 			vm_object_reuse_pages(object, start_offset, end_offset,
 					      TRUE);
@@ -10919,6 +10932,10 @@ vm_map_reusable_pages(
 		else
 			kill_pages = -1;
 		if (kill_pages != -1) {
+#if defined(__arm__)
+			pmap_reusable(map->pmap, MAX(start, entry->vme_start),
+			    MIN(end, entry->vme_end), TRUE);
+#endif
 			vm_object_deactivate_pages(object,
 						   start_offset,
 						   end_offset - start_offset,
@@ -13283,3 +13300,93 @@ vm_map_entry_should_cow_for_true_share(
 	return TRUE;
 }
 #endif /* !CONFIG_EMBEDDED */
+
+/* IOKit mappings contribute to the task's composite physical footprint. */
+void
+vm_map_iokit_mapped_region(vm_map_t map, vm_size_t bytes)
+{
+	pmap_t pmap = vm_map_pmap(map);
+
+	ledger_credit(pmap->ledger, task_ledgers.iokit_mem, bytes);
+	ledger_credit(pmap->ledger, task_ledgers.phys_footprint, bytes);
+}
+
+void
+vm_map_iokit_unmapped_region(vm_map_t map, vm_size_t bytes)
+{
+	pmap_t pmap = vm_map_pmap(map);
+
+	ledger_debit(pmap->ledger, task_ledgers.iokit_mem, bytes);
+	ledger_debit(pmap->ledger, task_ledgers.phys_footprint, bytes);
+}
+
+#if defined(__arm__)
+kern_return_t
+vm_map_query_volatile(
+	vm_map_t	map,
+	uint64_t	*volatile_virtual_size_p,
+	uint64_t	*volatile_resident_size_p,
+	uint64_t	*volatile_pmap_size_p)
+{
+	uint64_t	volatile_virtual_size;
+	uint64_t	volatile_resident_count;
+	uint64_t	volatile_pmap_count;
+	uint64_t	resident_count;
+	vm_map_entry_t	entry;
+	vm_object_t	object;
+
+	/* map should be locked by caller */
+
+	volatile_virtual_size = 0;
+	volatile_resident_count = 0;
+	volatile_pmap_count = 0;
+
+	for (entry = vm_map_first_entry(map);
+	     entry != vm_map_to_entry(map);
+	     entry = entry->vme_next) {
+		if (entry->is_sub_map) {
+			continue;
+		}
+		if (! (entry->protection & VM_PROT_WRITE)) {
+			continue;
+		}
+		object = entry->object.vm_object;
+		if (object == VM_OBJECT_NULL) {
+			continue;
+		}
+		if (object->purgable != VM_PURGABLE_VOLATILE) {
+			continue;
+		}
+		if (entry->offset != 0) {
+			/*
+			 * If the map entry has been split and the object now
+			 * appears several times in the VM map, we don't want
+			 * to count the object's resident_page_count more than
+			 * once.  We count it only for the first one, starting
+			 * at offset 0 and ignore the other VM map entries.
+			 */
+			continue;
+		}
+		resident_count = object->resident_page_count;
+		if ((entry->offset / PAGE_SIZE) >= resident_count) {
+			resident_count = 0;
+		} else {
+			resident_count -= (entry->offset / PAGE_SIZE);
+		}
+
+		volatile_virtual_size += entry->vme_end - entry->vme_start;
+		volatile_resident_count += resident_count;
+		volatile_pmap_count += pmap_query_resident(map->pmap,
+							   entry->vme_start,
+							   entry->vme_end);
+	}
+
+	/* map is still locked on return */
+
+	*volatile_virtual_size_p = volatile_virtual_size;
+	*volatile_resident_size_p = volatile_resident_count * PAGE_SIZE;
+	*volatile_pmap_size_p = volatile_pmap_count * PAGE_SIZE;
+
+	return KERN_SUCCESS;
+}
+#endif /* __arm__ */

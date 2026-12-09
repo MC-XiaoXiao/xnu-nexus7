@@ -424,6 +424,8 @@ extern
 unsigned int	vm_page_speculative_count;	/* How many speculative pages are unclaimed? */
 extern
 unsigned int	vm_page_wire_count;		/* How many pages are wired? */
+extern unsigned int vm_page_internal_count;
+extern unsigned int vm_page_external_count;
 extern
 unsigned int	vm_page_wire_count_initial;	/* How many pages wired at startup */
 extern
@@ -655,9 +657,7 @@ extern void memorystatus_update(unsigned int pages_avail);
 
 #define VM_CHECK_MEMORYSTATUS do { \
 	memorystatus_update(		\
-      		vm_page_active_count + 		\
-      		vm_page_inactive_count + 	\
-      		vm_page_speculative_count + 	\
+		vm_page_external_count + \
       		vm_page_free_count +		\
       		(VM_DYNAMIC_PAGING_ENABLED(memory_manager_default) ? 0 : vm_page_purgeable_count) \
 		); \

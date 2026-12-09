@@ -110,4 +110,7 @@ void vm_purgeable_object_add(vm_object_t object, purgeable_q_t queue, int group)
 /* look for object. If found, remove from purgeable queue. */
 purgeable_q_t vm_purgeable_object_remove(vm_object_t object);
 
+void vm_purgeable_stats(vm_purgeable_info_t info, task_t target_task);
+void vm_purgeable_disown(task_t task);
+
 #endif /* __VM_PURGEABLE_INTERNAL__ */
