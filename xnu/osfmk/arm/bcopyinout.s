@@ -40,8 +40,8 @@
 #include <mach/arm/asm.h>
 
 #define ENAMETOOLONG    0x3f
-#define SAVE_REGS       stmfd	sp!, {r4-r6}
-#define RESTORE_REGS	ldmfd	sp!, {r4-r6}
+#define SAVE_REGS       stmfd	sp!, {r4-r7}
+#define RESTORE_REGS	ldmfd	sp!, {r4-r7}
 
 .code 32
 .arm
@@ -58,27 +58,57 @@ EnterARM(copyinmsg)
     cmp     r2, #0
     moveq   r0, #0
     bxeq    lr
+#if BOARD_CONFIG_ARMPBA8 || BOARD_CONFIG_QSD8250_LEO
     cmp     r0, #0x80000000
     bcs     copyio_kernel
+#else
+    /* Apple ARM32 copyio validates the complete user interval before
+     * installing a recovery point or accessing either buffer. */
+    adds    r12, r0, r2
+    bcs     copyio_no_perms
+    cmp     r12, VM_MAX_ADDRESS
+    bhs     copyio_no_perms
+#endif
+.Lcopyin_common:
     stmfd   sp!,{r10,r11,lr}
     mov     r3, #0
     LoadThreadRegister(r10)
     adr     r12, .Lcopyin_fault
+    ldr     r11, [r10, TH_RECOVER]
     str     r12, [r10, TH_RECOVER]
     bl      .Lcopyin_guts
-    mov     r11, #0
     str     r11, [r10, TH_RECOVER]
     mov     r0, #0
     ldmfd   sp!,{r10,r11,pc}
 
 .Lcopyin_fault:
-    mov     r11, #0
     str     r11, [r10, TH_RECOVER]
 	mov	r0, #0xE    /* EFAULT */
 	cmp	r3, #0x00
 	ldmfdgt	sp!, {r4-r7}		/* r3 > 0 Restore r4-r7 */
 	ldmfdlt	sp!, {r4-r9}		/* r3 < 0 Restore r4-r9 */
 	ldmfd	sp!, {r10-r11, pc}
+
+/* Kernel text is privileged: copyin's LDRT/LDRBT accesses cannot read it.
+ * Keep the same recovery contract, using privileged loads in this path. */
+EnterARM(copyin_kern)
+    cmp     r2, #0
+    moveq   r0, #0
+    bxeq    lr
+    stmfd   sp!, {r10,r11,lr}
+    mov     r3, #0
+    LoadThreadRegister(r10)
+    adr     r12, .Lcopyin_fault
+    ldr     r11, [r10, TH_RECOVER]
+    str     r12, [r10, TH_RECOVER]
+.Lcopyin_kern_loop:
+    ldrb    r12, [r0], #1
+    strb    r12, [r1], #1
+    subs    r2, r2, #1
+    bne     .Lcopyin_kern_loop
+    str     r11, [r10, TH_RECOVER]
+    mov     r0, #0
+    ldmfd   sp!, {r10,r11,pc}
 
 .Lcopyin_guts:
 	pld	[r0]
@@ -477,8 +507,15 @@ EnterARM(copyoutmsg)
     cmp r2, #0
     moveq r0, #0
     bxeq  lr
+#if BOARD_CONFIG_ARMPBA8 || BOARD_CONFIG_QSD8250_LEO
     cmp   r1, #0x80000000
     bcs copyio_kernel
+#else
+    adds  r12, r1, r2
+    bcs   copyio_no_perms
+    cmp   r12, VM_MAX_ADDRESS
+    bhs   copyio_no_perms
+#endif
     stmfd sp!,{r10,r11,lr}
     LoadThreadRegister(r10)
     mov     r3, #0
@@ -486,13 +523,11 @@ EnterARM(copyoutmsg)
     ldr     r11, [r10, TH_RECOVER]
     str     r12, [r10, TH_RECOVER]
     bl  .Lcopyout_guts
-    mov     r11, #0
     str     r11, [r10, TH_RECOVER]
     mov r0, #0
     ldmfd   sp!,{r10,r11,pc}
 
 .Lcopyout_fault:
-    mov     r11, #0
     str     r11, [r10, TH_RECOVER]
 	mov r0, #0x0e
 	cmp	r3, #0x00
@@ -944,9 +979,17 @@ EnterARM(copyinstr)
 	moveq	r0, #ENAMETOOLONG
 	beq	2f
 
+#if !(BOARD_CONFIG_ARMPBA8 || BOARD_CONFIG_QSD8250_LEO)
+	adds	r5, r0, r2
+	bcs	.Lcopystr_bad_address
+	cmp	r5, VM_MAX_ADDRESS
+	bhs	.Lcopystr_bad_address
+#endif
+
    LoadThreadRegister(r4)
 
 	adr	r5, .Lcopystrfault
+	ldr	r7, [r4, TH_RECOVER]
 	str	r5, [r4, TH_RECOVER]
 
 1:	ldrbt	r5, [r0], #0x0001
@@ -957,7 +1000,7 @@ EnterARM(copyinstr)
 	bne	1b
 
 	mov	r0, #0x00000000
-	str	r0, [r4, TH_RECOVER]
+	str	r7, [r4, TH_RECOVER]
 
 	teq	r5, #0x00000000
 	moveq	r0, #0x00000000
@@ -985,9 +1028,17 @@ EnterARM(copyoutstr)
 	moveq	r0, #ENAMETOOLONG
 	beq	2f
 
+#if !(BOARD_CONFIG_ARMPBA8 || BOARD_CONFIG_QSD8250_LEO)
+	adds	r5, r1, r2
+	bcs	.Lcopystr_bad_address
+	cmp	r5, VM_MAX_ADDRESS
+	bhs	.Lcopystr_bad_address
+#endif
+
     LoadThreadRegister(r4)
 
 	adr	r5, .Lcopystrfault
+	ldr	r7, [r4, TH_RECOVER]
 	str	r5, [r4, TH_RECOVER]
 
 1:	ldrb	r5, [r0], #0x0001
@@ -998,7 +1049,7 @@ EnterARM(copyoutstr)
 	bne	1b
 
 	mov	r0, #0x00000000
-	str	r0, [r4, TH_RECOVER]
+	str	r7, [r4, TH_RECOVER]
 
 	teq	r5, #0x00000000
 	moveq	r0, #0x00000000
@@ -1012,10 +1063,15 @@ EnterARM(copyoutstr)
 
 /* A fault occurred during the copy */
 .Lcopystrfault:
-	mov	r1, #0x00000000
-	str	r1, [r4, TH_RECOVER]
+	mov	r0, #0x0e    /* EFAULT */
+	str	r7, [r4, TH_RECOVER]
 	RESTORE_REGS
     bx      lr
+
+.Lcopystr_bad_address:
+	mov	r0, #0x0e    /* EFAULT, before touching thread->recover */
+	RESTORE_REGS
+	bx	lr
 
 copyio_kernel:
 	/* We're open to attack here since we don't really verify the addresses being copied... */
@@ -1064,12 +1120,14 @@ EnterARM(copyinframe)
 	stmia 	r1, {r2,r3}
 _copyinframe_success:
 	mov 	r0, #0
+_copyinframe_return:
 	LoadThreadRegister(r12)
+	str 	r4, [r12, TH_RECOVER]
 	ldmfd 	sp!, {r4}
 	bx 		lr
 _copyinframe_error:
 	mov 	r0, #0xE
-	bx 		lr
+	b 		_copyinframe_return
 
 LOAD_ADDR_GEN_DEF(kernel_pmap)
 

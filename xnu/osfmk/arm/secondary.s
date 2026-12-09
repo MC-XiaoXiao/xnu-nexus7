@@ -7,6 +7,9 @@
  * kernel text remains identity mapped, so this entry needs no scratch TTB. */
 EnterARM(arm_secondary_start)
     cpsid if, #0x13
+#if TEGRA30_CPU_ERRATA
+    bl _tegra30_cpu_early_init
+#endif
     mov r0, #0
     mcr p15, 0, r0, c7, c5, 0
     mcr p15, 0, r0, c8, c7, 0

@@ -8,11 +8,11 @@ include $(MakeInc_cmd)
 include $(MakeInc_def)
 
 EXPORT_ONLY_FILES = 	\
-		    machine_routines.h ios7_compat.h \
+		    machine_routines.h ios7_compat.h user_abi.h debug.h \
 		    locks.h lock.h cpu_number.h \
 		cpu_capabilities.h mp.h io_map_entries.h \
 		thread.h task.h ast.h ast_types.h \
-		pmap.h machlimits.h cpu_affinity.h  asm_help.h cpu_data.h cpuid.h
+		pmap.h boot_memory.h tegra30_l2.h machlimits.h cpu_affinity.h  asm_help.h cpu_data.h cpuid.h
  
 INSTALL_MD_DIR = arm
 

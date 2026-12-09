@@ -35,19 +35,27 @@
 #include <mach/mach_traps.h>
 #include <mach/thread_status.h>
 #include <mach_assert.h>
+#include <config_dtrace.h>
 #include <mach_kdp.h>
+#include <kdp/kdp.h>
 #include <kern/thread.h>
 #include <kern/kalloc.h>
+#include <kern/debug.h>
 #include <stdarg.h>
 #include <vm/vm_kern.h>
 #include <vm/pmap.h>
 #include <stdarg.h>
 #include <machine/machine_routines.h>
 #include <arm/misc_protos.h>
+#include <arm/debug.h>
+#include <arm/trap.h>
 #include <pexpert/pexpert.h>
 #include <pexpert/arm/boot.h>
 #include <pexpert/arm/protos.h>
 #include <vm/vm_fault.h>
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+#include <vm/vm_page.h>
+#endif
 #include <vm/vm_kern.h>         /* For kernel_map */
 #include <libkern/OSByteOrder.h>
 #include <libsa/string.h>
@@ -55,6 +63,10 @@
 #if defined(BOARD_CONFIG_QSD8250_LEO)
 #include "ios7lab_fault_witness.h"
 #endif
+/* Writable DTrace FBT hook, NULL until a provider installs it. The reference
+ * ARM32 kernel exports this as data (0x804e5934), not executable code. */
+perfCallback tempDTraceTrapHook = NULL;
+
 struct proc;
 extern char *proc_name_address(void *p);
 extern int proc_pid(struct proc *p);
@@ -150,7 +162,6 @@ void arm_cache_exception(uint32_t address)
     thread->machine.es.far = address;
     doexception(EXC_BAD_ACCESS, KERN_INVALID_ADDRESS, address);
 }
-
 
 /**
  * ifsr_to_human
@@ -305,9 +316,14 @@ void sleh_abort(void *context, int reason)
 #endif
     uint32_t dfsr = 0, dfar = 0, ifsr = 0, ifar = 0, cpsr, exception_type =
         0, exception_subcode = 0;
+    uint32_t exception_address = 0;
+#if !BOARD_CONFIG_QSD8250_LEO
+    vm_prot_t data_access;
+#endif
     abort_information_context_t *arm_ctx =
         (abort_information_context_t *) context;
     thread_t thread = current_thread();
+    /* IRQs may schedule another thread while this fault is being handled. */
     unsigned int *abort_count = thread ? &thread->machine.abort_depth : &bootstrap_abort_count;
 
     /*
@@ -317,6 +333,7 @@ void sleh_abort(void *context, int reason)
     kprintf("sleh_abort: pc %x lr %x far %x fsr %x psr %x\n", arm_ctx->pc, arm_ctx->lr, arm_ctx->far, arm_ctx->fsr, arm_ctx->cpsr);
 #endif
     if (reason == SLEH_ABORT_TYPE_DATA_ABORT) {
+        current_cpu_datap()->data_ex_cnt++;
         dfsr = arm_ctx->fsr;
         dfar = arm_ctx->far;
 #if BOARD_CONFIG_QSD8250_LEO
@@ -326,6 +343,7 @@ void sleh_abort(void *context, int reason)
         }
 #endif
     } else if (reason == SLEH_ABORT_TYPE_PREFETCH_ABORT) {
+        current_cpu_datap()->instr_ex_cnt++;
         ifsr = arm_ctx->fsr;
         ifar = arm_ctx->far;
 #if BOARD_CONFIG_QSD8250_LEO
@@ -343,10 +361,35 @@ void sleh_abort(void *context, int reason)
     }
     (*abort_count)++;
 
-    /*
-     * Panic if it's an alignment fault?
-     */
+    /* Alignment is an application exception in user mode. Decode the FSR
+     * status independently of WnR/domain bits before considering VM faults. */
+#if BOARD_CONFIG_QSD8250_LEO
     if ((ifsr == 1) || (dfsr == 1)) {
+#else
+    uint32_t fault_fsr = reason == SLEH_ABORT_TYPE_DATA_ABORT ? dfsr : ifsr;
+    /* Apple's ARM handler treats these external aborts as hardware errors,
+     * even if the interrupted instruction belonged to a user task. */
+    if ((fault_fsr & 0x40fU) == 8U ||
+        (fault_fsr & 0x40fU) == 0x408U ||
+        (fault_fsr & 0x40fU) == 0x409U) {
+        sleh_fatal_exception(arm_ctx, "sleh_abort: external abort");
+        return;
+    }
+    if ((fault_fsr & 0x40fU) == 1U) {
+#endif
+        current_cpu_datap()->unaligned_cnt++;
+#if !BOARD_CONFIG_QSD8250_LEO
+        if ((arm_ctx->cpsr & 0x1fU) == 0x10U && thread) {
+            uint32_t fault_address = reason == SLEH_ABORT_TYPE_DATA_ABORT ? dfar : ifar;
+            thread->machine.es.exception = reason;
+            thread->machine.es.fsr = fault_fsr;
+            thread->machine.es.far = fault_address;
+            (*abort_count)--;
+            ml_set_interrupts_enabled(TRUE);
+            doexception(EXC_BAD_ACCESS, EXC_ARM_DA_ALIGN, fault_address);
+            return;
+        }
+#endif
         sleh_fatal_exception(arm_ctx, "sleh_abort: alignment fault");
     }
 
@@ -363,10 +406,144 @@ void sleh_abort(void *context, int reason)
         sleh_fatal_exception(arm_ctx, "sleh_abort: Abort in interrupt handler");
     }
 
+#if !BOARD_CONFIG_QSD8250_LEO
+    {
+        uint32_t fsr = (reason == SLEH_ABORT_TYPE_DATA_ABORT) ? dfsr : ifsr;
+        uint32_t status = fsr & 0x40fU;
+        vm_map_offset_t va = (reason == SLEH_ABORT_TYPE_DATA_ABORT) ? dfar : ifar;
+        /* Only translation, access, permission and I-cache maintenance
+         * faults can be resolved by VM. Domain and other hardware faults
+         * must not be retried just because a mapping already exists. */
+        boolean_t vm_fault_status = status == 3U || status == 4U ||
+            status == 5U || status == 6U || status == 7U ||
+            status == 0xdU || status == 0xfU;
+        if (!vm_fault_status && !arm_debug_is_fault(fsr)) {
+            if ((arm_ctx->cpsr & 0x1fU) == 0x10U) {
+                thread->machine.es.exception = reason;
+                thread->machine.es.fsr = fsr;
+                thread->machine.es.far = va;
+                (*abort_count)--;
+                ml_set_interrupts_enabled(TRUE);
+                doexception(EXC_BAD_ACCESS,
+                            status == 9U || status == 0xbU ? KERN_INVALID_ADDRESS : KERN_FAILURE,
+                            va);
+                return;
+            }
+            sleh_fatal_exception(arm_ctx, "sleh_abort: non-VM kernel fault");
+            return;
+        }
+    }
+
+    /* Debug monitor events cannot be repaired by VM. Keep IRQs masked
+     * while KDP owns the saved frame, then restore the handler's state. */
+    if ((arm_ctx->cpsr & 0x1fU) != 0x10U &&
+        arm_debug_is_fault(fault_fsr)) {
+        boolean_t intr = ml_set_interrupts_enabled(FALSE);
+        (*abort_count)--;
+        if (current_debugger) {
+#if MACH_KDP
+            extern int kdp_snapshot;
+            uint32_t snapshot_pc = arm_ctx->pc, instruction = 0;
+            unsigned int width = (arm_ctx->cpsr & (1U << 5)) ? 2U : 4U;
+            boolean_t snapshot_breakpoint = kdp_snapshot > 0 &&
+                reason == SLEH_ABORT_TYPE_PREFETCH_ABORT &&
+                !panic_active() && panic_caller == 0;
+            if (snapshot_breakpoint) {
+                /* A prefetch debug event has already fetched resident kernel
+                 * text. ml_nofault_copy rejects reserved bootstrap text pages
+                 * via pmap_valid_page, so read this instruction in place. */
+                instruction = width == 2U ? *(volatile uint16_t *)snapshot_pc :
+                                           *(volatile uint32_t *)snapshot_pc;
+                snapshot_breakpoint = instruction ==
+                    (width == 2U ? 0xbe00U : 0xe1200070U);
+            }
+#endif
+            kdp_raise_exception(EXC_BREAKPOINT, 0, 0, arm_ctx);
+#if MACH_KDP
+            /* ARM resumes a debug abort at BKPT itself. An internal
+             * stackshot has consumed that trap; skip it once, leaving real
+             * debugger events and debugger-written PCs under KDP control. */
+            if (snapshot_breakpoint && arm_ctx->pc == snapshot_pc)
+                arm_ctx->pc += width;
+#endif
+            ml_set_interrupts_enabled(intr);
+            return;
+        }
+        sleh_fatal_exception(arm_ctx, "sleh_abort: unhandled kernel debug abort");
+        return;
+    }
+
+    /* Kernel text must already be resident. Do not let a prefetch abort
+     * succeed through either the ref/mod fast path or demand paging.
+     * Debug monitor events have a separate exception policy. */
+    if ((arm_ctx->cpsr & 0x1fU) != 0x10U &&
+        reason == SLEH_ABORT_TYPE_PREFETCH_ABORT &&
+        !arm_debug_is_fault(ifsr)) {
+        sleh_fatal_exception(arm_ctx, "sleh_abort: prefetch abort in kernel mode");
+        return;
+    }
+
+    /* Exception entry masks IRQs. Inherit the interrupted context's IRQ
+     * state before pmap/VM work, which can block while resolving a fault. */
+    if (!(arm_ctx->cpsr & 0x80U))
+        ml_set_interrupts_enabled(TRUE);
+
+    data_access = (dfsr & 0x800U) ?
+        (VM_PROT_READ | VM_PROT_WRITE) : VM_PROT_READ;
+    if (reason == SLEH_ABORT_TYPE_DATA_ABORT &&
+        !(arm_ctx->cpsr & (1U << 5)) &&
+        !arm_debug_is_fault(dfsr)) {
+        uint32_t instruction;
+        int error;
+        /* Both user and kernel ARM instructions need WnR correction.
+         * Permit the instruction copy's own nested recovery path. */
+        (*abort_count)--;
+        if ((arm_ctx->cpsr & 0x1fU) == 0x10U)
+            error = copyin((const void *)(uintptr_t)arm_ctx->pc,
+                           &instruction, sizeof(instruction));
+        else
+            error = copyin_kern((const void *)(uintptr_t)arm_ctx->pc,
+                                &instruction, sizeof(instruction));
+        (*abort_count)++;
+        if (error) {
+            (*abort_count)--;
+            return;
+        }
+        if (!(dfsr & 0x800U)) {
+            /* SWP/SWPB can report a read fault for their write access. */
+            if ((instruction & 0x0fb00ff0U) == 0x01000090U)
+                data_access = VM_PROT_WRITE;
+        } else if ((instruction & 0x0ff00f00U) == 0x0c400f00U ||
+                   (instruction & 0x0f100f10U) == 0x0e000f10U) {
+            /* CP15 cache maintenance reports WnR even for read access. */
+            data_access = VM_PROT_READ;
+        }
+    }
+#endif
+
     /*
      * See if the abort was in Kernel or User mode.
      */
     cpsr = arm_ctx->cpsr & 0x1F;
+#if !BOARD_CONFIG_QSD8250_LEO
+    {
+        uint32_t fsr = (reason == SLEH_ABORT_TYPE_DATA_ABORT) ? dfsr : ifsr;
+        uint32_t status = fsr & 0x40fU;
+        vm_map_offset_t va = (reason == SLEH_ABORT_TYPE_DATA_ABORT) ? dfar : ifar;
+        vm_prot_t access = (reason == SLEH_ABORT_TYPE_PREFETCH_ABORT) ?
+            (VM_PROT_READ | VM_PROT_EXECUTE) :
+            data_access;
+        vm_map_t map = (cpsr == 0x10 || va < VM_MIN_KERNEL_ADDRESS) ?
+            thread->map : kernel_map;
+        if (status == 0xf && map &&
+            arm_fast_fault(map->pmap, va, access, cpsr == 0x10) == KERN_SUCCESS) {
+            (*abort_count)--;
+            if (cpsr == 0x10)
+                ml_set_interrupts_enabled(TRUE);
+            return;
+        }
+    }
+#endif
 
     /*
      * Kernel mode. (ARM Supervisor)
@@ -400,8 +577,11 @@ void sleh_abort(void *context, int reason)
                 if (code != KERN_SUCCESS) {
 
                     if (current_debugger) {
-                        if (kdp_raise_exception(EXC_BREAKPOINT, 0, 0, arm_ctx))
-                            return;
+                        printf("Kernel prefetch fault: pc=%08x lr=%08x cpsr=%08x ifsr=%08x ifar=%08x vm=%x r0=%08x r1=%08x r7=%08x\n",
+                               arm_ctx->pc, arm_ctx->lr, arm_ctx->cpsr,
+                               ifsr, ifar, code, arm_ctx->r[0], arm_ctx->r[1], arm_ctx->r[7]);
+                        kdp_raise_exception(EXC_BREAKPOINT, 0, 0, arm_ctx);
+                        return;
                     }
 
                     /*
@@ -425,6 +605,30 @@ void sleh_abort(void *context, int reason)
                 return;
             }
         case SLEH_ABORT_TYPE_DATA_ABORT:{
+#if !BOARD_CONFIG_QSD8250_LEO
+                /* Match Apple's recovery protocol: select the map by the
+                 * fault address and hide the outer recovery point while VM
+                 * resolves the fault. A failed kernel-map copy can recover too. */
+                vm_map_t map = dfar >= VM_MIN_KERNEL_ADDRESS ? kernel_map : thread->map;
+                vm_offset_t recover = thread->recover;
+                kern_return_t code;
+                thread->recover = 0;
+                (*abort_count)--;
+                code = map ? vm_fault(map, vm_map_trunc_page(dfar),
+                                      data_access,
+                                      FALSE, THREAD_UNINT, NULL, vm_map_trunc_page(0))
+                           : KERN_INVALID_ADDRESS;
+                thread->recover = recover;
+                if (code == KERN_SUCCESS)
+                    return;
+                if (recover) {
+                    arm_ctx->pc = recover & ~1U;
+                    arm_ctx->cpsr = (arm_ctx->cpsr & ~(1U << 5)) | ((recover & 1U) << 5);
+                    return;
+                }
+                sleh_fatal_exception(arm_ctx, "sleh_abort: unrecoverable kernel data abort");
+                return;
+#else
                 vm_map_t map;
                 kern_return_t code;
 
@@ -493,6 +697,7 @@ void sleh_abort(void *context, int reason)
                     }
                 }
                 return;
+#endif
             }
         default:
             panic("sleh_abort: unknown kernel mode abort, type %d\n", reason);
@@ -501,6 +706,21 @@ void sleh_abort(void *context, int reason)
          * User mode (ARM User)
          */
     } else if (cpsr == 0x10) {
+        /* Debug aborts are monitor events, not translation faults. Preserve
+         * the hardware FAR in the Mach exception instead of trying vm_fault. */
+        if (arm_debug_is_fault(arm_ctx->fsr)) {
+            /* The entry frame's FSR/FAR words overlap the exception save
+             * area in this ABI. Use the snapshots taken before publishing. */
+            uint32_t debug_fsr = reason == SLEH_ABORT_TYPE_DATA_ABORT ? dfsr : ifsr;
+            uint32_t debug_far = reason == SLEH_ABORT_TYPE_DATA_ABORT ? dfar : ifar;
+            thread->machine.es.fsr = debug_fsr;
+            thread->machine.es.far = debug_far;
+            thread->machine.es.exception = reason;
+            (*abort_count)--;
+            ml_set_interrupts_enabled(TRUE);
+            doexception(EXC_BREAKPOINT, EXC_ARM_DA_DEBUG, debug_far);
+            return;
+        }
         switch (reason) {
             /*
              * User prefetch abort
@@ -510,6 +730,11 @@ void sleh_abort(void *context, int reason)
                  * Attempt to fault it. Same as data except address comes from IFAR.
                  */
                 vm_map_t map;
+#if BOARD_CONFIG_QSD8250_LEO
+                vm_map_offset_t fault_address = arm_ctx->pc;
+#else
+                vm_map_offset_t fault_address = ifar;
+#endif
                 kern_return_t code;
 
                 /*
@@ -522,7 +747,7 @@ void sleh_abort(void *context, int reason)
                 assert(get_preemption_level() == 0);
                 (*abort_count)--;
                 code =
-                    vm_fault(map, vm_map_trunc_page(arm_ctx->pc),
+                    vm_fault(map, vm_map_trunc_page(fault_address),
                              (VM_PROT_EXECUTE | VM_PROT_READ), FALSE,
                              THREAD_UNINT, NULL, vm_map_trunc_page(0));
 
@@ -533,14 +758,21 @@ void sleh_abort(void *context, int reason)
                  * Prefaulting the instruction before allows the prefetch mechanism
                  * to not abort.
                  */
+#if BOARD_CONFIG_QSD8250_LEO
                 if((arm_ctx->pc & 0xfff) >= 0xff0)
                     vm_fault(map, vm_map_trunc_page(arm_ctx->pc) + PAGE_SIZE,
                              (VM_PROT_EXECUTE | VM_PROT_READ), FALSE,
                              THREAD_UNINT, NULL, vm_map_trunc_page(0));
 
+#endif
+
                 if ((code != KERN_SUCCESS) && (code != KERN_ABORTED)) {
                     exception_type = EXC_BAD_ACCESS;
                     exception_subcode = 0;
+#if !BOARD_CONFIG_QSD8250_LEO
+                    exception_subcode = code;
+                    exception_address = ifar;
+#endif
 #if defined(BOARD_CONFIG_QSD8250_LEO)
                     ios7lab_exception_code = code;
 #endif
@@ -553,6 +785,21 @@ void sleh_abort(void *context, int reason)
                          proc_name_address(thread->task->bsd_info),
                          proc_pid(thread->task->bsd_info), arm_ctx->pc, map,
                          map->pmap, ifsr_to_human(ifsr));
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+                    {
+                        uint32_t words[12] = { 0 };
+                        uint32_t address = (arm_ctx->lr & ~3U) - 16U;
+                        int error = copyin((const void *)address, words, 32);
+                        printf("[nexus7-prefetch] lr_code=%08x error=%d\n",address,error);
+                        for (unsigned i=0;i<8;i++) printf(" %08x",words[i]);
+                        printf("\n");
+                        address = arm_ctx->r[7] - 16U;
+                        error = copyin((const void *)address, words, sizeof(words));
+                        printf("[nexus7-prefetch] frame=%08x error=%d\n",address,error);
+                        for (unsigned i=0;i<12;i++) printf(" %08x",words[i]);
+                        printf("\n");
+                    }
+#endif
 #if BOARD_CONFIG_QSD8250_LEO
                     {
                         const abort_information_context_t *diag =
@@ -611,9 +858,45 @@ void sleh_abort(void *context, int reason)
                 (*abort_count)--;
                 code =
                     vm_fault(map, vm_map_trunc_page(dfar),
+#if BOARD_CONFIG_QSD8250_LEO
                              (dfsr & 0x800) ? (VM_PROT_READ | VM_PROT_WRITE)
-                             : (VM_PROT_READ), FALSE, THREAD_UNINT, NULL,
+                             : (VM_PROT_READ),
+#else
+                             data_access,
+#endif
+                             FALSE, THREAD_UNINT, NULL,
                              vm_map_trunc_page(0));
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+                /* Diagnose a repeatedly retried user instruction without
+                 * logging ordinary demand paging or changing fault policy. */
+                {
+                    static uint32_t last_pc, last_far, repeats, reports;
+                    if (last_pc == arm_ctx->pc && last_far == dfar)
+                        ++repeats;
+                    else {
+                        last_pc = arm_ctx->pc;
+                        last_far = dfar;
+                        repeats = 0;
+                    }
+                    if (reports < 16 && repeats >= 1024 &&
+                        !(repeats & (repeats - 1))) {
+                        int trace = 0;
+                        if (PE_parse_boot_argn("nexus7_trace_user", &trace, sizeof(trace)) && trace) {
+                            pt_entry_t *pte = (pt_entry_t *)pmap_pte(map->pmap, dfar);
+                            uint32_t ttbr0, ttbr1, contextid, dacr;
+                            __asm__ volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(ttbr0));
+                            __asm__ volatile("mrc p15, 0, %0, c2, c0, 1" : "=r"(ttbr1));
+                            __asm__ volatile("mrc p15, 0, %0, c13, c0, 1" : "=r"(contextid));
+                            __asm__ volatile("mrc p15, 0, %0, c3, c0, 0" : "=r"(dacr));
+                            ++reports;
+                            printf("[nexus7-fault] pc=%08x far=%08x fsr=%08x r1=%08x access=%x result=%x repeats=%u pmap=%p pte=%08x l1=%08x ttbr0=%08x ttbr1=%08x context=%08x dacr=%08x\n",
+                                   arm_ctx->pc, dfar, dfsr, arm_ctx->r[1], data_access,
+                                   code, repeats, map->pmap, pte ? *pte : 0,
+                                   map->pmap->pm_l1_phys, ttbr0, ttbr1, contextid, dacr);
+                        }
+                    }
+                }
+#endif
                 if ((code != KERN_SUCCESS) && (code != KERN_ABORTED)) {
 #if BOARD_CONFIG_QSD8250_LEO
                     leo_installd_fault_result=code;
@@ -647,6 +930,10 @@ void sleh_abort(void *context, int reason)
 #endif
                     exception_type = EXC_BAD_ACCESS;
                     exception_subcode = 0;
+#if !BOARD_CONFIG_QSD8250_LEO
+                    exception_subcode = code;
+                    exception_address = dfar;
+#endif
 
                     /*
                      * Only for debug.
@@ -656,6 +943,37 @@ void sleh_abort(void *context, int reason)
                          proc_name_address(thread->task->bsd_info),
                          proc_pid(thread->task->bsd_info), dfar, map, map->pmap,
                          ifsr_to_human(dfsr));
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+                    {
+                        uint32_t words[5] = { 0 };
+                        int error = copyin((const void *)(arm_ctx->pc - 8U), words, sizeof(words));
+                        printf("[nexus7-abort] copyin=%d words=%08x %08x %08x %08x %08x\n",
+                               error, words[0], words[1], words[2], words[3], words[4]);
+                        {
+                            static unsigned setup_crash_reports;
+                            int trace = 0;
+                            if (setup_crash_reports < 4 &&
+                                PE_parse_boot_argn("nexus7_setup_trace", &trace, sizeof(trace)) && trace &&
+                                arm_ctx->sp < 0x3fff0000U) {
+                                uint32_t frame = arm_ctx->r[7], ceiling = arm_ctx->sp + 65536U;
+                                uint32_t stack[32]; unsigned depth;
+                                ++setup_crash_reports;
+                                for (depth = 0; depth < 12; ++depth) {
+                                    uint32_t link[2];
+                                    if ((frame & 3U) || frame < arm_ctx->sp || frame > ceiling - sizeof(link)) break;
+                                    if (copyin((const void *)(uintptr_t)frame, link, sizeof(link))) break;
+                                    printf("[nexus7-setup-frame] depth=%u frame=%08x return=%08x\n", depth, frame, link[1]);
+                                    if (link[0] <= frame) break;
+                                    frame = link[0];
+                                }
+                                if (!copyin((const void *)(uintptr_t)arm_ctx->sp, stack, sizeof(stack)))
+                                    for (depth = 0; depth < 32; depth += 4)
+                                        printf("[nexus7-setup-stack] word=%u %08x %08x %08x %08x\n", depth,
+                                               stack[depth], stack[depth+1], stack[depth+2], stack[depth+3]);
+                            }
+                        }
+                    }
+#endif
 #if BOARD_CONFIG_QSD8250_LEO
                     {
                         const abort_information_context_t *diag =
@@ -748,7 +1066,14 @@ void sleh_abort(void *context, int reason)
             doexception(exception_type, ios7lab_exception_code, leo037_prefetch_bad_address);
         } else
 #endif
+#if !BOARD_CONFIG_QSD8250_LEO
+        thread->machine.es.exception = reason;
+        thread->machine.es.fsr = reason == SLEH_ABORT_TYPE_DATA_ABORT ? dfsr : ifsr;
+        thread->machine.es.far = reason == SLEH_ABORT_TYPE_DATA_ABORT ? dfar : ifar;
+        doexception(exception_type, exception_subcode, exception_address);
+#else
         doexception(exception_type, exception_subcode, 0);
+#endif
     }
 
     /*
@@ -777,6 +1102,47 @@ boolean_t irq_handler(void *context)
     assert(datap);
 #if defined(BOARD_CONFIG_QSD8250_LEO)
     ios7lab_irq_observe(context);
+#endif
+    datap->irq_ex_cnt++;
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    if (datap->irq_ex_cnt % 1000 == 0 && datap->irq_ex_cnt <= 60000) {
+        int trace = 0;
+        if (PE_parse_boot_argn("nexus7_trace_user", &trace, sizeof(trace)) && trace == 1) {
+            arm_saved_state_t *saved = context;
+            thread_t running = current_thread();
+            printf("[nexus7-sample] pc=%08x lr=%08x cpsr=%08x thread=%p user_pc=%08x\n",
+                   saved->pc, saved->lr, saved->cpsr, running,
+                   running ? running->machine.user_regs.pc : 0);
+            printf("[nexus7-sample] pages free=%u active=%u inactive=%u wired=%u\n",
+                   vm_page_free_count, vm_page_active_count, vm_page_inactive_count, vm_page_wire_count);
+            /* Opaque BSD API: including proc.h here conflicts with libsa's
+             * private types in this ARM translation unit. */
+            extern struct proc *initproc;
+            extern task_t proc_task(struct proc *);
+            task_t init_task = initproc ? proc_task(initproc) : TASK_NULL;
+            if (init_task && !queue_empty(&init_task->threads)) {
+                /* Mach queues store the thread pointer, not the address of
+                 * its task_threads link. */
+                thread_t init = (thread_t)queue_first(&init_task->threads);
+                if (init->task == init_task) {
+                    printf("[nexus7-sample] init state=%x wait=%llx continuation=%p user_pc=%08x saved_lr=%08x\n",
+                           init->state, init->wait_event, init->continuation,
+                           init->machine.user_regs.pc, init->machine.iss ? init->machine.iss->lr : 0);
+                    uint32_t frame = init->machine.iss ? init->machine.iss->r[7] : 0;
+                    unsigned int depth;
+                    for (depth = 0; depth < 5; ++depth) {
+                        if ((frame & 3U) || frame < init->kernel_stack ||
+                            frame > init->kernel_stack + KERNEL_STACK_SIZE - 8)
+                            break;
+                        uint32_t *link = (uint32_t *)frame;
+                        printf("[nexus7-sample] init frame=%u lr=%08x\n", depth, link[1]);
+                        if (link[0] <= frame) break;
+                        frame = link[0];
+                    }
+                }
+            }
+        }
+    }
 #endif
     datap->cpu_interrupt_level++;
 
@@ -808,13 +1174,129 @@ void irq_iokit_dispatch(uint32_t irq)
     }
 }
 
+#if !defined(BOARD_CONFIG_QSD8250_LEO)
+/* Instruction classes used by Apple's ARM32 sleh_undef (XNU 2107/2423).
+ * Thumb-2 is first halfword : second halfword. A matching class gets one
+ * lazy-enable retry; a fault with VFP already enabled is an exception. */
+static boolean_t arm_undef_is_vfp(uint32_t instruction, boolean_t thumb)
+{
+    if (thumb) {
+        return (instruction & 0xef000000U) == 0xef000000U ||
+               (instruction & 0xef000e10U) == 0xee000a00U ||
+               (instruction & 0xee000e00U) == 0xec000a00U ||
+               (instruction & 0xff100000U) == 0xf9000000U ||
+               (instruction & 0xef000e10U) == 0xee000a10U ||
+               (instruction & 0xefe00e00U) == 0xec400a00U;
+    }
+    return (instruction & 0xfe000000U) == 0xf2000000U ||
+           (instruction & 0x0f000e10U) == 0x0e000a00U ||
+           (instruction & 0x0e000e00U) == 0x0c000a00U ||
+           (instruction & 0xff100000U) == 0xf4000000U ||
+           (instruction & 0x0f000e10U) == 0x0e000a10U ||
+           (instruction & 0x0fe00e00U) == 0x0c400a00U;
+}
+
+static boolean_t arm_undef_lazy_vfp(thread_t thread, arm_saved_state_t *state,
+                                   uint32_t *instruction)
+{
+    boolean_t thumb = (state->cpsr & (1U << 5)) != 0;
+    uint32_t pc = state->pc;
+    *instruction = 0;
+    if (pc & (thumb ? 1U : 3U))
+        return FALSE;
+    if (thumb) {
+        uint16_t first, second;
+        if (copyin((const void *)pc, &first, sizeof(first)) != 0)
+            return FALSE;
+        *instruction = first;
+        /* No 16-bit Thumb instruction uses VFP/NEON. Do not read beyond
+         * a 16-bit instruction at the end of an executable page. */
+        if ((first & 0xf800U) < 0xe800U || pc > UINT32_MAX - 2U)
+            return FALSE;
+        if (copyin((const void *)(pc + 2U), &second, sizeof(second)) != 0)
+            return FALSE;
+        *instruction = ((uint32_t)first << 16) | second;
+    } else if (copyin((const void *)pc, instruction, sizeof(*instruction)) != 0) {
+        return FALSE;
+    }
+    if (!arm_undef_is_vfp(*instruction, thumb))
+        return FALSE;
+
+    spl_t s = splsched();
+    boolean_t handled = FALSE;
+    if (!thread->machine.vfp_enable) {
+        thread->machine.vfp_dirty = 0;
+        vfp_enable_exception(TRUE);
+        vfp_context_load(thread->machine.uvfp);
+        thread->machine.vfp_enable = TRUE;
+        current_cpu_datap()->vfp_cnt++;
+        handled = TRUE;
+    }
+    splx(s);
+    return handled;
+}
+#endif
+
 /**
  * sleh_undef
  *
  * Handle undefined instructions and VFP usage.
  */
+/* ARMv7 integer divide is optional.  CPUs without IDIV trap here; CPUs that
+ * implement it complete the instruction in hardware and never call this. */
+static boolean_t arm_undef_divide(arm_saved_state_t *state, uint32_t instruction)
+{
+    boolean_t thumb = (state->cpsr & (1U << 5)) != 0;
+    boolean_t signed_divide;
+    unsigned int rd, rn, rm;
+    if (thumb) {
+        uint32_t opcode = instruction & 0xfff0f0f0U;
+        if (opcode != 0xfbb0f0f0U && opcode != 0xfb90f0f0U)
+            return FALSE;
+        signed_divide = opcode == 0xfb90f0f0U;
+        rd = (instruction >> 8) & 15U;
+        rn = (instruction >> 16) & 15U;
+        rm = instruction & 15U;
+        if (rd == 13 || rn == 13 || rm == 13)
+            return FALSE;
+    } else {
+        uint32_t opcode = instruction & 0x0ff0f0f0U;
+        if ((instruction >> 28) == 15U ||
+            (opcode != 0x0730f010U && opcode != 0x0710f010U))
+            return FALSE;
+        signed_divide = opcode == 0x0710f010U;
+        rd = (instruction >> 16) & 15U;
+        rn = instruction & 15U;
+        rm = (instruction >> 8) & 15U;
+    }
+    if (rd == 15 || rn == 15 || rm == 15)
+        return FALSE;
+    uint32_t a = rn < 13 ? state->r[rn] : rn == 13 ? state->sp : state->lr;
+    uint32_t b = rm < 13 ? state->r[rm] : rm == 13 ? state->sp : state->lr;
+    boolean_t negative = signed_divide && ((a ^ b) >> 31);
+    if (signed_divide) {
+        if (a >> 31) a = 0U - a;
+        if (b >> 31) b = 0U - b;
+    }
+    uint32_t result = b ? a / b : 0;
+    if (negative) result = 0U - result;
+    if (rd < 13) state->r[rd] = result;
+    else if (rd == 13) state->sp = result;
+    else state->lr = result;
+    state->pc += 4;
+    if (thumb) {
+        /* Exception return normally retries the trapped instruction. Since
+         * it is consumed here, also advance a surrounding Thumb IT block. */
+        uint32_t it = ((state->cpsr >> 8) & 0xfcU) | ((state->cpsr >> 25) & 3U);
+        it = (it & 7U) ? ((it & 0xe0U) | ((it << 1) & 0x1fU)) : 0;
+        state->cpsr = (state->cpsr & ~0x0600fc00U) |
+                      ((it & 0xfcU) << 8) | ((it & 3U) << 25);
+    }
+    return TRUE;
+}
 void sleh_undef(arm_saved_state_t * state)
 {
+    current_cpu_datap()->undef_ex_cnt++;
 /* IOS7LEO_DYLD_BEGIN */
 #if defined(BOARD_CONFIG_QSD8250_LEO)
     boolean_t leo_dyld_match=FALSE,leo_dyld_skip_dump=FALSE;
@@ -823,6 +1305,7 @@ void sleh_undef(arm_saved_state_t * state)
 /* IOS7LEO_DYLD_END */
 
     uint32_t cpsr, exception_type = 0, exception_subcode = 0;
+    uint32_t exception_instruction = 0;
     arm_saved_state_t *arm_ctx = (arm_saved_state_t *) state;
     thread_t thread = current_thread();
 
@@ -834,6 +1317,15 @@ void sleh_undef(arm_saved_state_t * state)
      * See if the abort was in Kernel or User mode. 
      */
     cpsr = arm_ctx->cpsr & 0x1F;
+#if CONFIG_DTRACE
+    /* Providers register this hook only while invalid-op probes are active. */
+    if (cpsr != 0x10) {
+        perfCallback callback = tempDTraceTrapHook;
+        if (callback && callback(EXC_BAD_INSTRUCTION, arm_ctx, NULL, 0) == KERN_SUCCESS)
+            return;
+    }
+#endif
+
 
     /*
      * Kernel mode. (ARM Supervisor) 
@@ -856,12 +1348,16 @@ void sleh_undef(arm_saved_state_t * state)
                       arm_ctx->pc, arm_ctx->cpsr);
     } else if (cpsr == 0x10) {
         vm_map_t map;
-        uint32_t instruction, thumb_offset;
+        uint32_t instruction;
+#if defined(BOARD_CONFIG_QSD8250_LEO)
+        uint32_t thumb_offset;
+#endif
         /*
          * Get the current thread map. 
          */
         map = thread->map;
 
+#if defined(BOARD_CONFIG_QSD8250_LEO)
         /*
          * Get the current instruction. Do not let the pmaps change.
          */
@@ -898,6 +1394,7 @@ void sleh_undef(arm_saved_state_t * state)
                 /*
                  * Enable VFP.
                  */
+                current_cpu_datap()->vfp_cnt++;
                 vfp_enable_exception(TRUE);
                 vfp_context_load(&thread->machine.vfp_regs);
                 /*
@@ -907,6 +1404,13 @@ void sleh_undef(arm_saved_state_t * state)
             }
             return;
         }
+#else
+        if (arm_undef_lazy_vfp(thread, arm_ctx, &instruction))
+            return;
+        if (arm_undef_divide(arm_ctx, instruction))
+            return;
+        exception_instruction = instruction;
+#endif
 
 
 /* IOS7LEO_DYLD_BEGIN */
@@ -920,6 +1424,40 @@ void sleh_undef(arm_saved_state_t * state)
             (ANSI_COLOR_RED "%s[%d]: " ANSI_COLOR_GREEN "usermode undefined instruction, EXC_BAD_INSTRUCTION at 0x%08x in map %p (pmap %p)" ANSI_COLOR_RESET "\n",
              proc_name_address(thread->task->bsd_info),
              proc_pid(thread->task->bsd_info), arm_ctx->pc, map, map->pmap);
+#if defined(BOARD_CONFIG_TEGRA30_NEXUS7)
+        {
+            uint32_t words[5] = { 0 };
+            int error = copyin((const void *)(arm_ctx->pc - 8U), words, sizeof(words));
+            printf("[nexus7-undef] instruction=%08x copyin=%d words=%08x %08x %08x %08x %08x\n",
+                   instruction, error, words[0], words[1], words[2], words[3], words[4]);
+            {
+                static unsigned setup_undef_reports;
+                int trace = 0;
+                if (setup_undef_reports < 4 &&
+                    PE_parse_boot_argn("nexus7_setup_trace", &trace, sizeof(trace)) && trace &&
+                    arm_ctx->sp < 0x3fff0000U) {
+                    uint32_t frame = arm_ctx->r[7], ceiling = arm_ctx->sp + 65536U;
+                    unsigned depth;
+                    ++setup_undef_reports;
+                    for (depth = 0; depth < 12; ++depth) {
+                        uint32_t link[2];
+                        if ((frame & 3U) || frame < arm_ctx->sp || frame > ceiling - sizeof(link)) break;
+                        if (copyin((const void *)(uintptr_t)frame, link, sizeof(link))) break;
+                        printf("[nexus7-setup-undef-frame] depth=%u frame=%08x return=%08x\n", depth, frame, link[1]);
+                        if (link[0] <= frame) break;
+                        frame = link[0];
+                    }
+                }
+            }
+            if (instruction == 0xe7ffdefeU || instruction == 0xdefeU) {
+                char message[256] = { 0 };
+                size_t copied = 0;
+                int message_error = copyinstr((const void *)arm_ctx->r[0], message,
+                                              sizeof(message) - 1, &copied);
+                printf("[nexus7-dyld] halt message error=%d: %s\n", message_error, message);
+            }
+        }
+#endif
         printf("Thread has ARM register state:\n"
                "    r0: 0x%08x  r1: 0x%08x  r2: 0x%08x  r3: 0x%08x\n"
                "    r4: 0x%08x  r5: 0x%08x  r6: 0x%08x  r7: 0x%08x\n"
@@ -944,6 +1482,19 @@ void sleh_undef(arm_saved_state_t * state)
          */
         exception_type = EXC_BAD_INSTRUCTION;
         exception_subcode = 0;
+#if !defined(BOARD_CONFIG_QSD8250_LEO)
+        /* XNU 2107 sleh_undef reports the fetched opcode as the subcode.
+         * Apple's compiler breakpoint encodings are distinct from ordinary
+         * undefined instructions in both ARM and 16-bit Thumb state. */
+        exception_subcode = EXC_ARM_UNDEFINED;
+        if ((arm_ctx->cpsr & (1U << 5)) ?
+            (instruction == 0xdefeU || instruction == 0xdeffU) :
+            (instruction == 0xe7ffdefeU || instruction == 0xe7ffdeffU)) {
+            exception_type = EXC_BREAKPOINT;
+            exception_subcode = EXC_ARM_BREAKPOINT;
+            exception_instruction = 0;
+        }
+#endif
     } else if (cpsr == 0x17) {
         panic("sleh_undef: undefined instruction in system mode");
     }
@@ -959,7 +1510,7 @@ void sleh_undef(arm_saved_state_t * state)
 #endif
 /* IOS7LEO_DYLD_END */
 
-        doexception(exception_type, exception_subcode, 0);
+        doexception(exception_type, exception_subcode, exception_instruction);
     }
 
     /*

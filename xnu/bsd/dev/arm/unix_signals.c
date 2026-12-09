@@ -89,6 +89,8 @@ void sendsig(struct proc *p, user_addr_t ua_catcher, int sig, int mask, __unused
     user_addr_t ua_uctxp;
     user_addr_t ua_mctxp;
     user_siginfo_t  sinfo32;
+    user32_siginfo_t user_sinfo32;
+    user32_addr_t user_uctxp;
 
     struct uthread *ut;
     struct mcontext mctx32;
@@ -164,7 +166,7 @@ void sendsig(struct proc *p, user_addr_t ua_catcher, int sig, int mask, __unused
     ua_sp -= sizeof(struct user_ucontext32);
     ua_uctxp = ua_sp;
 
-    ua_sp -= sizeof(siginfo_t);
+    ua_sp -= sizeof(user32_siginfo_t);
     ua_sip = ua_sp;
 
     /*
@@ -175,6 +177,7 @@ void sendsig(struct proc *p, user_addr_t ua_catcher, int sig, int mask, __unused
     /*
      * Build the signal context to be used by sigreturn.
      */
+    bzero(&uctx32, sizeof(uctx32));
     uctx32.uc_onstack = oonstack;
     uctx32.uc_sigmask = mask;
     uctx32.uc_stack.ss_sp = ua_sp;
@@ -200,15 +203,17 @@ void sendsig(struct proc *p, user_addr_t ua_catcher, int sig, int mask, __unused
 
     switch (sig) {
         case SIGILL:
-            sinfo32.si_code = ILL_NOOP;
+            sinfo32.si_code = ILL_ILLTRP;
             break;
         case SIGFPE:
             sinfo32.si_code = FPE_NOOP;
             break;
         case SIGBUS:
+            sinfo32.si_addr = mctx32.es.far;
             sinfo32.si_code = BUS_ADRALN;
             break;
         case SIGSEGV:
+            sinfo32.si_addr = mctx32.es.far;
             sinfo32.si_code = SEGV_ACCERR;
             break;
         default:
@@ -261,13 +266,17 @@ void sendsig(struct proc *p, user_addr_t ua_catcher, int sig, int mask, __unused
     /*
      * Copy out context info.
      */
+    /* Kernel user_addr_t fields are wider than the ARM32 signal ABI. */
+    bzero(&user_sinfo32, sizeof(user_sinfo32));
+    siginfo_user_to_user32(&sinfo32, &user_sinfo32);
+    user_uctxp = (user32_addr_t)ua_uctxp;
     if (copyout((caddr_t)&uctx32, ua_uctxp, sizeof(struct user_ucontext32)) != KERN_SUCCESS)
         goto bad;
-    if (copyout((caddr_t)&sinfo32, ua_sip, sizeof(user_siginfo_t)) != KERN_SUCCESS)
+    if (copyout((caddr_t)&user_sinfo32, ua_sip, sizeof(user_sinfo32)) != KERN_SUCCESS)
         goto bad;
     if (copyout((caddr_t)&mctx32, ua_mctxp, sizeof(struct mcontext)) != KERN_SUCCESS)
         goto bad;
-    if (copyout((caddr_t)&ua_uctxp, ua_sp, sizeof(user_addr_t)) != KERN_SUCCESS)
+    if (copyout((caddr_t)&user_uctxp, ua_sp, sizeof(user_uctxp)) != KERN_SUCCESS)
         goto bad;
 
     /*

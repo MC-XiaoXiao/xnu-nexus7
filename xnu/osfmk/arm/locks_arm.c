@@ -154,6 +154,8 @@ void lck_mtx_init(lck_mtx_t * lck, lck_grp_t * grp, lck_attr_t * attr)
 
     lck->lck_mtx_data = 0;
     lck->lck_mtx_waiters = 0;
+    /* Recycled mutexes must start a new priority-inheritance lifetime. */
+    lck->lck_mtx_pri = 0;
     lck->lck_mtx_state = 0;
 
     lck_grp_reference(grp);
@@ -191,6 +193,7 @@ void lck_mtx_init_ext(lck_mtx_t * lck, lck_mtx_ext_t * lck_ext, lck_grp_t * grp,
 
     lck->lck_mtx_data = 0;
     lck->lck_mtx_waiters = 0;
+    lck->lck_mtx_pri = 0;
     lck->lck_mtx_state = 0;
 
     lck_grp_reference(grp);
@@ -514,6 +517,10 @@ void lck_rw_lock_exclusive_gen(lck_rw_t * lck)
 
 void lck_mtx_lock_mark_destroyed(lck_mtx_t * mutex)
 {
+    /* iOS 6 marks the mutex before releasing its extension/group. The
+     * caller owns its lifetime; this is not a concurrent lock operation.
+     * Retain the indirect pointer for lck_mtx_destroy's subsequent free. */
+    mutex->lck_mtx_tag = LCK_MTX_TAG_DESTROYED;
     return;
 }
 

@@ -132,6 +132,8 @@
 #include <kern/cpu_number.h>
 #include <kern/thread.h>
 #include <arm/pmap.h>
+#include <arm/user_abi.h>
+#include <arm/boot_memory.h>
 #include <arm/PlatformConfigs.h>
 #include <arm/mp.h>
 #include <arm/misc_protos.h>
@@ -203,6 +205,20 @@ uint32_t virt_begin, virt_end;  /* Virtual Address Space. */
 uint32_t avail_start, vm_first_phys;
 vm_page_t commpage;
 
+/* A PV-side removal may race the pmap lock; preserve the peak atomically. */
+static void pmap_resident_count_inc(pmap_t map)
+{
+    int32_t count = OSAddAtomic(1, &map->pm_stats.resident_count) + 1;
+    int32_t peak;
+
+    do {
+        peak = map->pm_stats.resident_max;
+        if (peak >= count)
+            break;
+    } while (!OSCompareAndSwap(peak, count,
+        (volatile uint32_t *)&map->pm_stats.resident_max));
+}
+
 #if BOARD_CONFIG_ARMPBA8 || BOARD_CONFIG_QSD8250_LEO
 /* PC lab compatibility alias for original iOS 7 ARMv7 userspace. */
 #define IOS7LAB_COMMPAGE_ALIAS 0xFFFF4000U
@@ -212,6 +228,10 @@ uint64_t pmap_nesting_size_max = 0x10000000;
 
 static void pmap_configure_nesting(void)
 {
+#if ARM_USER_ABI
+    arm_user_abi_init();
+    pmap_nesting_size_min = arm_user_abi_get()->nesting_size_min;
+#else
     unsigned int user_darwin = 13;
     /* Accept the old boot-tool spelling during migration. */
     if (!PE_parse_boot_argn("arm_user_darwin", &user_darwin, sizeof(user_darwin)))
@@ -219,6 +239,7 @@ static void pmap_configure_nesting(void)
     if (user_darwin != 13 && user_darwin != 14)
         panic("pmap: arm_user_darwin must be 13 or 14");
     pmap_nesting_size_min = user_darwin == 13 ? 0x100000 : 0x400000;
+#endif
 }
 
 int allow_data_exec = 0;        /* no exec from data, embedded is hardcore like that */
@@ -244,9 +265,10 @@ lock_t pmap_system_lock;
 
 #define ppn_to_pai
 
-/* Cortex-A9 table walks are not coherent with dirty L1 D-cache lines.
- * Publish descriptors to PoC before invalidating translations or using a new
- * TTBR. A DSB alone only orders accesses; it does not clean those lines. */
+/* Publish descriptors before invalidating translations or using a new TTBR.
+ * This conservative path also cleans to PoC. Cortex-A9 can read dirty L1
+ * descriptors with Write-Back table walks (DDI0388G, 6.3); that configuration
+ * does not itself require a clean, as the iOS 6 A5 pmap also demonstrates. */
 #define FLUSH_PTE(pte_p) arm_dcache_wb_range((vm_offset_t)(pte_p), sizeof(pt_entry_t))
 #define FLUSH_PTE_RANGE(spte, epte) arm_dcache_wb_range((vm_offset_t)(spte), (vm_size_t)((vm_offset_t)(epte) - (vm_offset_t)(spte)))
 
@@ -398,6 +420,7 @@ typedef struct pv_rooted_entry {    /* common prefix must match pv_hashed_entry_
 #else
     uint32_t fault_access;      /* logical AP/XN permissions and tracking faults */
 #endif
+    uint32_t mapping_class;     /* per-mapping memory accounting */
     uint32_t flags;             /* address flags */
 } *pv_rooted_entry_t;
 
@@ -414,6 +437,7 @@ typedef struct pv_hashed_entry {    /* common prefix must match pv_rooted_entry_
 #else
     uint32_t fault_access;      /* logical AP/XN permissions and tracking faults */
 #endif
+    uint32_t mapping_class;     /* common prefix with rooted entries */
     ppnum_t ppn;
     struct pv_hashed_entry *nexth;
 } *pv_hashed_entry_t;
@@ -427,6 +451,91 @@ typedef char leo_pv_wire_common_offset[(__builtin_offsetof(struct pv_rooted_entr
 pv_hashed_entry_t *pv_hash_table;   /* hash lists */
 
 uint32_t npvhash = 0;
+
+#define PMAP_ACCOUNT_NONE       0U
+#define PMAP_ACCOUNT_DEVICE     1U
+#define PMAP_ACCOUNT_INTERNAL   2U
+#define PMAP_ACCOUNT_EXTERNAL   3U
+#define PMAP_ACCOUNT_MASK       3U
+#define PMAP_ACCOUNT_REUSABLE   4U
+
+static integer_t *
+pmap_account_stat(struct pmap_statistics *stats, uint32_t category,
+    integer_t **peak)
+{
+    if (category & PMAP_ACCOUNT_REUSABLE) {
+        *peak = &stats->reusable_peak;
+        return &stats->reusable;
+    }
+    switch (category & PMAP_ACCOUNT_MASK) {
+    case PMAP_ACCOUNT_DEVICE:
+        *peak = &stats->device_peak;
+        return &stats->device;
+    case PMAP_ACCOUNT_INTERNAL:
+        *peak = &stats->internal_peak;
+        return &stats->internal;
+    case PMAP_ACCOUNT_EXTERNAL:
+        *peak = &stats->external_peak;
+        return &stats->external;
+    default:
+        return NULL;
+    }
+}
+
+static void
+pmap_account_increment(integer_t *count, integer_t *maximum)
+{
+    int32_t value = OSAddAtomic(1, count) + 1, peak;
+
+    do {
+        peak = *maximum;
+        if (peak >= value)
+            break;
+    } while (!OSCompareAndSwap(peak, value, (volatile uint32_t *)maximum));
+}
+
+/* The owner pmap lock or the physical page's PV lock protects this entry.
+ * Atomic counters also cover page reclamation, which holds only the PV lock. */
+static void
+pmap_mapping_account(pv_rooted_entry_t entry, uint32_t category)
+{
+    integer_t *count, *peak;
+    pmap_t map = entry->pmap;
+
+    if (map == kernel_pmap) {
+        entry->mapping_class = PMAP_ACCOUNT_NONE;
+        return;
+    }
+    if (entry->mapping_class == category)
+        return;
+    count = pmap_account_stat(&map->pm_stats, entry->mapping_class, &peak);
+    if (count != NULL) {
+        assert(*count > 0);
+        OSAddAtomic(-1, count);
+    }
+    count = pmap_account_stat(&map->pm_stats, category, &peak);
+    if (count != NULL)
+        pmap_account_increment(count, peak);
+    entry->mapping_class = category;
+}
+
+static void
+pmap_mapping_classify(pv_rooted_entry_t entry, ppnum_t pn,
+    unsigned int options)
+{
+    uint32_t category;
+
+    assert(entry != PV_ROOTED_ENTRY_NULL);
+    if (!pmap_valid_page(pn))
+        category = PMAP_ACCOUNT_DEVICE;
+    else {
+        category = (options & PMAP_OPTIONS_INTERNAL) ?
+            PMAP_ACCOUNT_INTERNAL : PMAP_ACCOUNT_EXTERNAL;
+        if (options & PMAP_OPTIONS_REUSABLE)
+            category |= PMAP_ACCOUNT_REUSABLE;
+    }
+    pmap_mapping_account(entry, category);
+}
 
 /* #define PV_DEBUG 1   uncomment to enable some PV debugging code */
 // #define PV_DEBUG 1
@@ -529,8 +638,12 @@ char *pv_hash_lock_table;
  * Locking protocols
  */
 
-#define bit_lock(pai, l)    //lck_spin_lock((uint32_t*)(l) + pai);
-#define bit_unlock(pai, l)  //lck_spin_unlock((uint32_t*)(l) + pai);
+/* One hardware interlock word per page/bucket, as allocated below. Disabling
+ * preemption alone does not serialize another CPU's PV list/hash updates.
+ * Lock order is pmap -> physical page -> hash bucket; never take a pmap lock
+ * while holding a page/bucket lock. hw_lock_* also balance a preemption hold. */
+#define bit_lock(pai, l)    hw_lock_lock((hw_lock_t)((uint32_t *)(l) + (pai)))
+#define bit_unlock(pai, l)  hw_lock_unlock((hw_lock_t)((uint32_t *)(l) + (pai)))
 
 #define lock_pvh_pai(pai)       bit_lock(pai - atop(gPhysBase), (void *)pv_lock_table)
 #define unlock_pvh_pai(pai)     bit_unlock(pai - atop(gPhysBase), (void *)pv_lock_table)
@@ -1030,6 +1143,7 @@ static inline __attribute__ ((always_inline)) pv_hashed_entry_t pmap_pv_remove(p
             UNLOCK_PV_HASH(pvhash_idx);
             pv_h->pmap = pvh_e->pmap;
             pv_h->va = pvh_e->va;
+            pv_h->mapping_class = pvh_e->mapping_class;
 #if !BOARD_CONFIG_QSD8250_LEO
             pv_h->fault_access = pvh_e->fault_access;
 #endif
@@ -1162,6 +1276,10 @@ void phys_attribute_clear(ppnum_t pn, int bits)
 
     assert(pn != vm_page_fictitious_addr);
 
+    if (pn < atop(gPhysBase) ||
+        ((uint64_t)pn << PAGE_SHIFT) - gPhysBase >= mem_size)
+        return;
+
     pv_h = pai_to_pvh(pn);
     pv_h->flags &= ~bits;
 
@@ -1174,6 +1292,12 @@ int phys_attribute_test(ppnum_t pn, int bits)
     pv_rooted_entry_t pv_h;
 
     assert(pn != vm_page_fictitious_addr);
+
+    /* The rooted table covers physical RAM, including boot-reserved pages.
+     * Device addresses and out-of-range page numbers have no table entry. */
+    if (pn < atop(gPhysBase) ||
+        ((uint64_t)pn << PAGE_SHIFT) - gPhysBase >= mem_size)
+        return 0;
 
     pv_h = pai_to_pvh(pn);
     if ((pv_h->flags & bits) == (unsigned int)bits)
@@ -1188,6 +1312,10 @@ void phys_attribute_set(ppnum_t pn, int bits)
     pv_rooted_entry_t pv_h;
 
     assert(pn != vm_page_fictitious_addr);
+
+    if (pn < atop(gPhysBase) ||
+        ((uint64_t)pn << PAGE_SHIFT) - gPhysBase >= mem_size)
+        return;
 
     pv_h = pai_to_pvh(pn);
     pv_h->flags |= bits;
@@ -1227,7 +1355,10 @@ static void pmap_boot_mapping_enter(pmap_t pmap, vm_map_offset_t va, boolean_t w
     if (!(old & PMAP_BOOT_PRESENT)) {
         pmap_boot_mapping_count++;
         pmap->pm_stats.resident_count++;
+        if (pmap->pm_stats.resident_count > pmap->pm_stats.resident_max)
+            pmap->pm_stats.resident_max = pmap->pm_stats.resident_count;
         pmap_ledger_credit(pmap, task_ledgers.phys_mem, PAGE_SIZE);
+        pmap_ledger_credit(pmap, task_ledgers.phys_footprint, PAGE_SIZE);
     }
     if ((old ^ state) & PMAP_BOOT_WIRED) {
         if (wired) {
@@ -1295,6 +1426,7 @@ static void pmap_unmanaged_pv_add(pmap_t pmap, vm_map_offset_t va, ppnum_t pn,
     entry->va = va;
     entry->ppn = pn;
     entry->fault_access = 0;
+    entry->mapping_class = 0;
     queue_init(&entry->qlink);
     LOCK_PV_HASH(bucket);
     entry->nexth = *pvhash(bucket);
@@ -1365,6 +1497,7 @@ static void pmap_bootstrap_pv(void)
                 }
                 entry = (pv_rooted_entry_t)node;
             }
+            entry->mapping_class = 0;
             entry->fault_access = *pte & (PMAP_ACCESS_MASK | L2_NX_BIT);
             if (state & PMAP_BOOT_WIRED)
                 entry->fault_access |= PMAP_MAPPING_WIRED;
@@ -1712,7 +1845,15 @@ pmap_flush_tlbs(pmap_t  pmap, vm_map_offset_t startv, vm_map_offset_t endv)
  * is managed.
  */
 
-static uint32_t cacheability_mask = ~((ARM_L2_TEX_011 << 2) | ARM_L2_4KB_TEX(ARM_L2_TEX_111));
+/* Shareability is part of the ARMv7 memory attributes. Retiring a shared
+ * mapping must clear S as well as TEX/C/B before installing a nonshared one;
+ * an S-only change also requires the break-before-make path. */
+static uint32_t cacheability_mask = ~((ARM_L2_TEX_011 << 2) |
+                                      ARM_L2_4KB_TEX(ARM_L2_TEX_111)
+#if defined(_ARM_ARCH_7)
+                                      | L2_S_BIT
+#endif
+                                      );
 
 static void pmap_update_cache_pte(pmap_t pmap, vm_map_offset_t va,
                                   pt_entry_t *ptep, unsigned int attributes)
@@ -1785,8 +1926,14 @@ void pmap_set_cache_attributes(ppnum_t pn, unsigned int cacheattr)
     LOCK_PVH(pn);
     old = pmap_get_cache_attributes(pn);
     if (old != attributes) {
-        /* Include every virtual alias before changing the memory type. */
+        /* A9 set/way operations are local to this CPU. MVA maintenance
+         * broadcasts to the other coherent caches before any alias changes
+         * its memory type; the physical linear map is still valid here. */
+#if defined(_ARM_ARCH_7) && __ARM_PROCESSOR_CLASS_CORTEX_A9__
+        pmap_sync_page_attributes_phys(pn);
+#else
         arm_dcache_wbinv_all();
+#endif
         pmap_update_cache_attributes_locked(pn, attributes);
     }
     head = pai_to_pvh(pn);
@@ -1978,10 +2125,10 @@ static pv_rooted_entry_t leo_mapping_add(pmap_t map,vm_map_offset_t va,ppnum_t p
     pv_rooted_entry_t root=PV_ROOTED_ENTRY_NULL;pv_hashed_entry_t p;int bucket;
     if(pmap_valid_page(pn)) {
         root=pai_to_pvh(pn);
-        if(!root->pmap){root->va=va;root->pmap=map;root->mapping_wired=FALSE;queue_init(&root->qlink);return root;}
+        if(!root->pmap){root->va=va;root->pmap=map;root->mapping_wired=FALSE;root->mapping_class=0;queue_init(&root->qlink);return root;}
     }
     p=leo_node_get(map,spare);if(!p)return PV_ROOTED_ENTRY_NULL;
-    p->va=va;p->pmap=map;p->ppn=pn;p->mapping_wired=FALSE;
+    p->va=va;p->pmap=map;p->ppn=pn;p->mapping_wired=FALSE;p->mapping_class=0;
     if(root)pv_hash_add(p,root);
     else {queue_init(&p->qlink);bucket=pvhashidx(map,va);LOCK_PV_HASH(bucket);p->nexth=*pvhash(bucket);*pvhash(bucket)=p;UNLOCK_PV_HASH(bucket);}
     return (pv_rooted_entry_t)p;
@@ -1997,8 +2144,10 @@ static boolean_t leo_mapping_remove(pmap_t map,vm_map_offset_t va,ppnum_t pn,pt_
         if(map==kernel_pmap&&leo_boot_forget(va,pn))return FALSE;
         panic("pmap tracked mapping missing map=%p va=%x pn=%x",map,(unsigned)va,(unsigned)pn);
     }
+    pmap_mapping_account(entry,PMAP_ACCOUNT_NONE);
     leo_mapping_wire(entry,FALSE);if(map->pm_stats.resident_count<1)panic("pmap mapping resident_count");assert(map->pm_stats.resident_count>=1);
     OSAddAtomic(-1,&map->pm_stats.resident_count);pmap_ledger_debit(map,task_ledgers.phys_mem,PAGE_SIZE);
+    pmap_ledger_debit(map,task_ledgers.phys_footprint,PAGE_SIZE);
     if(pmap_valid_page(pn)){freed=pmap_pv_remove(map,va,&pn,pte);leo_physical_wire_refresh(pn);}
     else {freed=(pv_hashed_entry_t)entry;bucket=pvhashidx(map,va);LOCK_PV_HASH(bucket);pmap_pvh_unlink(freed);UNLOCK_PV_HASH(bucket);}
     leo_node_free(freed);return TRUE;
@@ -2012,7 +2161,7 @@ static pt_entry_t leo_pte_build(pmap_t map,vm_map_offset_t va,ppnum_t pn,vm_prot
     return value|pmap_get_cache_attributes(pn);
 }
 void pmap_expand(pmap_t,vm_offset_t);
-static kern_return_t leo_enter(pmap_t map,vm_map_offset_t va,ppnum_t pn,vm_prot_t prot,boolean_t wired)
+static kern_return_t leo_enter(pmap_t map,vm_map_offset_t va,ppnum_t pn,vm_prot_t prot,boolean_t wired,unsigned int options)
 {
     pt_entry_t *pte,old;ppnum_t oldpn;pv_rooted_entry_t entry;pv_hashed_entry_t spare=PV_HASHED_ENTRY_NULL;boolean_t managed;
     assert(pn!=vm_page_fictitious_addr);
@@ -2031,6 +2180,7 @@ retry:
         oldpn=(old&L2_ADDR_MASK)>>PAGE_SHIFT;managed=pmap_valid_page(oldpn);if(managed)LOCK_PVH(oldpn);
         entry=leo_mapping_find(map,va,oldpn);
         if(oldpn==pn&&entry){
+            pmap_mapping_classify(entry,pn,options);
             leo_mapping_wire(entry,wired);if(managed)leo_physical_wire_refresh(oldpn);
             *pte=leo_pte_build(map,va,pn,prot,wired);if(managed)UNLOCK_PVH(oldpn);
             pmap_flush_tlbs(map,va,va+PAGE_SIZE);PMAP_UNLOCK(map);leo_node_free(spare);return KERN_SUCCESS;
@@ -2042,7 +2192,9 @@ retry:
     managed=pmap_valid_page(pn);if(managed)LOCK_PVH(pn);
     entry=leo_mapping_add(map,va,pn,&spare);
     if(!entry){if(managed)UNLOCK_PVH(pn);PMAP_UNLOCK(map);spare=(pv_hashed_entry_t)zalloc(pv_hashed_list_zone);if(!spare)panic("pmap PV allocation failed");goto retry;}
-    OSAddAtomic(1,&map->pm_stats.resident_count);pmap_ledger_credit(map,task_ledgers.phys_mem,PAGE_SIZE);
+    pmap_resident_count_inc(map);pmap_ledger_credit(map,task_ledgers.phys_mem,PAGE_SIZE);
+    pmap_ledger_credit(map,task_ledgers.phys_footprint,PAGE_SIZE);
+    pmap_mapping_classify(entry,pn,options);
     leo_mapping_wire(entry,wired);if(managed)leo_physical_wire_refresh(pn);
     *pte=leo_pte_build(map,va,pn,prot,wired);if(managed)UNLOCK_PVH(pn);
     pmap_flush_tlbs(map,va,va+PAGE_SIZE);PMAP_UNLOCK(map);leo_node_free(spare);return KERN_SUCCESS;
@@ -2061,7 +2213,8 @@ retry:
         entry=leo_mapping_add(map,va,pn,&spare);
         if(!entry){if(managed)UNLOCK_PVH(pn);PMAP_UNLOCK(map);spare=(pv_hashed_entry_t)zalloc(pv_hashed_list_zone);if(!spare)panic("pmap PV allocation failed");goto retry;}
         if(!leo_boot_forget(va,pn))panic("pmap bootstrap adopt provenance lost");
-        OSAddAtomic(1,&map->pm_stats.resident_count);pmap_ledger_credit(map,task_ledgers.phys_mem,PAGE_SIZE);
+        pmap_resident_count_inc(map);pmap_ledger_credit(map,task_ledgers.phys_mem,PAGE_SIZE);
+        pmap_ledger_credit(map,task_ledgers.phys_footprint,PAGE_SIZE);
     }
     leo_mapping_wire(entry,wired);if(managed){leo_physical_wire_refresh(pn);UNLOCK_PVH(pn);}
     PMAP_UNLOCK(map);leo_node_free(spare);
@@ -2384,21 +2537,36 @@ void pmap_clear_refmod(ppnum_t pn, unsigned int mask)
 vm_offset_t io_map(vm_offset_t phys_addr, vm_size_t size, unsigned int flags)
 {
     vm_offset_t start;
+    vm_offset_t offset = phys_addr & PAGE_MASK;
+    uint64_t span = (uint64_t)size + offset;
+    vm_size_t map_size;
+    vm_map_offset_t physical_start = (vm_map_offset_t)phys_addr - offset;
+
+    /* Keep the byte offset while mapping all pages touched by the request,
+     * as in the ARM io_map interface. Do the rounding before narrowing to
+     * the ARM32 virtual allocation size. */
+    span = (span + PAGE_MASK) & ~(uint64_t)PAGE_MASK;
+    if (!size || span > UINT32_MAX || physical_start + span > (1ULL << 32))
+        return 0;
+    map_size = (vm_size_t)span;
 
     if (kernel_map == VM_MAP_NULL) {
         /*
          * VM is not initialized.  Grab memory.
          */
+        if ((uint64_t)virt_begin + map_size > virt_end)
+            return 0;
         start = virt_begin;
-        virt_begin += round_page(size);
+        virt_begin += map_size;
 
-        (void) pmap_map_bd(start, phys_addr, phys_addr + round_page(size), VM_PROT_READ | VM_PROT_WRITE, flags);
+        (void) pmap_map_bd(start, physical_start, physical_start + span, VM_PROT_READ | VM_PROT_WRITE, flags);
     } else {
-        (void) kmem_alloc_pageable(kernel_map, &start, round_page(size));
-        (void) pmap_map(start, phys_addr, phys_addr + round_page(size), VM_PROT_READ | VM_PROT_WRITE, flags);
+        if (kmem_alloc_pageable(kernel_map, &start, map_size) != KERN_SUCCESS)
+            return 0;
+        (void) pmap_map(start, physical_start, physical_start + span, VM_PROT_READ | VM_PROT_WRITE, flags);
     }
 
-    return (start);
+    return (start + offset);
 }
 
 vm_offset_t io_map_spec(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags)
@@ -2415,6 +2583,7 @@ vm_offset_t io_map_spec(vm_map_offset_t phys_addr, vm_size_t size, unsigned int 
  */
 boolean_t pmap_next_page(ppnum_t * addrp)
 {
+    first_avail = arm_boot_memory_next(first_avail, avail_end);
     if (first_avail >= avail_end) {
         kprintf("pmap_next_page: ran out of possible pages, last page was 0x%08x", first_avail);
         return FALSE;
@@ -2561,6 +2730,8 @@ void pmap_set_reference(ppnum_t pn)
 boolean_t pmap_valid_page(ppnum_t p)
 {
     uint64_t pa = (uint64_t)p << PAGE_SHIFT;
+    if (arm_boot_memory_reserved(pa))
+        return FALSE;
     if (pa >= avail_start && pa < avail_end)
         return TRUE;
 #if !BOARD_CONFIG_QSD8250_LEO
@@ -2647,7 +2818,7 @@ boolean_t pmap_verify_free(vm_offset_t phys)
 void pmap_sync_page_data_phys(ppnum_t pa)
 {
     uint64_t physical = (uint64_t)pa << PAGE_SHIFT;
-    if (physical >= gPhysBase && mem_size >= PAGE_SIZE &&
+    if (physical >= gPhysBase && mem_size >= PAGE_SIZE && !arm_boot_memory_reserved(physical) &&
         physical - gPhysBase <= mem_size - PAGE_SIZE) {
 #if __ARM_PROCESSOR_CLASS_CORTEX_A9__
         /* Cortex-A9 I-cache is VIPT: the kernel linear alias can have a
@@ -2672,7 +2843,7 @@ void pmap_sync_page_data_phys(ppnum_t pa)
 void pmap_sync_page_attributes_phys(ppnum_t pa)
 {
     uint64_t physical = (uint64_t)pa << PAGE_SHIFT;
-    if (physical >= gPhysBase && mem_size >= PAGE_SIZE &&
+    if (physical >= gPhysBase && mem_size >= PAGE_SIZE && !arm_boot_memory_reserved(physical) &&
         physical - gPhysBase <= mem_size - PAGE_SIZE)
         arm_dcache_wbinv_range(phys_to_virt((vm_offset_t)physical), PAGE_SIZE);
     else
@@ -2818,8 +2989,9 @@ void pmap_common_init(pmap_t pmap)
     pmap->nested_region_addr = 0;
     pmap->nested_region_source = 0;
     pmap->nested_region_size = 0;
-    pmap->pm_stats.resident_count = 0;
-    pmap->pm_stats.wired_count = 0;
+    /* Zone allocations may contain counters from a prior pmap. Initialize
+     * every category and peak before any mapping can be classified. */
+    bzero(&pmap->pm_stats, sizeof(pmap->pm_stats));
 }
 
 /**
@@ -2921,6 +3093,92 @@ ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va)
     return pn;
 }
 
+unsigned int
+pmap_query_resident(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end)
+{
+    uint64_t address, limit;
+    pt_entry_t *tte, *pte;
+    unsigned int count = 0;
+    spl_t spl;
+
+    if (pmap == PMAP_NULL || pmap == kernel_pmap || start >= end)
+        return 0;
+    assert(((start | end) & PAGE_MASK) == 0);
+    for (address = start; address < end; address = limit) {
+        limit = (address + (1ULL << L1SHIFT)) & ~((1ULL << L1SHIFT) - 1);
+        if (limit > end)
+            limit = end;
+        PMAP_LOCK(pmap);
+        tte = (pt_entry_t *)pmap_tte(pmap, (vm_offset_t)address);
+        if (tte != NULL && (*tte & ARM_PAGE_MASK_VALUE) == ARM_PAGE_PAGE_TABLE) {
+            for (; address < limit; address += PAGE_SIZE) {
+                pte = (pt_entry_t *)(phys_to_virt(L1_PTE_ADDR(*tte)) +
+                    pte_offset((vm_offset_t)address));
+                /* Volatile resident memory excludes device mappings. */
+                if (((*pte & ARM_PTE_DESCRIPTOR_4K) ||
+                    (*pte & ARM_PAGE_MASK_VALUE) == ARM_PTE_DESCRIPTOR_64K) &&
+                    pmap_valid_page(pa_index(*pte & L2_ADDR_MASK)))
+                    count++;
+            }
+        }
+        PMAP_UNLOCK(pmap);
+    }
+    return count;
+}
+
+void
+pmap_reusable(pmap_t pmap, vm_map_offset_t start, vm_map_offset_t end,
+    boolean_t reusable)
+{
+    uint64_t address, limit;
+    pt_entry_t *pte, value;
+    pv_rooted_entry_t entry;
+    ppnum_t pn;
+    uint32_t category;
+    spl_t spl;
+
+    if (pmap == PMAP_NULL || pmap == kernel_pmap || start >= end)
+        return;
+    assert(((start | end) & PAGE_MASK) == 0);
+    for (address = start; address < end; address = limit) {
+        limit = (address + (1ULL << L1SHIFT)) & ~((1ULL << L1SHIFT) - 1);
+        if (limit > end)
+            limit = end;
+        PMAP_LOCK(pmap);
+        for (; address < limit; address += PAGE_SIZE) {
+            pte = (pt_entry_t *)pmap_pte(pmap, (vm_offset_t)address);
+            if (pte == NULL || !(*pte & ARM_PTE_DESCRIPTOR_4K))
+                continue;
+            value = *pte;
+            pn = pa_index(value & L2_ADDR_MASK);
+            if (!pmap_valid_page(pn))
+                continue;
+            LOCK_PVH(pn);
+            if ((*pte & ARM_PTE_DESCRIPTOR_4K) &&
+                (*pte & L2_ADDR_MASK) == (value & L2_ADDR_MASK)) {
+#if BOARD_CONFIG_QSD8250_LEO
+                entry = leo_mapping_find(pmap, (vm_offset_t)address, pn);
+#else
+                entry = pmap_find_pv(pmap, pn, (vm_offset_t)address);
+#endif
+                if (entry != PV_ROOTED_ENTRY_NULL) {
+                    category = entry->mapping_class;
+                    if ((category & PMAP_ACCOUNT_MASK) != PMAP_ACCOUNT_NONE &&
+                        (category & PMAP_ACCOUNT_MASK) != PMAP_ACCOUNT_DEVICE) {
+                        if (reusable)
+                            category |= PMAP_ACCOUNT_REUSABLE;
+                        else
+                            category &= ~PMAP_ACCOUNT_REUSABLE;
+                        pmap_mapping_account(entry, category);
+                    }
+                }
+            }
+            UNLOCK_PVH(pn);
+        }
+        PMAP_UNLOCK(pmap);
+    }
+}
+
 /**
  * pmap_find_phys_fvtp
  *
@@ -3005,7 +3263,10 @@ ppnum_t pmap_find_phys_fvtp(pmap_t pmap, addr64_t va)
  * kernel table is a safe, 16K-aligned bridge while TTBCR changes. */
 static void pmap_switch_user_ttb(pmap_t pmap)
 {
+    unsigned int asid = pmap_asid_ncpus ?
+        asid_for_pmap_cpu_tuple(pmap, cpu_number()) : pmap->pm_asid & 0xFF;
 #if BOARD_CONFIG_ARMPBA8 || BOARD_CONFIG_QSD8250_LEO
+    arm_set_context_id(asid);
     arm_context_switch(pmap->pm_l1_phys);
 #else
     spl_t spl;
@@ -3013,8 +3274,12 @@ static void pmap_switch_user_ttb(pmap_t pmap)
     assert(pmap->pm_l1_size >= PAGE_SIZE);
     assert(!(pmap->pm_l1_phys & (n == 2 ? PAGE_MASK : 0x1fff)));
     SPLVM(spl);
+    /* Retire the old user root before publishing the new ASID. Otherwise a
+     * speculative walk through that root can acquire the new address-space
+     * identity. arm_set_context_id also drains walks for A9 erratum 754322. */
     arm_context_switch(kernel_pmap->pm_l1_phys);
     set_mmu_ttbcr(n);
+    arm_set_context_id(asid);
     arm_context_switch(pmap->pm_l1_phys);
     SPLX(spl);
 #endif
@@ -3032,8 +3297,24 @@ void pmap_switch(pmap_t new_pmap)
     /*
      * Make sure it's not the kernel pmap.
      */
-    if (new_pmap == kernel_pmap)
+    if (new_pmap == kernel_pmap) {
+#if TEGRA30_CPU_ERRATA && defined(_ARM_ARCH_7)
+        cpu_data_t *data = current_cpu_datap();
+        /* Kernel threads must not retain an unreferenced user's TTBR0.
+         * pmap_destroy releases its root immediately, whereas iOS 6 tracks
+         * CPUs retaining a root and defers that release. Retire it eagerly
+         * here instead: drain old walks before publishing kernel ASID zero.
+         * A TLB invalidation alone cannot stop walks through a freed root. */
+        arm_context_switch(kernel_pmap->pm_l1_phys);
+        set_mmu_ttbcr(0);
+        arm_set_context_id(0);
+        data->user_pmap = kernel_pmap;
+        data->cpu_active_asid = 0;
+        data->cpu_pmap_asid_coherentp =
+            data->cpu_pmap_asid_coherentp_kernel;
+#endif
         goto switch_return;
+    }
 
     /* Like iOS 6, install the user table on every address-space switch.
      * A cached pmap pointer may refer to a destroyed and recycled object,
@@ -3042,8 +3323,6 @@ void pmap_switch(pmap_t new_pmap)
     if (pmap_asid_ncpus)
         pmap_asid_activate(new_pmap, cpu_number());
     current_cpu_datap()->user_pmap = new_pmap;
-    arm_set_context_id(pmap_asid_ncpus ?
-        asid_for_pmap_cpu_tuple(new_pmap, cpu_number()) : new_pmap->pm_asid & 0xFF);
     pmap_switch_user_ttb(new_pmap);
     PMAP_UNLOCK(new_pmap);
 
@@ -3192,7 +3471,7 @@ void pmap_bootstrap(__unused uint64_t msize, vm_offset_t * __first_avail, __unus
     /*
      * Set the available page amount. 
      */
-    avail_remaining = (avail_end - first_avail) >> PAGE_SHIFT;
+    avail_remaining = arm_boot_memory_available(first_avail, avail_end);
     vm_first_phys = first_avail;
     avail_start = first_avail;
 
@@ -3591,7 +3870,7 @@ static uint32_t pmap_enter_refmod(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, v
 kern_return_t pmap_enter_options(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm_prot_t prot, vm_prot_t fault_type, unsigned int flags, boolean_t wired, unsigned int options)
 {
 #if BOARD_CONFIG_QSD8250_LEO
-    return leo_enter(pmap,va,pa,prot,wired);
+    return leo_enter(pmap,va,pa,prot,wired,options);
 #else
     spl_t spl;
     pt_entry_t pte;
@@ -3690,11 +3969,20 @@ kern_return_t pmap_enter_options(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm
          */
         template_pte |= pmap_enter_cache_attributes(pa, flags);
 
+        if (pmap_initialized) {
+            pv_rooted_entry_t entry = pmap_find_pv(pmap, pa, va);
+            if (entry != PV_ROOTED_ENTRY_NULL)
+                pmap_mapping_classify(entry, pa, options);
+        }
         template_pte = pmap_enter_refmod(pmap, va, pa, prot, fault_type, wired, template_pte);
         if ((old_pte ^ template_pte) & ~cacheability_mask) {
             /* Clean dirty data before retiring the old memory type, then
              * invalidate the descriptor before publishing its replacement. */
+#if defined(_ARM_ARCH_7) && __ARM_PROCESSOR_CLASS_CORTEX_A9__
+            pmap_sync_page_attributes_phys(pa);
+#else
             arm_dcache_wbinv_all();
+#endif
             *(uint32_t *)pte = 0;
             FLUSH_PTE((pt_entry_t *)pte);
             arm_drain_writebuf();
@@ -3733,7 +4021,9 @@ kern_return_t pmap_enter_options(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm
             if (!old_entry && pmap != kernel_pmap)
                 panic("pmap_enter_options: old user PV entry missing");
             if (old_entry) {
+                pmap_mapping_account(old_entry, PMAP_ACCOUNT_NONE);
                 pmap_ledger_debit(pmap, task_ledgers.phys_mem, PAGE_SIZE);
+                pmap_ledger_debit(pmap, task_ledgers.phys_footprint, PAGE_SIZE);
                 assert(pmap->pm_stats.resident_count >= 1);
                 OSAddAtomic(-1, &pmap->pm_stats.resident_count);
             }
@@ -3816,6 +4106,7 @@ kern_return_t pmap_enter_options(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm
             pv_h->pmap = pmap;
             queue_init(&pv_h->qlink);
             pv_h->fault_access = 0;
+            pv_h->mapping_class = 0;
         } else {
             /*
              *  Add new pv_hashed_entry after header.
@@ -3860,6 +4151,7 @@ kern_return_t pmap_enter_options(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm
             pvh_e->pmap = pmap;
             pvh_e->ppn = pa;
             pvh_e->fault_access = 0;
+            pvh_e->mapping_class = 0;
 
             pv_hash_add(pvh_e, pv_h);
 
@@ -3876,8 +4168,12 @@ kern_return_t pmap_enter_options(pmap_t pmap, vm_map_offset_t va, ppnum_t pa, vm
 
     /* Bootstrap mappings are counted once by pmap_enter_refmod. */
     if (pmap_initialized) {
-        pmap->pm_stats.resident_count++;
+        /* Page-protect/reclaim adjusts this count under a PV lock without
+         * taking our pmap lock. Pair its atomic decrement with an atomic add. */
+        pmap_resident_count_inc(pmap);
         pmap_ledger_credit(pmap, task_ledgers.phys_mem, PAGE_SIZE);
+        pmap_ledger_credit(pmap, task_ledgers.phys_footprint, PAGE_SIZE);
+        pmap_mapping_classify(pmap_find_pv(pmap, pa, va), pa, options);
     }
 
     /*
@@ -4202,6 +4498,7 @@ void pmap_remove_range(pmap_t pmap, vm_map_offset_t start_vaddr, pt_entry_t * sp
         if (!pmap_valid_page(pai)) {
             pv_rooted_entry_t entry = pmap_initialized ? pmap_find_pv(pmap, pai, vaddr) : PV_ROOTED_ENTRY_NULL;
             if (entry) {
+                pmap_mapping_account(entry, PMAP_ACCOUNT_NONE);
                 if (entry->fault_access & PMAP_MAPPING_WIRED)
                     num_unwired++;
                 pvh_e = (pv_hashed_entry_t)entry;
@@ -4229,6 +4526,7 @@ void pmap_remove_range(pmap_t pmap, vm_map_offset_t start_vaddr, pt_entry_t * sp
             entry = pmap_find_pv(pmap, pai, vaddr);
             if (!entry)
                 panic("pmap_remove_range: PV entry missing");
+            pmap_mapping_account(entry, PMAP_ACCOUNT_NONE);
             if (entry->fault_access & PMAP_MAPPING_WIRED) {
                 entry->fault_access &= ~PMAP_MAPPING_WIRED;
                 num_unwired++;
@@ -4283,6 +4581,7 @@ void pmap_remove_range(pmap_t pmap, vm_map_offset_t start_vaddr, pt_entry_t * sp
     if (pmap->pm_stats.resident_count < num_removed)
         panic("pmap_remove_range: resident_count");
     pmap_ledger_debit(pmap, task_ledgers.phys_mem, num_removed * PAGE_SIZE);
+    pmap_ledger_debit(pmap, task_ledgers.phys_footprint, num_removed * PAGE_SIZE);
     assert(pmap->pm_stats.resident_count >= num_removed);
     OSAddAtomic(-num_removed, &pmap->pm_stats.resident_count);
 
@@ -4416,9 +4715,15 @@ pmap_t pmap_create(ledger_t ledger, vm_map_size_t size, __unused boolean_t is_64
      */
     our_pmap->pm_l1_size = PAGE_SIZE;
 
-    /*
-     * Done.
-     */
+    /* Allocate the entire ARM32 root before publishing this pmap. A remote
+     * CPU may keep TTBR0 installed even while executing a kernel thread.
+     * Relocating a live root and freeing it after only a local TTBR reload
+     * leaves that CPU walking recycled memory. A fixed 16KB root also keeps
+     * PV-only walkers safe from concurrent L1 relocation during reclaim.
+     * L2 tables remain demand allocated; TTBCR still selects the user split. */
+#if !BOARD_CONFIG_ARMPBA8 && !BOARD_CONFIG_QSD8250_LEO
+    pmap_expand_ttb(our_pmap, 0x4000);
+#endif
     return our_pmap;
 }
 
@@ -4504,6 +4809,7 @@ void pmap_page_protect(ppnum_t pn, vm_prot_t prot)
                 /*
                  * Remove the mapping, collecting any modify bits.
                  */
+                pmap_mapping_account(pv_e, PMAP_ACCOUNT_NONE);
 #if BOARD_CONFIG_QSD8250_LEO
                 leo_mapping_wire(pv_e,FALSE);
 #else
@@ -4520,6 +4826,7 @@ void pmap_page_protect(ppnum_t pn, vm_prot_t prot)
                 assert(pmap->pm_stats.resident_count >= 1);
                 OSAddAtomic(-1, (SInt32 *) & pmap->pm_stats.resident_count);
                 pmap_ledger_debit(pmap, task_ledgers.phys_mem, PAGE_SIZE);
+                pmap_ledger_debit(pmap, task_ledgers.phys_footprint, PAGE_SIZE);
 
                 /*
                  * Deal with the pv_rooted_entry.
@@ -4581,6 +4888,7 @@ void pmap_page_protect(ppnum_t pn, vm_prot_t prot)
                 pv_hash_remove(pvh_e);
                 pv_h->pmap = pvh_e->pmap;
                 pv_h->va = pvh_e->va;
+                pv_h->mapping_class = pvh_e->mapping_class;
 #if !BOARD_CONFIG_QSD8250_LEO
                 pv_h->fault_access = pvh_e->fault_access;
 #endif
@@ -4832,8 +5140,34 @@ kern_return_t pmap_nest(pmap_t grand, pmap_t subord, addr64_t va_start, addr64_t
         panic("pmap_nest: size is invalid - %016llX\n", size);
     }
 
-    if (va_start != nstart)
-        panic("pmap_nest: va_start(0x%llx) != nstart(0x%llx)\n", va_start, nstart);
+    /* ARM short-descriptor nesting operates on complete 1MB L1 entries. */
+    if ((va_start | nstart | size) & (_1MB - 1))
+        return KERN_INVALID_VALUE;
+    if (va_start >= (1ULL << 32) || nstart >= (1ULL << 32) ||
+        size > (1ULL << 32) - va_start || size > (1ULL << 32) - nstart)
+        return KERN_INVALID_VALUE;
+
+    /* The iOS 6 pmap retains one subordinate and a nesting envelope.
+     * Repeated calls may extend its upper end, but cannot move the base
+     * backwards or replace the subordinate. Unnest relies on this record
+     * to avoid removing unrelated private page tables. Keep it after
+     * unnest, since VM may subsequently re-nest part of the same region. */
+    PMAP_LOCK(grand);
+    if (grand->nested_pmap == PMAP_NULL) {
+        grand->nested_pmap = subord;
+        grand->nested_region_addr = va_start;
+        grand->nested_region_source = nstart;
+        grand->nested_region_size = size;
+    } else {
+        if (grand->nested_pmap != subord || va_start < grand->nested_region_addr ||
+            nstart < grand->nested_region_source ||
+            (va_start - grand->nested_region_addr) !=
+            (nstart - grand->nested_region_source))
+            panic("pmap_nest: inconsistent nested region for %p", grand);
+        if (va_start + size > grand->nested_region_addr + grand->nested_region_size)
+            grand->nested_region_size = va_start + size - grand->nested_region_addr;
+    }
+    PMAP_UNLOCK(grand);
 
     /*
      * Start the copy operations.
@@ -4876,23 +5210,34 @@ kern_return_t pmap_nest(pmap_t grand, pmap_t subord, addr64_t va_start, addr64_t
      */
     PMAP_LOCK(grand);
     vaddr = (vm_map_offset_t) va_start;
+    nvaddr = (vm_map_offset_t) nstart;
     for (i = 0; i < num_sect; i++) {
         pt_entry_t target;
 
         /*
          * Get the initial TTE from the subordinate map and verify it.
          */
-        ntte = (vm_offset_t *)pmap_tte(subord, vaddr);
+        ntte = (vm_offset_t *)pmap_tte(subord, nvaddr);
         if (ntte == 0)
             panic("pmap_nest: no ntte, subord %p nstart 0x%llx", subord, nstart);
         target = *ntte;
 
-        nstart += (_1MB);
+        nvaddr += (_1MB);
 
         /*
          * Now, get the TTE address from the Grand map.
          */
         tte = (vm_offset_t *)pmap_tte(grand, vaddr);
+        /* A new process starts with only a 4KB L1 table. Nesting the dyld
+         * shared region may require its upper entries before any fault has
+         * expanded them. Allocate only the L1 storage, retaining the shared
+         * subordinate L2 descriptor rather than allocating a private L2. */
+        if (tte == 0) {
+            PMAP_UNLOCK(grand);
+            pmap_expand_ttb(grand, round_page(tte_offset(vaddr) + sizeof(pt_entry_t)));
+            PMAP_LOCK(grand);
+            tte = (vm_offset_t *)pmap_tte(grand, vaddr);
+        }
         if (tte == 0)
             panic("pmap_nest: no tte, grand %p vaddr 0x%x", grand, vaddr);
 
@@ -4900,6 +5245,7 @@ kern_return_t pmap_nest(pmap_t grand, pmap_t subord, addr64_t va_start, addr64_t
          * Store the TTE.
          */
         *tte = target;
+        FLUSH_PTE(tte);
         vaddr += (_1MB);
     }
     PMAP_UNLOCK(grand);
@@ -4924,6 +5270,9 @@ kern_return_t pmap_unnest(pmap_t grand, addr64_t vaddr, uint64_t size)
     addr64_t vstart, vend;
     spl_t spl;
 
+    if (vaddr >= (1ULL << 32) || size > (1ULL << 32) - vaddr)
+        panic("pmap_unnest: range exceeds ARM32 address space");
+
     /*
      * Verify the sizes aren't unaligned.
      */
@@ -4934,14 +5283,18 @@ kern_return_t pmap_unnest(pmap_t grand, addr64_t vaddr, uint64_t size)
     /*
      * Align everything to a 1MB boundary. (TTE granularity)
      */
-    vstart = vaddr & ~((_1MB) - 1);
-    vend = (vaddr + size + (_1MB) - 1) & ~((_1MB) - 1);
+    vstart = vaddr & ~((addr64_t)_1MB - 1);
+    vend = (vaddr + size + (_1MB) - 1) & ~((addr64_t)_1MB - 1);
     size = (vend - vstart);
 
     /*
      * Lock the pmaps to prevent use.
      */
     PMAP_LOCK(grand);
+
+    if (grand->nested_pmap == PMAP_NULL || vstart < grand->nested_region_addr ||
+        vend > grand->nested_region_addr + grand->nested_region_size)
+        panic("pmap_unnest: range outside nested region for %p", grand);
 
     num_sect = size >> L1SHIFT;
     vaddr = vstart;
@@ -4950,13 +5303,14 @@ kern_return_t pmap_unnest(pmap_t grand, addr64_t vaddr, uint64_t size)
         if (tte == 0)
             panic("pmap_unnest: no tte, grand %p vaddr 0x%llx\n", grand, vaddr);
         *tte = 0;
+        FLUSH_PTE(tte);
         vaddr += (_1MB);
     }
 
     /*
      * The operation has now completed.
      */
-    pmap_flush_tlbs(grand, vaddr, vaddr + size);
+    pmap_flush_tlbs(grand, vstart, vend);
 
     PMAP_UNLOCK(grand);
 
@@ -5008,9 +5362,12 @@ void pmap_zero_part_page(ppnum_t src, vm_offset_t src_offset, vm_offset_t len)
  * Copy part of a virtually addressed page 
  * to a physically addressed page.
  */
-void pmap_copy_part_lpage(vm_offset_t src, vm_offset_t dst, vm_offset_t dst_offset, vm_size_t len)
+void pmap_copy_part_lpage(vm_offset_t src, ppnum_t dst, vm_offset_t dst_offset, vm_size_t len)
 {
-    panic("pmap_copy_part_lpage");
+    assert(dst != vm_page_fictitious_addr);
+    assert(dst_offset <= PAGE_SIZE && len <= PAGE_SIZE - dst_offset);
+    ovbcopy((void *)src,
+            (void *)(phys_to_virt(dst << PAGE_SHIFT) + dst_offset), len);
 }
 
 /**

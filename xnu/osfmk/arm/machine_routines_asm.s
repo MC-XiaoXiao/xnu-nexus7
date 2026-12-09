@@ -49,8 +49,9 @@
  */
 EnterARM(lck_mtx_ilk_unlock)
 #if defined(_ARM_ARCH_7) && !defined(NO_EXCLUSIVES)
-    dmb     ishst
+    dmb     ish
 .Lmutex_ilk_unlock_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r2, [r0]
     bic     r3, r2, #1
     strex   r1, r3, [r0]
@@ -103,9 +104,7 @@ EnterThumb(machine_callstack)
 /**
  * machine_trace_thread
  */
-EnterARM(machine_trace_thread)
-    movs    r0, #0
-    bx      lr
+/* The bounded 32-bit kernel walker lives in machine_routines.c. */
 
 /**
  * machine_trace_thread64

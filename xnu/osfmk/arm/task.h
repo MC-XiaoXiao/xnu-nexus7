@@ -31,6 +31,7 @@
 #define MACHINE_TASK \
 	uint64_t	uexc_range_start; \
 	uint64_t	uexc_range_size; \
-	uint64_t	uexc_handler;
+	uint64_t	uexc_handler; \
+	void *		task_debug;
 
 #endif

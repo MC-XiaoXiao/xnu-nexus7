@@ -100,10 +100,20 @@
 /*
  * ARM atomic function helper macro.
  */
+#if TEGRA30_CPU_ERRATA && defined(_ARM_ARCH_7)
+/* A9 782772: finish Strongly Ordered writes before a potentially
+ * mis-speculated exclusive access. A store-only DMB is insufficient for
+ * the following LDREX. Apply at every retry entry as well. */
+#define ARM_EXCLUSIVE_BARRIER dmb sy
+#else
+#define ARM_EXCLUSIVE_BARRIER
+#endif
+
 #define AtomicMachine(name, instr)  \
     EnterARM(hw_atomic_ ##name)     \
         mov     r12, r0         ;   \
     try_ ##name:                ;   \
+        ARM_EXCLUSIVE_BARRIER  ;   \
         ldrex   r0, [r12]       ;   \
         instr   r0, r0, r1      ;   \
         strex   r3, r0, [r12]   ;   \

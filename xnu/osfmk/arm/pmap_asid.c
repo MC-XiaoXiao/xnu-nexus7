@@ -283,6 +283,7 @@ void    pmap_asid_activate(pmap_t tpmap, int ccpu) {
         asid_conflict = ((last_pmap != NULL) &&(tpmap != last_pmap));
     }
     if (__improbable(pending_flush || asid_conflict)) {
+        arm_tlb_flushID_ASID_local(new_asid);
         pmap_asid_validate_cpu(tpmap, ccpu);
     }
     /* Consider making this a unique id */
@@ -295,9 +296,8 @@ void    pmap_asid_activate(pmap_t tpmap, int ccpu) {
     if (!pending_flush) {
         pending_flush = (tpmap->pmap_asid_coherency_vector[ccpu] != 0);
         if (__improbable(pending_flush != 0)) {
+            arm_tlb_flushID_ASID_local(new_asid);
             pmap_asid_validate_cpu(tpmap, ccpu);
-            tpmap->pm_asid = new_asid;
-            kprintf("pending_flush not needed, handle this! new_asid: %x\n", new_asid);
         }
     }
     cpu_datap(ccpu)->cpu_pmap_asid_coherentp = &(tpmap->pmap_asid_coherency_vector[ccpu]);

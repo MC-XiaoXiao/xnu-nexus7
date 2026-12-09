@@ -209,7 +209,13 @@ EnterARM(cache_initialize)
      * Other ARMv7 implementations must not inherit this CP15 policy. */
 #if defined(_ARM_ARCH_7) && __ARM_PROCESSOR_CLASS_CORTEX_A9__
     mrc     p15, 0, r0, c1, c0, 1
+#if TEGRA30_CPU_ERRATA
+    /* Cortex-A9 r2p9 erratum 751473 (ARM UAN 0007D): keep automatic
+     * data prefetch disabled, including this later CPU0 initialization. */
+    bic     r0, r0, #6
+#else
     orr     r0, r0, #(1 << 1)
+#endif
 
 #if __ARM_PROCESSOR_CLASS_QUALCOMM_A9__
     /* Preserve the legacy Qualcomm CPU profile's coherency setup. */

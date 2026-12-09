@@ -64,19 +64,23 @@
  * ARM machine routines
  */
 
+#include <arm/arch.h>
 #include <arm/machine_routines.h>
-#include <arm/mp.h>
 #include <arm/io_map_entries.h>
 #include <arm/cpu_affinity.h>
+#include <arm/mp.h>
+#include <libkern/OSAtomic.h>
 #include <mach/processor.h>
 #include <kern/processor.h>
-#include <kern/clock.h>
 #include <kern/machine.h>
+#include <kern/clock.h>
+#include <arm/misc_protos.h>
 #include <kern/cpu_data.h>
 #include <kern/cpu_number.h>
 #include <kern/thread.h>
 
 #include <vm/pmap.h>
+#include <vm/vm_page.h>
 
 #include <arm/trap.h>
 #include <mach/vm_param.h>
@@ -140,7 +144,7 @@ vm_offset_t ml_stack_remaining(void)
 /**
  * ml_init_interrupt
  *
- * Set interrupts enabled to true.
+ * Preserve the caller's interrupt mask during CPU initialization.
  */
 void ml_init_interrupt(void)
 {
@@ -180,10 +184,17 @@ void ml_cpu_down(void)
  * Get the cpu memory size based on the level requested.
  * 0 == ram, 1 == L1 cache, 2 == L2 cache, ect.
  */
+extern int arm_pdcache_line_size, arm_picache_line_size, arm_pdcache_size, arm_picache_size;
+extern int arm_pcache_unified;
+
 uint64_t ml_cpu_cache_size(unsigned int level)
 {
     if (level == 0) {
         return machine_info.max_mem;
+    } else if (level == 1 && arm_processor_id.cache_levels[0].size == 0) {
+        /* Legacy CP15 discovery publishes L1 data/unified geometry in
+         * these globals rather than the ARMv7 cache-level table. */
+        return arm_pdcache_size;
     } else if ( 1 <= level && level <= MAX_CACHE_DEPTH) {
         return arm_processor_id.cache_levels[level - 1].size;
     } else {
@@ -342,13 +353,11 @@ kern_return_t ml_processor_register(cpu_id_t cpu_id,
     return KERN_SUCCESS;
 }
 
-/*
- * Stubbed.
- */
+/* iOS6 ARM leaves network workloop policy to the generic scheduler; the
+ * x86-specific one-point priority adjustment does not apply here. */
 void ml_thread_policy(__unused thread_t thread, __unused unsigned policy_id,
                       __unused unsigned policy_info)
 {
-
 }
 
 int ml_get_max_affinity_sets(void)
@@ -366,18 +375,29 @@ vm_offset_t ml_static_ptovirt(vm_offset_t paddr)
     return phys_to_virt(paddr);
 }
 
-void ml_get_power_state(boolean_t * icp, boolean_t * pidlep)
+/* Number of CPUs inside the scheduler's platform-idle interval. */
+volatile uint32_t cpu_idle_count;
+
+void ml_get_power_state(boolean_t *icp, boolean_t *pidlep)
 {
-    *pidlep = FALSE;
+    *icp = ml_at_interrupt_context();
+    *pidlep = (cpu_idle_count == real_ncpus);
 }
 
 void machine_track_platform_idle(boolean_t entry)
 {
-    return;
+    OSMemoryBarrier();
+    if (entry)
+        (void)OSIncrementAtomic(&cpu_idle_count);
+    else
+        (void)OSDecrementAtomic(&cpu_idle_count);
+    OSMemoryBarrier();
 }
 
 void ml_static_mfree(vm_offset_t vaddr, vm_size_t size)
 {
+#if BOARD_CONFIG_QSD8250_LEO
+
     addr64_t vaddr_cur;
     ppnum_t ppn;
     uint32_t freed_pages = 0;
@@ -406,6 +426,42 @@ void ml_static_mfree(vm_offset_t vaddr, vm_size_t size)
 
 #if DEBUG
     kprintf("ml_static_mfree: Released 0x%x pages at VA %p, size:0x%llx, last ppn: 0x%x\n", freed_pages, (void *)vaddr, (uint64_t)size, ppn);
+#endif
+
+#else
+    uint64_t end = ((uint64_t)vaddr + size) & ~(uint64_t)PAGE_MASK;
+    uint64_t at;
+    ppnum_t pn;
+    vm_offset_t linear;
+    unsigned int freed_pages = 0;
+
+    if (vaddr < VM_MIN_KERNEL_ADDRESS || end > (1ULL << 32))
+        return;
+    assert(!(vaddr & PAGE_MASK));
+    for (at = vaddr; at < end; at += PAGE_SIZE) {
+        pn = pmap_find_phys(kernel_pmap, at);
+        if (!pn || !pmap_claim_bootstrap_page(pn))
+            continue;
+        if (ml_static_protect((vm_offset_t)at, PAGE_SIZE,
+                              VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS)
+            panic("ml_static_mfree: cannot restore static page protections");
+        linear = ml_static_ptovirt(pn << PAGE_SHIFT);
+        if (linear != (vm_offset_t)at &&
+            ml_static_protect(linear, PAGE_SIZE,
+                              VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS)
+            panic("ml_static_mfree: cannot restore physical-linear protections");
+        /* The physical-linear mapping persists for VM page access. */
+        vm_page_create(pn, pn + 1);
+        freed_pages++;
+    }
+    if (freed_pages) {
+        vm_page_lockspin_queues();
+        assert(vm_page_wire_count >= freed_pages);
+        assert(vm_page_wire_count_initial >= freed_pages);
+        vm_page_wire_count -= freed_pages;
+        vm_page_wire_count_initial -= freed_pages;
+        vm_page_unlock_queues();
+    }
 #endif
 }
 
@@ -461,6 +517,43 @@ vm_size_t ml_nofault_copy(vm_offset_t virtsrc, vm_offset_t virtdst, vm_size_t si
     return nbytes;
 }
 
+/* Legacy stackshot records contain (PC, frame pointer) pairs. A blocked
+ * thread's Switch_context registers are stable while KDP stops the CPUs.
+ * Continuation threads have relinquished their stack; user stacks require
+ * a separate pmap-aware walker and remain unsupported here. */
+int machine_trace_thread(thread_t thread, char *tracepos, char *tracebound,
+                         int nframes, boolean_t user_p)
+{
+    arm_saved_state_t saved;
+    vm_offset_t bottom, top, frame;
+    char *start = tracepos;
+    if (user_p || !thread || thread == current_thread() ||
+        thread->continuation || !thread->kernel_stack || !thread->machine.iss ||
+        tracepos > tracebound || nframes <= 0)
+        return 0;
+    if (ml_nofault_copy((vm_offset_t)thread->machine.iss,
+                       (vm_offset_t)&saved, sizeof(saved)) != sizeof(saved))
+        return 0;
+    bottom = thread->kernel_stack;
+    top = bottom + KERNEL_STACK_SIZE;
+    frame = saved.r[7];
+    if (nframes > 128) nframes = 128;
+    while (nframes-- && tracebound - tracepos >= 8) {
+        uint32_t pair[2] = {saved.lr, frame};
+        uint32_t link[2];
+        if (!saved.lr || saved.lr < VM_MIN_KERNEL_ADDRESS) break;
+        bcopy(pair, tracepos, sizeof(pair));
+        tracepos += sizeof(pair);
+        if ((frame & 3U) || frame < bottom || frame > top - sizeof(link) ||
+            ml_nofault_copy(frame, (vm_offset_t)link, sizeof(link)) != sizeof(link) ||
+            link[0] <= frame)
+            break;
+        saved.lr = link[1];
+        frame = link[0];
+    }
+    return (int)(tracepos - start);
+}
+
 boolean_t ml_thread_is64bit(thread_t thread)
 {
     return FALSE;
@@ -470,8 +563,6 @@ boolean_t ml_thread_is64bit(thread_t thread)
  *  Routine:        ml_cpu_get_info
  *  Function:
  */
-extern int arm_pdcache_line_size, arm_pdcache_size, arm_picache_size;
-
 void ml_cpu_get_info(ml_cpu_info_t * ml_cpu_info)
 {
     if (ml_cpu_info == 0)
@@ -479,20 +570,24 @@ void ml_cpu_get_info(ml_cpu_info_t * ml_cpu_info)
 
     ml_cpu_info->vector_unit = 1;
 
-    ml_cpu_info->cache_line_size = arm_processor_id.cache_levels[0].linesize;
-
-    ml_cpu_info->l1_icache_size = arm_processor_id.cache_levels[0].size;
-    ml_cpu_info->l1_dcache_size = arm_processor_id.cache_levels[0].size;
+    /* Both cache register formats publish distinct L1 I/D geometry.  A
+     * data/unified cache_levels entry cannot describe a separate I-cache. */
+    ml_cpu_info->cache_line_size = arm_pdcache_line_size != 0 ?
+        (uint32_t)arm_pdcache_line_size : (uint32_t)arm_picache_line_size;
+    ml_cpu_info->l1_icache_size = arm_pcache_unified ? arm_pdcache_size : arm_picache_size;
+    ml_cpu_info->l1_dcache_size = arm_pdcache_size;
 
     ml_cpu_info->l2_settings = (arm_processor_id.cache_levels[1].size > 0) ? 1 : 0;
     ml_cpu_info->l2_cache_size = (arm_processor_id.cache_levels[1].size > 0) ? arm_processor_id.cache_levels[1].size : 0xFFFFFFFF;
 
-    ml_cpu_info->l3_settings = 0;
-    ml_cpu_info->l3_cache_size = 0xFFFFFFFF;
+    ml_cpu_info->l3_settings = (arm_processor_id.cache_levels[2].size > 0) ? 1 : 0;
+    ml_cpu_info->l3_cache_size = (arm_processor_id.cache_levels[2].size > 0) ? arm_processor_id.cache_levels[2].size : 0xFFFFFFFF;
 
     return;
 }
 
+/* Called by the platform during UP CPU registration, before publishing it.
+ * iOS 6 converts the platform's nanosecond idle latency into absolute time. */
 void ml_init_delay_spin_threshold(uint32_t latency_ns)
 {
     nanoseconds_to_absolutetime((uint64_t)latency_ns,
@@ -524,7 +619,15 @@ boolean_t ml_at_interrupt_context(void)
  */
 uint64_t ml_cpu_cache_sharing(unsigned int level)
 {
-    return 1;
+    if (level == 0)
+        return machine_info.max_cpus;
+    if (level == 1 && (arm_pdcache_size || arm_picache_size))
+        return 1;
+    if (level <= MAX_CACHE_DEPTH && arm_processor_id.cache_levels[level - 1].size)
+        /* CPU registration currently supports one CPU. Cache size discovery
+         * alone does not identify sharing domains on a multiprocessor. */
+        return 1;
+    return 0;
 }
 
 /*
@@ -533,7 +636,7 @@ uint64_t ml_cpu_cache_sharing(unsigned int level)
 
 #define ml_phys_read_write_comb_gen(ret, cast, type, suffix)        \
     ret ml_phys_read ##suffix (type paddr) {                        \
-        return (ret)(*(cast*)(phys_to_virt(paddr)));                \
+        return (ret)(*(volatile cast*)(phys_to_virt(paddr)));      \
     }                                                               \
     void ml_phys_write ##suffix (type paddr, ret data) {            \
         (*(volatile cast*)(phys_to_virt(paddr))) = (cast)data;      \
@@ -553,18 +656,24 @@ ml_phys_read_write_comb_gen(unsigned int, unsigned int, addr64_t, _word_64)
 ml_phys_read_write_comb_gen(unsigned long long, unsigned long long, vm_offset_t, _double) 
 ml_phys_read_write_comb_gen(unsigned long long, unsigned long long, addr64_t, _double_64)
 
+/* ARM has no deferred x86-style TLB shootdown queue. pmap invalidates
+ * synchronously with the required barriers (see pmap_flush_tlbs()). */
+void handle_pending_TLB_flushes(void)
+{
+}
+
+/* ARM spin waits do not use the x86 debugger/virtualization timeout policy. */
+boolean_t machine_timeout_suspended(void)
+{
+    return FALSE;
+}
+
+/* XNU 2423 slave_machine_init: cpu_machine_init followed by the clock-list
+ * initialization (inlined clock_init/clock_oldinit in the reference binary).
+ */
 void slave_machine_init(void *machine_param)
 {
     (void)machine_param;
     cpu_machine_init();
     clock_init();
-}
-
-void handle_pending_TLB_flushes(void)
-{
-}
-
-boolean_t machine_timeout_suspended(void)
-{
-    return FALSE;
 }

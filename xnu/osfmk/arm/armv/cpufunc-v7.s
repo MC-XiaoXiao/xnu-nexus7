@@ -50,11 +50,9 @@ ENTRY(arm_context_switch)
 	dsb				@ data synchronization barrier
     orr r0, r0, #0x4a @ Shareable WBWA translation table walks
 	mcr	p15, 0, r0, c2, c0, 0 	@ set the new TTB
-#ifdef MULTIPROCESSOR
-	mcr	p15, 0, r0, c8, c3, 0	@ flush the I+D
-#else
-	mcr	p15, 0, r0, c8, c7, 0	@ flush the I+D
-#endif
+    @ Dispatch changes only this CPU's TTBR. Do not evict every other CPU's
+    @ working set on each context switch; PTE changes use pmap_flush_tlbs.
+	mcr	p15, 0, r0, c8, c7, 0	@ flush local I+D
 	dsb
 	isb
 	bx	lr
@@ -70,6 +68,16 @@ ENTRY(arm_tlb_flushID_ASID)
 	isb
 	bx	lr
 END(arm_tlb_flushID_ASID)
+
+@ Per-CPU ASIDs can denote different pmaps on different CPUs. Reuse must
+@ invalidate locally; address-space updates broadcast a full invalidation.
+ENTRY(arm_tlb_flushID_ASID_local)
+    dsb
+    mcr p15, 0, r0, c8, c7, 2
+    dsb
+    isb
+    bx lr
+END(arm_tlb_flushID_ASID_local)
 
 ENTRY(arm_tlb_flushID)
 	mov r0, #0
@@ -142,6 +150,11 @@ END(arm_drain_writebuf)
 ENTRY_NP(arm_icache_sync_range)
     cmp r1, #0
     bxeq lr
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    push {r4-r6, lr}
+    mov r4, r0
+    mov r5, r1
+#endif
     /* Inclusive last byte, saturating at the end of the address space. */
     sub r1, r1, #1
     adds r1, r0, r1
@@ -154,6 +167,12 @@ ENTRY_NP(arm_icache_sync_range)
     lsl r2, r3, r2
     sub r3, r2, #1
     bic ip, r0, r3
+#if TEGRA30_CPU_ERRATA
+    /* A9 764369: SCU.DIAG[0] plus DSB and a second pass also covers
+     * false sharing with another CPU in a partially maintained line. */
+    mov r6, #2
+.Licache_data_pass:
+#endif
     dsb
 1:
     mcr p15, 0, ip, c7, c10, 1 @ clean D-cache to PoC
@@ -163,6 +182,23 @@ ENTRY_NP(arm_icache_sync_range)
     bhs 1b
     /* Instruction fills must observe the completed data writeback. */
     dsb
+#if TEGRA30_CPU_ERRATA
+    subs r6, r6, #1
+    subne r3, r2, #1
+    bicne ip, r0, r3
+    bne .Licache_data_pass
+#endif
+#if TEGRA30_L2
+    mov r0, r4
+    mov r1, r5
+    mov r2, #0
+    bl _tegra30_l2_range
+    mov r0, r4
+    sub r1, r5, #1
+    adds r1, r0, r1
+    mvncs r1, #0
+    dsb
+#endif
     mrc p15, 0, r2, c0, c0, 1
     and r2, r2, #0xf           @ IminLine, in words
     mov r3, #4
@@ -177,10 +213,16 @@ ENTRY_NP(arm_icache_sync_range)
     bhs 2b
     dsb
     isb
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    pop {r4-r6, pc}
+#else
     bx lr
+#endif
 END(arm_icache_sync_range)
 
 ENTRY(arm_set_context_id)
+	/* A9 754322: finish walks under the old ASID before changing it. */
+	dsb
 	mcr p15, 0, r0, c13, c0, 1
 	isb
 	bx lr
@@ -194,6 +236,11 @@ END(arm_icache_sync_all)
 ENTRY(arm_dcache_wb_range)
     cmp r1, #0
     bxeq lr
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    push {r4-r6, lr}
+    mov r4, r0
+    mov r5, r1
+#endif
     sub r1, r1, #1
     adds r1, r0, r1
     mvncs r1, #0               @ do not wrap maintenance through address zero
@@ -204,6 +251,11 @@ ENTRY(arm_dcache_wb_range)
     sub ip, r2, #1
     bic r0, r0, ip
     bic r1, r1, ip
+#if TEGRA30_CPU_ERRATA
+    mov r6, r0
+    mov r3, #2
+.Ldcache_clean_pass:
+#endif
     dsb
 1:
     mcr p15, 0, r0, c7, c10, 1
@@ -211,13 +263,34 @@ ENTRY(arm_dcache_wb_range)
     addlo r0, r0, r2
     blo 1b
     dsb
+#if TEGRA30_CPU_ERRATA
+    subs r3, r3, #1
+    movne r0, r6
+    bne .Ldcache_clean_pass
+#endif
+#if TEGRA30_L2
+    mov r0, r4
+    mov r1, r5
+    mov r2, #0
+    bl _tegra30_l2_range
+    dsb
+#endif
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    pop {r4-r6, pc}
+#else
     bx lr
+#endif
 END(arm_dcache_wb_range)
 
 /* LINTSTUB: void arm_dcache_wbinv_range(vaddr_t, vsize_t); */
 ENTRY(arm_dcache_wbinv_range)
     cmp r1, #0
     bxeq lr
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    push {r4-r6, lr}
+    mov r4, r0
+    mov r5, r1
+#endif
     sub r1, r1, #1
     adds r1, r0, r1
     mvncs r1, #0               @ do not wrap maintenance through address zero
@@ -228,6 +301,11 @@ ENTRY(arm_dcache_wbinv_range)
     sub ip, r2, #1
     bic r0, r0, ip
     bic r1, r1, ip
+#if TEGRA30_CPU_ERRATA
+    mov r6, r0
+    mov r3, #2
+.Ldcache_flush_pass:
+#endif
     dsb
 1:
     mcr p15, 0, r0, c7, c14, 1
@@ -235,13 +313,34 @@ ENTRY(arm_dcache_wbinv_range)
     addlo r0, r0, r2
     blo 1b
     dsb
+#if TEGRA30_CPU_ERRATA
+    subs r3, r3, #1
+    movne r0, r6
+    bne .Ldcache_flush_pass
+#endif
+#if TEGRA30_L2
+    mov r0, r4
+    mov r1, r5
+    mov r2, #1
+    bl _tegra30_l2_range
+    dsb
+#endif
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    pop {r4-r6, pc}
+#else
     bx lr
+#endif
 END(arm_dcache_wbinv_range)
 
 /* * LINTSTUB: void arm_dcache_inv_range(vaddr_t, vsize_t); */
 ENTRY(arm_dcache_inv_range)
     cmp r1, #0
     bxeq lr
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    push {r4-r6, lr}
+    mov r4, r0
+    mov r5, r1
+#endif
     sub r1, r1, #1
     adds r1, r0, r1
     mvncs r1, #0               @ do not wrap maintenance through address zero
@@ -252,6 +351,11 @@ ENTRY(arm_dcache_inv_range)
     sub ip, r2, #1
     bic r0, r0, ip
     bic r1, r1, ip
+#if TEGRA30_CPU_ERRATA
+    mov r6, r0
+    mov r3, #2
+.Ldcache_invalidate_pass:
+#endif
     dsb
 1:
     mcr p15, 0, r0, c7, c6, 1
@@ -259,31 +363,36 @@ ENTRY(arm_dcache_inv_range)
     addlo r0, r0, r2
     blo 1b
     dsb
+#if TEGRA30_CPU_ERRATA
+    subs r3, r3, #1
+    movne r0, r6
+    bne .Ldcache_invalidate_pass
+#endif
+#if TEGRA30_L2
+    mov r0, r4
+    mov r1, r5
+    mov r2, #2
+    bl _tegra30_l2_range
+    dsb
+#endif
+#if TEGRA30_L2 || TEGRA30_CPU_ERRATA
+    pop {r4-r6, pc}
+#else
     bx lr
+#endif
 END(arm_dcache_inv_range)
 
 
 /* * LINTSTUB: void arm_idcache_wbinv_range(vaddr_t, vsize_t); */
 ENTRY(arm_idcache_wbinv_range)
-	mrc	p15, 1, r2, c0, c0, 0	@ read CCSIDR
-	and	r2, r2, #7		@ get line size (log2(size)-4, 0=16)
-	mov	ip, #16			@ make a bit mask
-	lsl	r2, ip, r2		@ and shift into position
-	sub	ip, r2, #1		@ make into a mask
-	and	r3, r0, ip		@ get offset into cache line
-	add	r1, r1, r3		@ add to length
-	bic	r0, r0, ip		@ clear offset from start.
-	dsb
-1:
-	mcr	p15, 0, r0, c7, c5, 1	@ invalidate the I-Cache line
-	mcr	p15, 0, r0, c7, c14, 1 	@ wb and inv the D-Cache line
-	add	r0, r0, r2
-	subs	r1, r1, r2
-	bhi	1b
-
-	dsb				@ data synchronization barrier
-	isb
-	bx	lr
+    push {r4-r6, lr}
+    mov r4, r0
+    mov r5, r1
+    bl _arm_dcache_wbinv_range
+    mov r0, r4
+    mov r1, r5
+    bl _arm_icache_sync_range
+    pop {r4-r6, pc}
 END(arm_idcache_wbinv_range)
 
 /* * LINTSTUB: void arm_idcache_wbinv_all(void); */
@@ -416,6 +525,11 @@ ENTRY_NP(arm_dcache_wbinv_all)
     mcr     p15, 2, r0, c0, c0, 0  @ restore CSSELR to L1 data/unified
     dsb     sy
     isb     sy
+#if TEGRA30_L2
+    bl _tegra30_l2_flush_all
+    dsb sy
+    isb sy
+#endif
     pop     {r4-r10, pc}
 END(arm_dcache_wbinv_all)
 

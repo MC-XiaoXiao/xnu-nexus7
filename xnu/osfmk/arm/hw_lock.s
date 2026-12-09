@@ -73,6 +73,7 @@ EnterARM(hw_lock_lock)
     IncrementPreemptLevel(r12, r2)
 #ifdef ARM_LOCK_EXCLUSIVES
 hw_lock_acquire_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r0]
     tst     r3, #1
     bne     hw_lock_lock_wait
@@ -116,8 +117,10 @@ _panicString:
 EnterARM(lck_spin_unlock)
 EnterARM(hw_lock_unlock)
 #ifdef ARM_LOCK_EXCLUSIVES
-    dmb     ishst
+    /* Release must order critical-section reads as well as writes. */
+    dmb     ish
 hw_lock_release_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r0]
     bic     r3, r3, #1
     strex   r1, r3, [r0]
@@ -142,6 +145,7 @@ EnterARM(hw_lock_try)
     cpsid   if
 #ifdef ARM_LOCK_EXCLUSIVES
 hw_lock_try_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r0]
     tst     r3, #1
     bne     hw_lock_try_fail
@@ -176,6 +180,7 @@ EnterARM(hw_lock_to)
     IncrementPreemptLevel(r12, r2)
 #ifdef ARM_LOCK_EXCLUSIVES
 hw_lock_to_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r0]
     tst     r3, #1
     bne     hw_lock_to_wait
@@ -204,6 +209,7 @@ hw_lock_mask_to_wait:
     mov     r6, r0
     mov     r8, r1
 hw_lock_to_wait_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r4]
     tst     r3, r10
     bne     hw_lock_to_wait_clock
@@ -271,6 +277,7 @@ EnterARM(lck_rw_lock_shared)
 #endif
     mov     r3, #0xD
 rwlsloop:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r1, [r0]
     ands    r2, r1, r3
     bne     rwlsopt
@@ -320,6 +327,7 @@ EnterARM(lck_rw_lock_exclusive)
     msr         cpsr_cf, r2
 #endif
 rwleloop:
+    ARM_EXCLUSIVE_BARRIER
     ldrex       r1, [r0]
     ands        r2, r1, r3
     bne         rwleslow
@@ -350,13 +358,14 @@ rwleslow:
 EnterARM(lock_done)
 EnterARM(lck_rw_done)
 #ifdef ARM_LOCK_EXCLUSIVES
-    dmb         ishst
+    dmb         ish
 #endif
 #ifdef BOARD_CONFIG_OMAP3530
     mrs         r9, cpsr
     cpsid       if
 #endif
 _lock_done_enter:
+    ARM_EXCLUSIVE_BARRIER
     ldrex       r1, [r0]
     ands        r2, r1, #1
 #ifdef ARM_LOCK_EXCLUSIVES
@@ -426,6 +435,7 @@ lckPanicString:
  */
 EnterARM(lock_read_to_write)
 EnterARM(lck_rw_lock_shared_to_exclusive)
+    ARM_EXCLUSIVE_BARRIER
     ldrex       r1, [r0]
     LoadConstantToReg(0xFFFF0000, r3)
     ands        r2, r1, r3
@@ -471,6 +481,7 @@ EnterARM(lock_write_to_read)
     msr         cpsr_cf, r2
 #endif
 .Lrw_downgrade_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex       r1, [r0]
     ands        r2, r1, #1
 #ifdef ARM_LOCK_EXCLUSIVES
@@ -518,7 +529,7 @@ rwlstePanicString:
  */
 EnterARM(lck_mtx_unlock)
 #ifdef ARM_LOCK_EXCLUSIVES
-    dmb     ishst
+    dmb     ish
 #endif
 #ifdef NO_EXCLUSIVES
     mrs     r9, cpsr
@@ -528,6 +539,7 @@ EnterARM(lck_mtx_unlock)
     mov     r2, #0
     LoadLockHardwareRegister(r12)
 mluloop:
+    ARM_EXCLUSIVE_BARRIER
     ldrex       r1, [r0]
     ands        r3, r1, #3
     bne         lmuslow
@@ -572,6 +584,11 @@ lmu_release_interlock:
     ldmfd       sp!,{r0,r1,r7,lr}
     ldr         r1, [r0]
     and         r3, r1, #2
+#ifdef ARM_LOCK_EXCLUSIVES
+    /* The wakeup callback changed waiter/priority state after the entry
+     * barrier. Publish those writes before releasing the interlock. */
+    dmb         ish
+#endif
     str         r3, [r0]
 lmuret:
 #ifdef ARM_LOCK_EXCLUSIVES
@@ -597,6 +614,7 @@ mlckretry:
     orr     r3, r2, #0xc0
     msr     cpsr_cf, r3
 #endif
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r0]
     movs    r3, r3
     bne     mlckslow
@@ -641,6 +659,9 @@ mlckslow:
     LoadLockHardwareRegister(r12)
     mov     r3, r12
     orrne   r3, r3, #2
+#ifdef ARM_LOCK_EXCLUSIVES
+    dmb     ish              /* publish lock_acquire's waiter accounting */
+#endif
     str     r3, [r0]
 #ifdef ARM_LOCK_EXCLUSIVES
     dmb     ish
@@ -673,6 +694,7 @@ EnterARM(lck_mtx_try_lock)
     msr         cpsr_cf, r3
 #endif
 lmtstart:
+    ARM_EXCLUSIVE_BARRIER
     ldrex       r3, [r0]
     movs        r3, r3
     bne         lmtslow
@@ -701,6 +723,7 @@ lmtslow:
     ldr         r3, [r0]
     bics        r2, r3, #3
     bic         r1, r3, #1
+    dmb         ish
     strne       r1, [r0]
 #else
     IncrementPreemptLevel(r12, r2)
@@ -720,6 +743,9 @@ lmtslow:
     LoadLockHardwareRegister(r12)
     mov         r3, r12
     orrne       r3, r3, #2
+#ifdef ARM_LOCK_EXCLUSIVES
+    dmb         ish         /* publish lock_acquire's waiter accounting */
+#endif
     str         r3, [r0]
 #ifdef ARM_LOCK_EXCLUSIVES
     dmb         ish
@@ -787,6 +813,7 @@ EnterARM(lck_rw_try_lock_shared)
     msr     cpsr_cf, r1
 #endif
 .Lrw_try_shared_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r1, [r0]
     ands    r2, r1, #1
 #ifdef ARM_LOCK_EXCLUSIVES
@@ -845,6 +872,7 @@ EnterARM(lck_rw_try_lock_exclusive)
     msr     cpsr_cf, r1
 #endif
 .Lrw_try_exclusive_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r1, [r0]
     ands    r2, r1, #1
 #ifdef ARM_LOCK_EXCLUSIVES
@@ -897,6 +925,7 @@ EnterARM(hw_lock_bit)
     IncrementPreemptLevel(r9, r2)
 #ifdef ARM_LOCK_EXCLUSIVES
 hw_lock_bit_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r0]
     tst     r3, r12
     bne     hw_lock_bit_wait
@@ -916,6 +945,7 @@ hw_lock_bit_wait:
     bxne    lr
     b       hwlbitpanic
 #else
+    ARM_EXCLUSIVE_BARRIER
     ldrex    r3, [r0]
     orr     r1, r3, r12
     ands    r2, r12, r3
@@ -933,8 +963,9 @@ EnterARM(hw_unlock_bit)
     mov     r12, #1
     mov     r12, r12, lsl r1
 #ifdef ARM_LOCK_EXCLUSIVES
-    dmb     ishst
+    dmb     ish
 hw_unlock_bit_retry:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r0]
     bic     r3, r3, r12
     strex   r1, r3, [r0]

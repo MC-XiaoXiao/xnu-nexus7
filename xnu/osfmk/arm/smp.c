@@ -21,6 +21,11 @@ int arm_cpu_logical[MAX_CPUS] = {0, [1 ... MAX_CPUS-1] = -1};
 uint32_t arm_secondary_ttbr, arm_secondary_sctlr;
 unsigned arm_smp_user_mask, arm_smp_ipi_mask, arm_smp_tick_mask;
 unsigned arm_smp_physical_mask;
+unsigned arm_smp_timer_count(unsigned cpu)
+{
+    cpu_data_t *data = cpu < MAX_CPUS ? cpu_datap(cpu) : NULL;
+    return data ? data->timer_cnt : 0;
+}
 void arm_smp_tick(arm_saved_state_t *state)
 {
     unsigned cpu = get_cpu_number();

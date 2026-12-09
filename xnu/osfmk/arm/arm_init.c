@@ -195,6 +195,10 @@ void arm_init(boot_args * args)
         kprintf("cache: initializing i+dcache ... ");
         cache_initialize();
         kprintf("done\n");
+#if TEGRA30_L2
+        extern void tegra30_l2_init(void);
+        tegra30_l2_init();
+#endif
     }
 
     /*

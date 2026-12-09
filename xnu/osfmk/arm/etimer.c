@@ -36,6 +36,7 @@
 
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <kern/sched.h>
 #include <kern/timer.h>
 #include <kern/timer_queue.h>
 #include <kern/processor.h>
@@ -229,6 +230,10 @@ mpqueue_head_t *timer_queue_assign(uint64_t deadline)
 uint64_t timer_call_slop(uint64_t deadline)
 {
     uint64_t now = mach_absolute_time();
+    thread_t thread = current_thread();
+
+    if (thread != THREAD_NULL && thread->sched_pri >= BASEPRI_RTQUEUES)
+        return 0;
 
     if (deadline > now) {
         return MIN((deadline - now) >> 3, NSEC_PER_MSEC);   /* Min of 12.5% and 1ms */

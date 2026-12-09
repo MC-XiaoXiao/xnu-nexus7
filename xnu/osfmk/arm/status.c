@@ -58,8 +58,13 @@
 
 #define USRSTACK    0x2FE00000
 
+#include <arm/debug.h>
+#include <arm/misc_protos.h>
 #include <arm/ios7_compat.h>
-#if IOS7_COMPAT_PLATFORM
+#include <arm/user_abi.h>
+#if ARM_USER_ABI
+#define LAB_USER_STACK (arm_user_abi_get()->user_stack)
+#elif IOS7_COMPAT_PLATFORM
 static mach_vm_offset_t ios7lab_user_stack(void)
 {
     /* Runtime ABI selector is shared. */
@@ -86,9 +91,6 @@ kern_return_t thread_userstack(thread_t thread, int flavor,
 {
     struct arm_thread_state *state;
 
-    if (!(*user_stack))
-        *user_stack = LAB_USER_STACK;
-
     switch (flavor) {
     case ARM_THREAD_STATE:
         if (count < ARM_THREAD_STATE_COUNT)
@@ -96,6 +98,8 @@ kern_return_t thread_userstack(thread_t thread, int flavor,
 
         state = (struct arm_thread_state *) tstate;
         *user_stack = state->sp ? state->sp : LAB_USER_STACK;
+        if (customstack)
+            *customstack = state->sp != 0;
         break;
     default:
         return (KERN_INVALID_ARGUMENT);
@@ -114,6 +118,7 @@ uint32_t sanitise_cpsr(uint32_t cpsr)
     uint32_t final_cpsr;
 
     final_cpsr = (cpsr) & ~(1 << 9);  /* Data endianness */
+    final_cpsr &= ~(1 << 8);          /* Asynchronous abort mask */
     final_cpsr &= ~(1 << 7);          /* IRQ */
     final_cpsr &= ~(1 << 6);          /* FIQ */
     final_cpsr &= 0xFFFFFFE0;         /* Mode bits */
@@ -178,19 +183,24 @@ kern_return_t machine_thread_get_state(thread_t thr_act, thread_flavor_t flavor,
     switch (flavor) {
     case THREAD_STATE_FLAVOR_LIST:
         {
-            if (*count < 3)
-                return (KERN_INVALID_ARGUMENT);
-
+            /* Flavor discovery follows the selected userspace ABI. */
+            unsigned int flavors = ios7_compat_vmabi_enabled() ? 3 : 4;
+            if (*count < flavors)
+                return KERN_INVALID_ARGUMENT;
             tstate[0] = ARM_THREAD_STATE;
             tstate[1] = ARM_VFP_STATE;
             tstate[2] = ARM_EXCEPTION_STATE;
-            *count = 3;
+            if (flavors == 4)
+                tstate[3] = ARM_DEBUG_STATE;
+            *count = flavors;
 
             break;
         }
 
     case THREAD_STATE_FLAVOR_LIST_NEW:
         {
+            if (!ios7_compat_vmabi_enabled())
+                return KERN_INVALID_ARGUMENT;
             if (*count < 4)
                 return (KERN_INVALID_ARGUMENT);
 
@@ -244,17 +254,22 @@ kern_return_t machine_thread_get_state(thread_t thr_act, thread_flavor_t flavor,
             struct arm_vfp_state *state;
             struct arm_vfp_state *saved_state;
 
-            if (*count < ARM_VFP_STATE_COUNT)
+            /* iOS 6 accepts counts 33..64 for 32 S-register words, but
+             * still accesses FPSCR at the full-state offset (word 64).
+             * It reports count 33 for these requests; counts >=65 transfer
+             * all registers and retain the caller's count. */
+            if (*count < 33)
                 return (KERN_INVALID_ARGUMENT);
 
             state = (struct arm_vfp_state *) tstate;
-            saved_state = (struct arm_vfp_state *) &thr_act->machine.vfp_regs;
+            saved_state = (struct arm_vfp_state *) find_vfp_regs(thr_act);
 
-            for (i = 0; i < 64; i++)
+            for (i = 0; i < (*count <= 64 ? 32 : 64); i++)
                 state->r[i] = saved_state->r[i];
             state->fpscr = saved_state->fpscr;
 
-            *count = ARM_VFP_STATE_COUNT;
+            if (*count <= 64)
+                *count = 33;
 
             break;
         }
@@ -279,6 +294,13 @@ kern_return_t machine_thread_get_state(thread_t thr_act, thread_flavor_t flavor,
         }
     case ARM_DEBUG_STATE:
         {
+            if (*count < ARM_DEBUG_STATE_COUNT)
+                return KERN_INVALID_ARGUMENT;
+            if (thr_act->machine.DebugData == NULL)
+                bzero(tstate, sizeof(arm_debug_state_t));
+            else
+                bcopy(thr_act->machine.DebugData, tstate, sizeof(arm_debug_state_t));
+            *count = ARM_DEBUG_STATE_COUNT;
             break;
         }
     default:
@@ -314,7 +336,7 @@ kern_return_t machine_thread_set_state(thread_t thread, thread_flavor_t flavor,
 
         break;
     case ARM_VFP_STATE:
-        if (count < ARM_VFP_STATE_COUNT) {      /* Is it too short? */
+        if (count < 33) { /* Is it too short? */
             return (KERN_INVALID_ARGUMENT);     /* Yeah, just leave... */
         }
 
@@ -343,6 +365,7 @@ kern_return_t machine_thread_set_state(thread_t thread, thread_flavor_t flavor,
 
             new_state = (struct arm_thread_state *) tstate;
             state = (struct arm_thread_state *) &thread->machine.user_regs;
+            uint32_t old_cpsr = state->cpsr;
 
             state->r[0] = new_state->r[0];
             state->r[1] = new_state->r[1];
@@ -361,7 +384,10 @@ kern_return_t machine_thread_set_state(thread_t thread, thread_flavor_t flavor,
             state->sp = new_state->sp;
             state->lr = new_state->lr;
             state->pc = new_state->pc;
-            state->cpsr = sanitise_cpsr(new_state->cpsr);
+            /* Apple ARM thread_set_state preserves the privileged mode
+             * and A/I/F controls. Keep this port's little-endian policy. */
+            state->cpsr = (sanitise_cpsr(new_state->cpsr) & ~0x1dfU) |
+                          (old_cpsr & 0x1dfU);
 
             break;
         }
@@ -372,9 +398,9 @@ kern_return_t machine_thread_set_state(thread_t thread, thread_flavor_t flavor,
             struct arm_vfp_state *new_state;
 
             new_state = (struct arm_vfp_state *) tstate;
-            state = (struct arm_vfp_state *) &thread->machine.vfp_regs;
+            state = (struct arm_vfp_state *) find_vfp_regs(thread);
 
-            for (i = 0; i < 64; i++)
+            for (i = 0; i < (count <= 64 ? 32 : 64); i++)
                 state->r[i] = new_state->r[i];
             state->fpscr = new_state->fpscr;
 
@@ -382,6 +408,10 @@ kern_return_t machine_thread_set_state(thread_t thread, thread_flavor_t flavor,
         }
     case ARM_EXCEPTION_STATE:
         {
+            /* iOS 6 accepts this flavor after count validation but leaves
+             * the kernel's fault record unchanged. It is observation state. */
+            if (!ios7_compat_vmabi_enabled())
+                break;
             struct arm_exception_state *state;
             struct arm_exception_state *new_state;
 
@@ -395,9 +425,7 @@ kern_return_t machine_thread_set_state(thread_t thread, thread_flavor_t flavor,
             break;
         }
     case ARM_DEBUG_STATE:
-        {
-            break;
-        }
+        return arm_debug_thread_set(thread, (const arm_debug_state_t *)tstate);
     default:
         return (KERN_INVALID_ARGUMENT);
     }
@@ -436,9 +464,10 @@ uint64_t thread_adjuserstack(thread_t thread, int adj)
  *
  * Set the user pc/entrypoint.
  */
-void thread_setentrypoint(thread_t thread, uint32_t entry)
+void thread_setentrypoint(thread_t thread, mach_vm_offset_t entry)
 {
     assert(thread);
+    assert(entry <= UINT32_MAX);
     thread->machine.user_regs.pc = entry;
 
     return;
@@ -491,7 +520,7 @@ void *act_thread_csave(void)
     }
 
     val = ARM_VFP_STATE_COUNT;
-    if (machine_thread_get_state(thr_act, ARM_THREAD_STATE, (thread_state_t) &ic->fs, &val) != KERN_SUCCESS) {
+    if (machine_thread_get_state(thr_act, ARM_VFP_STATE, (thread_state_t) &ic->fs, &val) != KERN_SUCCESS) {
         kfree(ic, sizeof(struct arm_act_context));
         return(NULL);
     }
@@ -580,4 +609,11 @@ void thread_set_wq_state32(thread_t thread, thread_state_t tstate)
     }
 
     return;
+}
+
+/* ARM XNU 2423 reports unsupported BSD single-step requests as KERN_FAILURE.
+ * Hardware breakpoint state is a separate ARM_DEBUG_STATE interface. */
+kern_return_t thread_setsinglestep(thread_t thread, int on)
+{
+    return KERN_FAILURE;
 }

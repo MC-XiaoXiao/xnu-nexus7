@@ -31,6 +31,7 @@
  */
 
 #include <arm/arch.h>
+#include <config_dtrace.h>
 
 #define _genQuoteString(x) #x
 #define genString(x) _genQuoteString(x is not implemented.)
@@ -72,17 +73,6 @@
         .asciz  genString(Function)         ;
 #endif
 
-UNIMPLEMENTED_STUB(_aout_db_init)
-UNIMPLEMENTED_STUB(_aout_db_line_at_pc)
-UNIMPLEMENTED_STUB(_aout_db_lookup)
-UNIMPLEMENTED_STUB(_aout_db_lookup_incomplete)
-UNIMPLEMENTED_STUB(_aout_db_print_completion)
-UNIMPLEMENTED_STUB(_aout_db_search_by_addr)
-UNIMPLEMENTED_STUB(_aout_db_search_symbol)
-UNIMPLEMENTED_STUB(_aout_db_sym_init)
-UNIMPLEMENTED_STUB(_aout_db_symbol_values)
-UNIMPLEMENTED_STUB(_cpu_sleep)
-UNIMPLEMENTED_STUB(_db_inst_load)
 UNIMPLEMENTED_STUB(_fasttrap_pid_getarg)
 UNIMPLEMENTED_STUB(_fasttrap_pid_probe)
 UNIMPLEMENTED_STUB(_fasttrap_return_probe)
@@ -90,47 +80,28 @@ UNIMPLEMENTED_STUB(_fasttrap_tracepoint_init)
 UNIMPLEMENTED_STUB(_fasttrap_tracepoint_install)
 UNIMPLEMENTED_STUB(_fasttrap_tracepoint_remove)
 UNIMPLEMENTED_STUB(_fasttrap_usdt_getarg)
+#if !CONFIG_DTRACE
 UNIMPLEMENTED_STUB(_fbt_invop)
+#endif
+#if !CONFIG_DTRACE
 UNIMPLEMENTED_STUB(_fbt_perfCallback)
+#endif
+#if !CONFIG_DTRACE
 UNIMPLEMENTED_STUB(_fbt_provide_module)
-UNIMPLEMENTED_STUB(_gIOHibernateRestoreStack)
-UNIMPLEMENTED_STUB(_gIOHibernateRestoreStackEnd)
+#endif
+/* Image writer uses these as a byte range, not callable entrypoints.
+ * Keep both boundaries page aligned; four ARM pages match INTSTACK_SIZE.
+ * The restore stack must survive replacement of normal kernel data. */
+.section __HIB,__data
+.align 12
+.globl _gIOHibernateRestoreStack
+_gIOHibernateRestoreStack:
+    .space 16384
+.globl _gIOHibernateRestoreStackEnd
+_gIOHibernateRestoreStackEnd:
+.text
 UNIMPLEMENTED_STUB(_hibernate_machine_entrypoint)
-UNIMPLEMENTED_STUB(_hibernate_newruntime_map)
-UNIMPLEMENTED_STUB(_hibernate_page_list_allocate)
-UNIMPLEMENTED_STUB(_hibernate_page_list_set_volatile)
-UNIMPLEMENTED_STUB(_hibernate_page_list_setall_machine)
-UNIMPLEMENTED_STUB(_hibernate_processor_setup)
 UNIMPLEMENTED_STUB(_hibernate_restore_phys_page)
-UNIMPLEMENTED_STUB(_hibernate_vm_lock)
-UNIMPLEMENTED_STUB(_hibernate_vm_unlock)
-UNIMPLEMENTED_STUB(_kdb_on)
-UNIMPLEMENTED_STUB(_ml_nofault_copydeclare_stub)
+#if !CONFIG_DTRACE
 UNIMPLEMENTED_STUB(_sdt_invop)
-UNIMPLEMENTED_STUB(_tempDTraceTrapHook)
-UNIMPLEMENTED_STUB(_thread_kdb_return)
-
-UNIMPLEMENTED_STUB(_chudxnu_thread_ast)
-UNIMPLEMENTED_STUB(_cpu_exit_wait)
-UNIMPLEMENTED_STUB(_cpuid_cpusubtype)
-UNIMPLEMENTED_STUB(_cpuid_cputype)
-UNIMPLEMENTED_STUB(_dtrace_modload)
-UNIMPLEMENTED_STUB(_dtrace_modunload)
-UNIMPLEMENTED_STUB(_gIOHibernateCurrentHeader)
-UNIMPLEMENTED_STUB(_gIOHibernateDebugFlags)
-UNIMPLEMENTED_STUB(_gIOHibernateHandoffPageCount)
-UNIMPLEMENTED_STUB(_gIOHibernateHandoffPages)
-UNIMPLEMENTED_STUB(_gIOHibernateState)
-UNIMPLEMENTED_STUB(_hibernate_page_bitmap_count)
-UNIMPLEMENTED_STUB(_hibernate_page_bitmap_pin)
-UNIMPLEMENTED_STUB(_hibernate_page_bitset)
-UNIMPLEMENTED_STUB(_hibernate_page_bittst)
-UNIMPLEMENTED_STUB(_hibernate_sum_page)
-UNIMPLEMENTED_STUB(_lockstat_probe)
-UNIMPLEMENTED_STUB(_lockstat_probemap)
-UNIMPLEMENTED_STUB(_machine_processor_shutdown)
-UNIMPLEMENTED_STUB(_machine_task_get_state)
-UNIMPLEMENTED_STUB(_machine_task_set_state)
-UNIMPLEMENTED_STUB(_panic_display_pal_info)
-UNIMPLEMENTED_STUB(_save_kdebug_enable)
-UNIMPLEMENTED_STUB(_thread_setsinglestep)
+#endif

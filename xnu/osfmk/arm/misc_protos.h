@@ -40,6 +40,9 @@
 #include <kern/processor.h>
 #include <arm/cpuid.h>
 
+extern void *find_vfp_regs(thread_t thread);
+extern int copyin_kern(const void *source, void *destination, vm_size_t size);
+
 typedef struct _abort_information_context {
     uint32_t r[13];
     uint32_t sp;
@@ -72,6 +75,9 @@ void panic_arm_backtrace(void *_frame, int nframes, const char *msg,
 void arm_vm_init(uint32_t mem_limit, boot_args * args);
 
 void sleh_abort(void *context, int reason);
+
+void cpu_machine_init(void);
+void cpu_doshutdown(void (*doshutdown)(processor_t), processor_t processor);
 
 void cache_initialize(void);
 

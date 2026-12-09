@@ -62,6 +62,7 @@ __private_extern__ unsigned int _MachineStateCount[];
  * as the PCB.
  */
 struct machine_thread {
+    arm_debug_state_t *DebugData;
     arm_saved_state_t *iss;
 
     arm_saved_state_t *uss;

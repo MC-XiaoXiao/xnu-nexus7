@@ -101,6 +101,11 @@ ENTRY(arm_tlb_flushID_ASID)
 	RET
 END(arm_tlb_flushID_ASID)
 
+/* ARMv6 has no supported per-ASID path here; invalidate locally in full. */
+ENTRY(arm_tlb_flushID_ASID_local)
+    b _arm_tlb_flushID
+END(arm_tlb_flushID_ASID_local)
+
 ENTRY(arm_setttb)
 	cmp	r1, #0
 	mcrne	p15, 0, r0, c7, c10, 4	/* drain the write buffer */

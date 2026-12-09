@@ -100,6 +100,7 @@ extern uint32_t intstack[];     /* bottom */
 
 struct processor BootProcessor;
 cpu_data_t cpu_data_master;
+/* Writable CPU directory, indexed by logical CPU number. */
 cpu_data_t *cpu_data_ptr[MAX_CPUS] = { &cpu_data_master };
 
 enum cpu_class {
@@ -509,34 +510,50 @@ void get_cachetype_cp15()
                 type == CACHE_SEP_CACHE) {
                 sel = i << 1;
                 __asm __volatile("mcr p15, 2, %0, c0, c0, 0"::"r"(sel));
-#ifdef BOARD_CONFIG_QSD8250_LEO
+#if defined(_ARM_ARCH_7)
                 __asm __volatile("isb sy" ::: "memory");
 #endif
                 __asm __volatile("mrc p15, 1, %0, c0, c0, 0":"=r"(csize));
                 arm_cache_type[sel] = csize;
+                if (i == 0) {
+                    arm_pdcache_line_size = 1U << (CPUV7_CT_xSIZE_LEN(csize) + 4);
+                    arm_pdcache_ways = CPUV7_CT_xSIZE_ASSOC(csize) + 1;
+                    arm_pdcache_size = arm_pdcache_line_size * arm_pdcache_ways *
+                        (CPUV7_CT_xSIZE_SET(csize) + 1);
+                    if (type == CACHE_UNI_CACHE) {
+                        arm_picache_line_size = arm_pdcache_line_size;
+                        arm_picache_ways = arm_pdcache_ways;
+                        arm_picache_size = arm_pdcache_size;
+                    }
+                }
                 arm_dcache_align = 1 << (CPUV7_CT_xSIZE_LEN(csize) + 4);
                 arm_dcache_align_mask = arm_dcache_align - 1;
             }
             if (type == CACHE_ICACHE || type == CACHE_SEP_CACHE) {
                 sel = (i << 1) | 1;
                 __asm __volatile("mcr p15, 2, %0, c0, c0, 0"::"r"(sel));
-#ifdef BOARD_CONFIG_QSD8250_LEO
+#if defined(_ARM_ARCH_7)
                 __asm __volatile("isb sy" ::: "memory");
 #endif
                 __asm __volatile("mrc p15, 1, %0, c0, c0, 0":"=r"(csize));
                 arm_cache_type[sel] = csize;
+                if (i == 0) {
+                    arm_picache_line_size = 1U << (CPUV7_CT_xSIZE_LEN(csize) + 4);
+                    arm_picache_ways = CPUV7_CT_xSIZE_ASSOC(csize) + 1;
+                    arm_picache_size = arm_picache_line_size * arm_picache_ways *
+                        (CPUV7_CT_xSIZE_SET(csize) + 1);
+                }
             }
             i++;
             clevel >>= 3;
         }
-#ifdef BOARD_CONFIG_QSD8250_LEO
+#if defined(_ARM_ARCH_7)
         sel = 0;
         __asm __volatile("mcr p15, 2, %0, c0, c0, 0"::"r"(sel));
         __asm __volatile("isb sy" ::: "memory");
 #endif
     } else {
-        if ((ctype & CPU_CT_S) == 0)
-            arm_pcache_unified = 1;
+        arm_pcache_unified = ((ctype & CPU_CT_S) == 0);
 
         /*
          * If you want to know how this code works, go read the ARM ARM.
@@ -549,28 +566,37 @@ void get_cachetype_cp15()
             multiplier = (isize & CPU_CT_xSIZE_M) ? 3 : 2;
             arm_picache_line_size = 1U << (CPU_CT_xSIZE_LEN(isize) + 3);
             if (CPU_CT_xSIZE_ASSOC(isize) == 0) {
-                if (isize & CPU_CT_xSIZE_M)
+                if (isize & CPU_CT_xSIZE_M) {
                     arm_picache_line_size = 0;  /* not present */
-                else
+                    arm_picache_ways = 0;
+                } else
                     arm_picache_ways = 1;
             } else {
                 arm_picache_ways = multiplier << (CPU_CT_xSIZE_ASSOC(isize) - 1);
             }
-            arm_picache_size = multiplier << (CPU_CT_xSIZE_SIZE(isize) + 8);
+            arm_picache_size = arm_picache_line_size ?
+                multiplier << (CPU_CT_xSIZE_SIZE(isize) + 8) : 0;
         }
 
         dsize = CPU_CT_DSIZE(ctype);
         multiplier = (dsize & CPU_CT_xSIZE_M) ? 3 : 2;
         arm_pdcache_line_size = 1U << (CPU_CT_xSIZE_LEN(dsize) + 3);
         if (CPU_CT_xSIZE_ASSOC(dsize) == 0) {
-            if (dsize & CPU_CT_xSIZE_M)
+            if (dsize & CPU_CT_xSIZE_M) {
                 arm_pdcache_line_size = 0;  /* not present */
-            else
+                arm_pdcache_ways = 0;
+            } else
                 arm_pdcache_ways = 1;
         } else {
             arm_pdcache_ways = multiplier << (CPU_CT_xSIZE_ASSOC(dsize) - 1);
         }
-        arm_pdcache_size = multiplier << (CPU_CT_xSIZE_SIZE(dsize) + 8);
+        arm_pdcache_size = arm_pdcache_line_size ?
+            multiplier << (CPU_CT_xSIZE_SIZE(dsize) + 8) : 0;
+        if (arm_pcache_unified) {
+            arm_picache_line_size = arm_pdcache_line_size;
+            arm_picache_ways = arm_pdcache_ways;
+            arm_picache_size = arm_pdcache_size;
+        }
 
         arm_dcache_align = arm_pdcache_line_size;
 
@@ -580,7 +606,7 @@ void get_cachetype_cp15()
             CPU_CT_xSIZE_ASSOC(dsize) - CPU_CT_xSIZE_LEN(dsize);
 
  out:
-        arm_dcache_align_mask = arm_dcache_align - 1;
+        arm_dcache_align_mask = arm_dcache_align ? arm_dcache_align - 1 : 0;
     }
 }
 
@@ -769,9 +795,11 @@ void identify_arm_cpu(void)
                 linesize = 1 << (CPUV7_CT_xSIZE_LEN(reg) + 4);
                 size = (ways * sets * linesize) / 1024;
 
-                arm_processor_id.cache_levels[i].linesize = linesize;
-                arm_processor_id.cache_levels[i].ways = ways;
-                arm_processor_id.cache_levels[i].size = (ways * sets * linesize);
+                if (i < MAX_CACHE_DEPTH) {
+                    arm_processor_id.cache_levels[i].linesize = linesize;
+                    arm_processor_id.cache_levels[i].ways = ways;
+                    arm_processor_id.cache_levels[i].size = (ways * sets * linesize);
+                }
 
                 if (type == CACHE_UNI_CACHE)
                     kprintf(" %dKB/%dB %d-way unified cache", size, linesize, ways);
@@ -842,6 +870,7 @@ void cpu_bootstrap(void)
     cpu_data_master.cpu_this = &cpu_data_master;
     cpu_data_master.cpu_processor = &BootProcessor;
     cpu_data_master.cpu_int_stack_top = (vm_offset_t)intstack_top;
+    cpu_data_master.cpu_idle_latency = 0;
 }
 
 /**
@@ -964,15 +993,13 @@ processor_t current_processor(void)
 /**
  * cpu_to_processor
  *
- * Return the procesor_t for a specified processor. Please don't
- * do bad things. 
- *
- * This function needs validation to ensure that the cpu data accessed
- * isn't null/exceeding buffer boundaries. 
+ * Return the processor for a registered logical CPU, validating the
+ * directory index before dereferencing its CPU data.
  */
 processor_t cpu_to_processor(int cpu)
 {
-    assert(cpu_datap(cpu) != NULL);
+    if ((unsigned int)cpu >= MAX_CPUS || cpu_datap(cpu) == NULL)
+        panic("cpu_to_processor: invalid CPU %d", cpu);
     return cpu_datap(cpu)->cpu_processor;
 }
 
@@ -1054,23 +1081,80 @@ kern_return_t cpu_control(int slot_num, processor_info_t info, unsigned int coun
 kern_return_t cpu_info(processor_flavor_t flavor, int slot_num, processor_info_t info,
                        unsigned int *count)
 {
-    kprintf("cpu_info(%d,%d,%p,%p) not implemented\n", flavor, slot_num, info, count);
-    return (KERN_FAILURE);
+    processor_cpu_stat_t stat = (processor_cpu_stat_t)info;
+    cpu_data_t *cdp;
+
+    if (flavor != PROCESSOR_CPU_STAT || *count < PROCESSOR_CPU_STAT_COUNT)
+        return KERN_FAILURE;
+    if (slot_num < 0 || slot_num >= MAX_CPUS || cpu_datap(slot_num) == NULL)
+        return KERN_INVALID_ARGUMENT;
+    cdp = cpu_datap(slot_num);
+    /* Individual counters are snapshots; interrupts may advance between reads. */
+    stat->irq_ex_cnt = cdp->irq_ex_cnt;
+    stat->ipi_cnt = cdp->ipi_cnt;
+    stat->timer_cnt = cdp->timer_cnt;
+    stat->undef_ex_cnt = cdp->undef_ex_cnt;
+    stat->unaligned_cnt = cdp->unaligned_cnt;
+    stat->vfp_cnt = cdp->vfp_cnt;
+    stat->vfp_shortv_cnt = cdp->vfp_shortv_cnt;
+    stat->data_ex_cnt = cdp->data_ex_cnt;
+    stat->instr_ex_cnt = cdp->instr_ex_cnt;
+    *count = PROCESSOR_CPU_STAT_COUNT;
+    return KERN_SUCCESS;
 }
 
 void cpu_machine_init(void)
 {
     cpu_data_t *cdp = current_cpu_datap();
 
+    cdp->cpu_sleep_token = 0;
     PE_cpu_machine_init(cdp->cpu_id, FALSE);
     cdp->cpu_running = TRUE;
     ml_init_interrupt();
 }
 
+/* Match the reference ARM shutdown acknowledgement, distinct from
+ * cpu_running: cpu_doshutdown clears that before processor_offline runs. */
+#define ARM_CPU_SLEEP_TOKEN 0x50535553U
+
+void cpu_sleep(void)
+{
+    cpu_data_t *cdp = current_cpu_datap();
+
+    (void)ml_set_interrupts_enabled(FALSE);
+    (void)find_vfp_regs(current_thread());
+    /* Retire any user translation root before the platform powers down,
+     * including platforms that retain TTBR0 across kernel-thread dispatch. */
+    arm_context_switch(kernel_pmap->pm_l1_phys);
+#if defined(_ARM_ARCH_7)
+    set_mmu_ttbcr(0);
+#endif
+    arm_set_context_id(0);
+    cdp->user_pmap = PMAP_NULL;
+    PE_cpu_machine_quiesce(cdp->cpu_id);
+    cdp->cpu_sleep_token = ARM_CPU_SLEEP_TOKEN;
+    arm_dcache_wbinv_all();
+    arm_drain_writebuf();
+    PE_cpu_halt(cdp->cpu_id);
+    panic("cpu_sleep: platform halt returned");
+}
+
+void cpu_exit_wait(int cpu)
+{
+    cpu_data_t *cdp;
+
+    /* The boot CPU's sleep path does not acknowledge a secondary exit. */
+    if (cpu == master_cpu)
+        return;
+    if (cpu < 0 || cpu >= MAX_CPUS || (cdp = cpu_datap(cpu)) == NULL)
+        panic("cpu_exit_wait: invalid CPU %d", cpu);
+    while (cdp->cpu_sleep_token != ARM_CPU_SLEEP_TOKEN) {
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
 kern_return_t cpu_start(int cpu)
 {
-    kern_return_t ret;
-
     if (cpu == cpu_number()) {
         cpu_machine_init();
         return KERN_SUCCESS;
@@ -1082,6 +1166,35 @@ kern_return_t cpu_start(int cpu)
 
 kern_return_t cpu_info_count(processor_flavor_t flavor, unsigned int *count)
 {
+    if (flavor == PROCESSOR_CPU_STAT) {
+        *count = PROCESSOR_CPU_STAT_COUNT;
+        return KERN_SUCCESS;
+    }
     *count = 0;
     return KERN_FAILURE;
+}
+
+/* KDP uses the same machine type information as processor_info(). */
+cpu_type_t cpuid_cputype(void)
+{
+    return cpu_type();
+}
+
+cpu_subtype_t cpuid_cpusubtype(void)
+{
+    return cpu_subtype();
+}
+
+/* Called only after Shutdown_context has switched to the interrupt stack.
+ * XNU 2423 clears the running/signalling state before processor_offline.
+ * This port currently has no IPI delivery implementation (single CPU only).
+ */
+void cpu_doshutdown(void (*doshutdown)(processor_t), processor_t processor)
+{
+    cpu_data_t *cdp = current_cpu_datap();
+    cdp->cpu_running = FALSE;
+    cdp->cpu_signals = 0;
+    cdp->cpu_prior_signals = 0;
+    doshutdown(processor);
+    panic("cpu_doshutdown: processor shutdown callback returned");
 }

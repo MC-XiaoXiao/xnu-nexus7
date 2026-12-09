@@ -39,6 +39,8 @@
 #include <arm/misc_protos.h>
 
 boolean_t do_power_save = TRUE;
+/* Debug tracing state saved by platform sleep code; this is data, not code. */
+unsigned int save_kdebug_enable;
 
 void thread_tell_urgency(int urgency, uint64_t rt_period, uint64_t rt_deadline)
 {

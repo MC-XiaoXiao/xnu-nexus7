@@ -95,6 +95,24 @@ EnterARM(Switch_context)
 
     bx      lr
 
+/* Apple ARM shutdown context protocol (XNU 2423 Shutdown_context).
+ * Save the same integer register frame consumed by Switch_context, then
+ * abandon the caller's stack before processor_offline dispatches that thread.
+ * VFP state was saved by machine_processor_shutdown in C.
+ */
+EnterARM(Shutdown_context)
+    LoadThreadRegister(r2)
+    ldr     r3, [r2, TH_PCB_ISS]
+    add     r3, r3, #16
+    stmia   r3!, {r4-lr}
+    cpsid   if
+    ldr     r12, [r2, MACHINE_THREAD_CPU_DATA]
+    ldr     sp, [r12, CPU_INT_STACK_TOP]
+#ifdef _ARM_ARCH_7
+    clrex
+#endif
+    b       _cpu_doshutdown
+
 /**
  * machine_load_context
  *

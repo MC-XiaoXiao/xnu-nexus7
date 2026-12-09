@@ -62,6 +62,10 @@
  */
 
 #include <mach/mach_types.h>
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+#include <pexpert/pexpert.h>
+#include <sys/syscall.h>
+#endif
 #include <mach/exception.h>
 
 #include <kern/task.h>
@@ -209,69 +213,7 @@ ios7lab_syslogd_io_enter(struct proc *p, unsigned int code, void *arguments)
 
 #endif
 
-#if IOS7_COMPAT_PLATFORM
-/* Original iOS7 ARM psynch stubs save16bytes and expose r0..r6 only.
- * Their remaining4 argument words stay at the caller stack+12, hence
- * saved userSP+28. Native register layout and generated structs already
- * agree: do not reorder sequence words or alter synchronization semantics. */
-static int
-ios7lab_psynch_stack_tail(uint32_t code, uint32_t userSP,
-                         uint32_t *arguments, unsigned argumentWords)
-{
-    uint32_t tail[4];
-    int error;
-    if (code != 303 && code != 304 && code != 305) return 0;
-    if (argumentWords != 11) return EINVAL;
-    if ((userSP & 3U) || userSP > 0xffffffffU - 44U) return EFAULT;
-    error = copyin((user_addr_t)(userSP + 28U), tail, sizeof(tail));
-    if (error) return error;
-    memcpy(arguments + 7, tail, sizeof(tail));
-    return 0;
-}
 
-
-/* Scoped legacy event-queue compatibility: a real kqueue and CLOEXEC,
- * intentionally without fd-guard enforcement, as in the accepted QEMU path. */
-static int
-ios7lab_guarded_kqueue(struct proc *p, user_addr_t guard_addr,
-                      uint32_t guard_flags, int32_t *retval)
-{
-    uint64_t guard;
-    int error, queue_fd, ignored = 0;
-    struct fcntl_args fdflags;
-    struct close_args closeargs;
-    static unsigned int logs = 0;
-
-    /* Original 2422 ABI requires GUARD_DUP and accepts only bits 0..3. */
-    if (!(guard_flags & 2U) || (guard_flags & ~15U))
-        return EINVAL;
-    error = copyin(guard_addr, &guard, sizeof(guard));
-    if (error)
-        return error;
-    if (!guard)
-        return EINVAL;
-    error = kqueue(p, NULL, retval);
-    if (error)
-        return error;
-    queue_fd = *retval;
-    bzero(&fdflags, sizeof(fdflags));
-    fdflags.fd = queue_fd;
-    fdflags.cmd = F_SETFD;
-    fdflags.arg = FD_CLOEXEC;
-    error = fcntl(p, &fdflags, &ignored);
-    if (error) {
-        bzero(&closeargs, sizeof(closeargs));
-        closeargs.fd = queue_fd;
-        (void)close(p, &closeargs, &ignored);
-        *retval = 0;
-        return error;
-    }
-    if (logs++ < 24)
-        printf("IOS7LAB guarded_kqueue pid=%d fd=%d flags=%x real-queue cloexec guard-enforcement-bypassed\n",
-               p->p_pid, queue_fd, guard_flags);
-    return 0;
-}
-#endif
 
 /*
  * Function:	unix_syscall
@@ -280,6 +222,33 @@ ios7lab_guarded_kqueue(struct proc *p, user_addr_t guard_addr,
  *
  * Outputs:	none
  */
+static int
+unix_syscall_copy_args(arm_saved_state_t *state, struct uthread *uthread,
+                       int arg_count, boolean_t shift_args)
+{
+    unsigned int first = shift_args ? 1 : 0;
+    unsigned int register_count = 7 - first;
+    unsigned int capacity = sizeof(uthread->uu_arg) / sizeof(uthread->uu_arg[0]);
+    unsigned int count;
+
+    /* Apple's indirect entry reserves two argument words in the maximum. */
+    if (arg_count < 0 || (unsigned int)arg_count > capacity - 2 * first)
+        return EINVAL;
+    count = (unsigned int)arg_count;
+    if (count < register_count)
+        register_count = count;
+    bcopy(&state->r[first], uthread->uu_arg, register_count * sizeof(uint32_t));
+    if (count > register_count) {
+        unsigned int bytes = (count - register_count) * sizeof(uint32_t);
+        /* The ARM libc syscall stub leaves its stacked arguments at SP+28. */
+        if (state->sp > 0xffffffffU - 28U - (bytes - 1U))
+            return EFAULT;
+        return copyin((user_addr_t)state->sp + 28U,
+                      &uthread->uu_arg[register_count], bytes);
+    }
+    return 0;
+}
+
 void unix_syscall(arm_saved_state_t * state)
 {
     thread_t thread;
@@ -346,37 +315,10 @@ void unix_syscall(arm_saved_state_t * state)
 #if defined(BOARD_CONFIG_QSD8250_LEO)
     ios7leo_frontier_bsd_entry(state,code);
 #endif
-#if IOS7_COMPAT_PLATFORM
-    boolean_t lab_guarded_queue = code == 443 && ios7_compat_vmabi_enabled();
-#endif
 
-    if (callp->sy_narg) {
-        int arg_count = callp->sy_narg;
-        if (!shift_args) {
-            int i;
-            for (i = 0; i < 12; i++) {
-                uthread->uu_arg[i] = state->r[i];
-                if (i == (arg_count))
-                    break;
-            }
-        } else {
-            int i;
-            for (i = 0; i < 11; i++) {
-                uthread->uu_arg[i] = state->r[i + 1];
-                if (i == (arg_count))
-                    break;
-            }
-        }
-    }
+    if (unix_syscall_copy_args(state, uthread, callp->sy_narg, shift_args))
+        callp = &sysent[63];
 
-#if IOS7_COMPAT_PLATFORM
-    int lab_psynch_argument_error = 0;
-    if (!shift_args && (code == 303 || code == 304 || code == 305) &&
-        ios7_compat_vmabi_enabled()) {
-        lab_psynch_argument_error = ios7lab_psynch_stack_tail((uint32_t)code,
-            state->sp, (uint32_t *)uthread->uu_arg, (unsigned)callp->sy_narg);
-    }
-#endif
 
     /*
      * Set return values
@@ -389,6 +331,30 @@ void unix_syscall(arm_saved_state_t * state)
     unsigned int lab_syslog_io_index = ios7lab_syslogd_io_enter(p, code, (void *)uthread->uu_arg);
 #endif
     AUDIT_SYSCALL_ENTER(code, p, uthread);
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    static unsigned int nexus7_trace_count;
+    static unsigned int nexus7_process_trace_count[32];
+    int nexus7_trace_enabled = 0;
+    boolean_t nexus7_trace = nexus7_trace_count < 4096 &&
+        PE_parse_boot_argn("nexus7_trace_user", &nexus7_trace_enabled, sizeof(nexus7_trace_enabled)) &&
+        nexus7_trace_enabled && (nexus7_trace_enabled != 2 ? nexus7_trace_count < 192 :
+        (p->p_pid > 0 && p->p_pid < 32 && nexus7_process_trace_count[p->p_pid] < 1024 &&
+         code != SYS_sigaction && code != SYS_getuid && code != SYS_close));
+    if (nexus7_trace) {
+        ++nexus7_trace_count;
+        if (p->p_pid > 0 && p->p_pid < 32)
+            ++nexus7_process_trace_count[p->p_pid];
+        printf("[nexus7-syscall] pid=%d %s code=%u args=%x,%x,%x,%x,%x,%x\n",
+               p->p_pid, p->p_comm, code, state->r[0], state->r[1], state->r[2],
+               state->r[3], state->r[4], state->r[5]);
+        if (code == 5 || code == 398 || code == 59 || code == 338 || code == 340 || code == 33) {
+            char path[192] = { 0 };
+            size_t copied;
+            if (!copyinstr((user_addr_t)state->r[0], path, sizeof(path), &copied))
+                printf("[nexus7-syscall] path=%s\n", path);
+        }
+    }
+#endif
 #if BOARD_CONFIG_ARMPBA8
     static boolean_t lab_preferences_marker_seen = FALSE;
     int lab_marker_enabled = 0;
@@ -419,7 +385,7 @@ void unix_syscall(arm_saved_state_t * state)
         lab_trace_index = ++lab_trace_count[p->p_pid];
         const uint32_t *lab_regs = &state->r[shift_args ? 1 : 0];
         printf("IOS7LAB pid=%d syscall %u ENTER %u %s raw_regs=%08x,%08x,%08x,%08x,%08x,%08x\n",
-               p->p_pid, lab_trace_index, code, lab_guarded_queue ? "guarded_kqueue_np" : syscallnames[code >= NUM_SYSENT ? 63 : code],
+               p->p_pid, lab_trace_index, code, syscallnames[code >= NUM_SYSENT ? 63 : code],
                lab_regs[0], lab_regs[1], lab_regs[2], lab_regs[3], lab_regs[4], lab_regs[5]);
         if (lab_path_interest) {
             char lab_path[192];
@@ -431,17 +397,31 @@ void unix_syscall(arm_saved_state_t * state)
         }
     }
 #endif
-#if IOS7_COMPAT_PLATFORM
-    if (lab_psynch_argument_error) {
-        error = lab_psynch_argument_error;
-    } else if (lab_guarded_queue) {
-        unsigned int first = shift_args ? 1 : 0;
-        error = ios7lab_guarded_kqueue(p, (user_addr_t)state->r[first],
-                                      state->r[first + 1], &uthread->uu_rval[0]);
-    } else
+
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    if (code == SYS_kill) {
+        int setup_kill_trace = 0;
+        const struct kill_args *kill_arguments = (const struct kill_args *)uthread->uu_arg;
+        if ((kill_arguments->pid == 0 || !strcmp(p->p_comm, "SpringBoard") ||
+             !strcmp(p->p_comm, "mediaserverd")) &&
+            PE_parse_boot_argn("nexus7_setup_trace", &setup_kill_trace, sizeof(setup_kill_trace)) &&
+            setup_kill_trace)
+            printf("[nexus7-setup] kill caller=%d %s target=%d signal=%d\n",
+                   p->p_pid, p->p_comm, kill_arguments->pid, kill_arguments->signum);
+    }
 #endif
     error = (*(callp->sy_call)) (p, (void *) uthread->uu_arg, &(uthread->uu_rval[0]));
     AUDIT_SYSCALL_EXIT(code, p, uthread, error);
+#if BOARD_CONFIG_TEGRA30_NEXUS7
+    int nexus7_setup_trace = 0;
+    if (error == ENOSYS && PE_parse_boot_argn("nexus7_setup_trace", &nexus7_setup_trace,
+                                             sizeof(nexus7_setup_trace)) && nexus7_setup_trace)
+        printf("[nexus7-setup] unsupported syscall pid=%d %s code=%u pc=%08x args=%x,%x,%x,%x\n",
+               p->p_pid, p->p_comm, code, state->pc, state->r[0], state->r[1], state->r[2], state->r[3]);
+    if (nexus7_trace)
+        printf("[nexus7-syscall] pid=%d %s code=%u error=%d result=%x,%x\n",
+               p->p_pid, p->p_comm, code, error, uthread->uu_rval[0], uthread->uu_rval[1]);
+#endif
 #if BOARD_CONFIG_ARMPBA8
     if (lab_syslog_io_index)
         printf("IOS7LAB SYSLOGIO EXIT call=%u pid=%d code=%u error=%d result0=%08x result1=%08x\n",
@@ -462,43 +442,34 @@ void unix_syscall(arm_saved_state_t * state)
     mac_thread_userret(code, error, thread);
 #endif
 
-    if (error)
-        state->cpsr |= (1 << 29);  /* C-bit IIRC, turn this into a Define */
-
     if (error == ERESTART) {
-        panic("unix_syscall: restarting syscall\n");
+        state->pc -= (state->cpsr & (1U << 5)) ? 2 : 4;
     } else if(error != EJUSTRETURN) {
         if(error) {
             state->r[0] = error;
+            state->r[1] = 0;
+            state->cpsr |= (1U << 29);
         } else { /* Not error. */
             switch(callp->sy_return_type) {
                 case _SYSCALL_RET_INT_T:
-                    state->r[0] = (int)uthread->uu_rval[0];
-                    state->r[1] = (int)uthread->uu_rval[1];
-                    break;
                 case _SYSCALL_RET_UINT_T:
-                    state->r[0] = (u_int)uthread->uu_rval[0];
-                    state->r[1] = (u_int)uthread->uu_rval[1];
-                    break;
                 case _SYSCALL_RET_OFF_T:
                 case _SYSCALL_RET_UINT64_T:
+                case _SYSCALL_RET_ADDR_T:
+                case _SYSCALL_RET_SIZE_T:
+                case _SYSCALL_RET_SSIZE_T:
                     state->r[0] = uthread->uu_rval[0];
                     state->r[1] = uthread->uu_rval[1];
                     break;
-                case _SYSCALL_RET_ADDR_T:
-                case _SYSCALL_RET_SIZE_T:
-                case _SYSCALL_RET_SSIZE_T: {
-                    user_addr_t *retp = (user_addr_t *)&uthread->uu_rval[0];
-                    state->r[0] = *retp;
-                    state->r[1] = 0;
-                }
-                    break;
                 case _SYSCALL_RET_NONE:
+                    state->r[0] = 0;
+                    state->r[1] = 0;
                     break;
                 default:
                     panic("unix_syscall: unknown return type");
                     break;
             }
+            state->cpsr &= ~(1U << 29);
         }
     }
 
@@ -542,42 +513,34 @@ void unix_syscall_return(int error)
 
     state = find_user_regs(thread_act);
 
-    if (state->r[12] != 0)
-        code = state->r[12];
+    code = state->r[12] ? state->r[12] : state->r[0];
 
     callp = (code >= NUM_SYSENT) ? &sysent[63] : &sysent[code];
 
     AUDIT_SYSCALL_EXIT(code, proc, uthread, error);
 
     if (error == ERESTART) {
-        panic("unix_syscall: restarting syscall\n");
+        state->pc -= (state->cpsr & (1U << 5)) ? 2 : 4;
     } else if(error != EJUSTRETURN) {
         if(error) {
             state->r[0] = error;
+            state->r[1] = 0;
+            state->cpsr |= (1U << 29);
         } else { /* Not error. */
             switch(callp->sy_return_type) {
                 case _SYSCALL_RET_INT_T:
-                    state->r[0] = uthread->uu_rval[0];
-                    state->r[1] = uthread->uu_rval[1];
-                    break;
                 case _SYSCALL_RET_UINT_T:
-                    state->r[0] = (u_int)uthread->uu_rval[0];
-                    state->r[1] = (u_int)uthread->uu_rval[1];
-                    break;
                 case _SYSCALL_RET_OFF_T:
                 case _SYSCALL_RET_UINT64_T:
+                case _SYSCALL_RET_ADDR_T:
+                case _SYSCALL_RET_SIZE_T:
+                case _SYSCALL_RET_SSIZE_T:
                     state->r[0] = uthread->uu_rval[0];
                     state->r[1] = uthread->uu_rval[1];
                     break;
-                case _SYSCALL_RET_ADDR_T:
-                case _SYSCALL_RET_SIZE_T:
-                case _SYSCALL_RET_SSIZE_T: {
-                    user_addr_t *retp = (user_addr_t *)&uthread->uu_rval[0];
-                    state->r[0] = *retp;
-                    state->r[1] = 0;
-                }
-                    break;
                 case _SYSCALL_RET_NONE:
+                    state->r[0] = 0;
+                    state->r[1] = 0;
                     break;
                 default:
                     panic("unix_syscall: unknown return type");

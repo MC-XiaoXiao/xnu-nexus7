@@ -54,6 +54,13 @@ EnterARM(_start)
     LOAD_ADDR(lr, arm_init)
     cpsid   if
 
+#if TEGRA30_CPU_ERRATA
+    /* There is no kernel stack yet; the helper preserves boot-args in r0. */
+    mov     r8, lr
+    bl      _tegra30_cpu_early_init
+    mov     lr, r8
+#endif
+
     /* If MMU is initialized, go the quick way. */
     mrc     p15, 0, r4, c1, c0, 0
     and     r4, #0x1
@@ -66,6 +73,13 @@ mmu_reinitialize:
      * loader has already cleaned and disabled the inherited caches. */
     movw    r4, #0x0000
     movt    r4, #0x5004
+#if TEGRA30_CPU_ERRATA
+    /* A9 764369: disable SCU migratory lines before enabling coherency.
+     * This bit reads as zero; it must be written on every cold entry. */
+    ldr     r5, [r4, #0x30]
+    orr     r5, r5, #1
+    str     r5, [r4, #0x30]
+#endif
     movw    r5, #0xffff
     str     r5, [r4, #0xc]
     ldr     r5, [r4]

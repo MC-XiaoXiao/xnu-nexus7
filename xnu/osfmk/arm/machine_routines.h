@@ -87,6 +87,7 @@ boolean_t ml_delay_should_spin(uint64_t interval);
 
 vm_offset_t ml_static_ptovirt(vm_offset_t);
 
+kern_return_t ml_static_protect(vm_offset_t, vm_size_t, vm_prot_t);
 void ml_static_mfree(vm_offset_t, vm_size_t);
 
 /* boot memory allocation */

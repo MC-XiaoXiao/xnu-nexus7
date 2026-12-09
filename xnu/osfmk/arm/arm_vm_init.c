@@ -48,6 +48,7 @@
 #include <mach-o/loader.h>
 #include <libkern/kernel_mach_header.h>
 #include <arm/pmap.h>
+#include <arm/boot_memory.h>
 #include <arm/misc_protos.h>
 #include <arm/low_globals.h>
 #include <arm/arch.h>
@@ -190,6 +191,12 @@ void l2_map_linear_range(uint32_t pa_cache_start, uint32_t phys_start,
             panic("l2_map_linear_range: Misaligned physical page!\n");
         }
 
+        if (arm_boot_memory_reserved(phys_iter)) {
+            *ptv = 0;
+            pte_iter += sizeof(unsigned int);
+            phys_iter += PAGE_SIZE;
+            continue;
+        }
         *ptv = phys_iter;
 
         *ptv |= L2_SMALL_PAGE;
@@ -355,6 +362,7 @@ void arm_vm_init(uint32_t mem_limit, boot_args * args)
      * Bit generous.. 
      */
     first_avail = managedCachePA + l2_size(0x40000000);
+    arm_boot_memory_init(gPhysBase, gMemSize, first_avail + L1_SIZE);
 
     /*
      * Configure tables for identity mapping.. 

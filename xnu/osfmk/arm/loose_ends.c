@@ -102,6 +102,8 @@
 #include <kern/kern_types.h>
 #include <string.h>
 #include <arm/pmap.h>
+#include <kern/clock.h>
+extern uint64_t PE_get_random_seed(void);
 
 #define INT_SIZE	(BYTE_SIZE * sizeof (int))
 
@@ -303,7 +305,7 @@ u_int32_t arc4random_uniform(u_int32_t upper_bound)
  */
 void setbit(int bitno, int *s)
 {
-    s[bitno / INT_SIZE] |= 1 << (bitno % INT_SIZE);
+    s[bitno / INT_SIZE] |= 1U << (bitno % INT_SIZE);
 }
 
 /**
@@ -313,7 +315,7 @@ void setbit(int bitno, int *s)
  */
 void clrbit(int bitno, int *s)
 {
-    s[bitno / INT_SIZE] &= ~(1 << (bitno % INT_SIZE));
+    s[bitno / INT_SIZE] &= ~(1U << (bitno % INT_SIZE));
 }
 
 /**
@@ -323,7 +325,7 @@ void clrbit(int bitno, int *s)
  */
 int testbit(int bitno, int *s)
 {
-    return s[bitno / INT_SIZE] & (1 << (bitno % INT_SIZE));
+    return s[bitno / INT_SIZE] & (1U << (bitno % INT_SIZE));
 }
 
 /*
@@ -344,19 +346,33 @@ int ffsbit(int *s)
  *
  * Return a "uniformly random" random number.
  */
+/* Apple's early address-permutation mixer; normal random reads use the BSD
+ * generator. Keep this path independent of its mutex/allocator startup. */
+static uint64_t arch_early_random(const uint64_t *time, const uint64_t *seed)
+{
+    uint32_t lo = (uint32_t)*time;
+    uint32_t hi = (uint32_t)(*time >> 32);
+    unsigned int rotate;
+
+    lo ^= (lo & 0xffU) << 8 ^ lo << 16;
+    hi ^= lo ^ ((uint32_t)*seed & 0xffU) << 16;
+    rotate = ((lo >> 8) ^ 0xffU) & 31U;
+    if (rotate)
+        hi = (hi >> rotate) | (hi << (32U - rotate));
+    return ((uint64_t)hi << 32) | lo;
+}
+
 uint64_t early_random(void)
 {
-    union {
-        struct {
-            uint32_t lo;
-            uint32_t hi;
-        } r;
-        uint64_t uval;
-    } random;
+    static uint64_t seed;
+    static boolean_t initialized = FALSE;
+    uint64_t time = mach_absolute_time();
 
-    random.r.lo = arc4random();
-    random.r.hi = arc4random();
-    return random.uval;
+    if (!initialized) {
+        seed = PE_get_random_seed();
+        initialized = TRUE;
+    }
+    return arch_early_random(&time, &seed);
 }
 
 /**
@@ -397,15 +413,15 @@ size_t strlen(register const char *string)
  */
 void fillPage(ppnum_t pa, unsigned int fill)
 {
-#if 0
-    vm_offset_t v = phys_to_virt(pa << PAGE_SHIFT);
-    uint32_t i;
+    uint32_t *addr;
+    unsigned int count = PAGE_SIZE / sizeof(*addr);
 
-    for (i = 0; i <= PAGE_SIZE; i += sizeof(uint32_t)) {
-        *(uint32_t *) ((uintptr_t) v + i) = 0;
-    }
-#endif
-    return;
+    /* Bootstrap RAM is permanently available through the ARM linear map.
+     * The caller supplies a managed physical page and expects every word,
+     * including the final word, to receive the requested poison value. */
+    addr = (uint32_t *)(uintptr_t)phys_to_virt((addr64_t)pa << PAGE_SHIFT);
+    while (count--)
+        *addr++ = fill;
 }
 
 /**
@@ -415,35 +431,49 @@ void fillPage(ppnum_t pa, unsigned int fill)
  */
 kern_return_t copypv(addr64_t src64, addr64_t snk64, unsigned int size, int which)
 {
-    addr64_t src64_virt, snk64_virt;
-    int bothphys = 0;
+    addr64_t src64_virt = src64, snk64_virt = snk64;
+    boolean_t source_physical = (which & cppvPsrc) != 0;
+    boolean_t sink_physical = (which & cppvPsnk) != 0;
+    kern_return_t error = KERN_SUCCESS;
+    unsigned int attributes;
 
-    if ((which & (cppvPsrc | cppvPsnk)) == 0)   /* Make sure that only one is virtual */
-        panic("copypv: no more than 1 parameter may be virtual\n"); /* Not allowed */
+    if (!source_physical && !sink_physical)
+        panic("copypv: no more than 1 parameter may be virtual\n");
 
-    if ((which & (cppvPsrc | cppvPsnk)) == (cppvPsrc | cppvPsnk))
-        bothphys = 1;           /* both are physical */
+    if (source_physical)
+        src64_virt = phys_to_virt(src64);
+    if (sink_physical)
+        snk64_virt = phys_to_virt(snk64);
 
-    /*
-     * Do a physical copy in if requested, else, move data out. 
-     */
-    if (which & cppvPsrc)
-        src64 = phys_to_virt(src64);
-
-    if (which & cppvPsnk)
-        snk64 = phys_to_virt(snk64);
-
-    /*
-     * If it's a kernel copy, use ovbcopy. 
-     */
+    /* XNU ARM selects user-copy recovery only for the virtual endpoint.
+     * Kernel and physical-to-physical copies use the overlapping copy. */
     if (!(which & (cppvKmap | cppvPsrc)))
-        copyout(src64, snk64, size);
-    else if (!(which & (cppvKmap | cppvPsrc)))
-        copyin(src64, snk64, size);
+        error = copyin((const void *)(uintptr_t)src64_virt,
+                       (void *)(uintptr_t)snk64_virt, size);
+    else if (!(which & (cppvKmap | cppvPsnk)))
+        error = copyout((const void *)(uintptr_t)src64_virt,
+                        (void *)(uintptr_t)snk64_virt, size);
     else
-        bcopy(src64, snk64, size);
+        bcopy((const void *)(uintptr_t)src64_virt,
+              (void *)(uintptr_t)snk64_virt, size);
 
-    return KERN_SUCCESS;
+    /* Preserve the original addresses and physical flags for cache work,
+     * including after a partially completed user copy. */
+    if (which & cppvFsrc) {
+        flush_dcache64(src64, size, source_physical);
+    } else if (source_physical) {
+        attributes = pmap_cache_attributes((ppnum_t)(src64 >> PAGE_SHIFT));
+        if (attributes != VM_WIMG_DEFAULT && attributes != VM_WIMG_WTHRU)
+            flush_dcache64(src64, size, TRUE);
+    }
+    if (which & cppvFsnk) {
+        flush_dcache64(snk64, size, sink_physical);
+    } else if (sink_physical) {
+        attributes = pmap_cache_attributes((ppnum_t)(snk64 >> PAGE_SHIFT));
+        if (attributes != VM_WIMG_DEFAULT)
+            flush_dcache64(snk64, size, TRUE);
+    }
+    return error;
 }
 
 void bzero_phys_nc(addr64_t src64, uint32_t bytes)

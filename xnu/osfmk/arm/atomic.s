@@ -52,6 +52,7 @@ EnterARM(OSCompareAndSwap)
 #endif
     mov     r12, r0
 loop:
+    ARM_EXCLUSIVE_BARRIER
     ldrex   r3, [r2]
     mov     r0, #0
     cmp     r3, r12

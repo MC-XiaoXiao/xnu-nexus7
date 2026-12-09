@@ -293,6 +293,11 @@ cache_range_trap:
     stmfd   sp!, {r4-r6,lr}
     LoadThreadRegister(r4)
     ldr     r5, [r4, TH_RECOVER]
+    /* A maintenance abort bypasses the range primitive's epilogue. Save
+     * recovery metadata in the trap frame, not just its callee-saved regs.
+     * This fast trap starts at TH_PCB_ISS; the frame is always 24 bytes. */
+    sub     sp, sp, #8
+    str     r5, [sp]
     mov     r6, sp
     adr     r12, cache_range_fault
     str     r12, [r4, TH_RECOVER]
@@ -303,18 +308,25 @@ cache_range_trap:
 cache_range_dcache:
     bl      _arm_dcache_wbinv_range
 cache_range_done:
-    /* The range primitives preserve r4-r6, including on a data abort. */
+    /* Normal returns obey the ABI. Aborts unwind separately below. */
     mov     sp, r6
+    ldr     r5, [sp]
     str     r5, [r4, TH_RECOVER]
+    add     sp, sp, #8
     ldmfd   sp!, {r4-r6,lr}
 cache_range_return:
     b       _thread_exception_return
 
 cache_range_fault:
-    /* Report the actual maintenance fault after restoring outer recovery. */
+    /* r4-r6 and SP can still belong to any nested range/outer-cache frame.
+     * Find this thread's trap frame independently of those live registers. */
     mrc     p15, 0, r0, c6, c0, 0
-    mov     sp, r6
+    LoadThreadRegister(r4)
+    ldr     sp, [r4, TH_PCB_ISS]
+    sub     sp, sp, #24
+    ldr     r5, [sp]
     str     r5, [r4, TH_RECOVER]
+    add     sp, sp, #8
     ldmfd   sp!, {r4-r6,lr}
     b       _arm_cache_exception
 cache_range_invalid:
@@ -430,7 +442,8 @@ prefetch_abort_in_kernel:
     mov     r0, sp
     mov     r1, #3      /* Prefetch Abort */
     bl      _sleh_abort
-    b       restore_kernel_context
+    /* Restore the interrupted SVC SP/LR bank before returning via ABT. */
+    b       return_to_kernel
 
 /**
  * fleh_dataabt
@@ -438,6 +451,12 @@ prefetch_abort_in_kernel:
  * Handle data aborts.
  */
 EnterARM(fleh_dataabt)
+#if TEGRA30_CPU_ERRATA && defined(_ARM_ARCH_7)
+    /* A9 775420: an aborting cache maintenance instruction can leave a
+     * pending data-side drain. Complete it before the handler can execute
+     * an ISB, including fault recovery and context-switch paths. */
+    dsb     sy
+#endif
     /* Make sure the data abort was in the kernel. */
     sub     lr, lr, #8
     mrs     sp, spsr

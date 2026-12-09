@@ -84,13 +84,13 @@ Lmorethan64_aligned:
 L64loop:
 	/* copy 64 bytes at a time */
 	ldmia	r1!, { r3, r4, r5, r6, r8, r10, r11, r12 }
-#ifdef _ARM_ARCH_6
+#if defined(_ARM_ARCH_6) || defined(_ARM_ARCH_7)
 	pld		[r1, #32]
 #endif
 	stmia	r0!, { r3, r4, r5, r6, r8, r10, r11, r12 }
 	ldmia	r1!, { r3, r4, r5, r6, r8, r10, r11, r12 }
 	subs	r2, r2, #64
-#ifdef _ARM_ARCH_6
+#if defined(_ARM_ARCH_6) || defined(_ARM_ARCH_7)
 	pld		[r1, #32]
 #endif
 	stmia	r0!, { r3, r4, r5, r6, r8, r10, r11, r12 }
@@ -249,13 +249,13 @@ Lmorethan64_aligned_reverse:
 L64loop_reverse:
 	/* copy 64 bytes at a time */
 	ldmdb	r1!, { r3, r4, r5, r6, r8, r10, r11, r12 }
-#ifdef _ARM_ARCH_6
+#if defined(_ARM_ARCH_6) || defined(_ARM_ARCH_7)
 	pld		[r1, #-32]
 #endif
 	stmdb	r0!, { r3, r4, r5, r6, r8, r10, r11, r12 }	
 	ldmdb	r1!, { r3, r4, r5, r6, r8, r10, r11, r12 }	
 	subs	r2, r2, #64
-#ifdef _ARM_ARCH_6
+#if defined(_ARM_ARCH_6) || defined(_ARM_ARCH_7)
 	pld		[r1, #-32]
 #endif
 	stmdb	r0!, { r3, r4, r5, r6, r8, r10, r11, r12 }	

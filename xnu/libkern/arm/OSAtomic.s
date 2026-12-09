@@ -31,6 +31,7 @@
  */
 
 #include <arm/arch.h>
+#include <arm/asm_help.h>
 
 .code 32
 .arm
@@ -59,6 +60,7 @@ _loop:
 #ifdef NO_EXCLUSIVES
     ldrd    r4, [r12]
 #else
+    ARM_EXCLUSIVE_BARRIER
     .long 0xe1bc4f9f
 #endif
     teq     r0, r4
@@ -91,6 +93,7 @@ loop:
 #ifdef NO_EXCLUSIVES
     ldrd    r4, [r2]
 #else
+    ARM_EXCLUSIVE_BARRIER
     ldrexd  r4, r5, [r2]
 #endif
     adds    r8, r4, r0

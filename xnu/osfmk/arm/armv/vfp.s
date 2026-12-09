@@ -50,10 +50,17 @@ EnterARM(init_vfp)
     bic     r0, r0, #(1 << 30)
 #endif
     mcr     p15, 0, r0, c1, c0, 2
-#ifdef BOARD_CONFIG_QSD8250_LEO
     /* CPACR changes must be visible before subsequent VFP instructions. */
+#ifdef _ARM_ARCH_7
     isb     sy
+#else
+    mcr     p15, 0, r0, c7, c5, 4
 #endif
+    /* locore enables VFP while initializing FPSCR. No scheduled thread owns
+     * those registers yet: force the first user instruction through lazy
+     * restore before a context switch can rely on machine.vfp_enable. */
+    mov     r0, #0
+    vmsr    fpexc, r0
     bx      lr
 
 #ifdef BOARD_CONFIG_QSD8250_LEO

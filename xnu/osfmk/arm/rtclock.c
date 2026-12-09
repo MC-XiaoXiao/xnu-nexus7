@@ -86,6 +86,12 @@ uint64_t rtclock_timer_scale_convert(void)
     if(!tscFreq)
         return 0;
 
+    /* TIMERUS runs at 1 MHz on Tegra30. Keep microsecond GPIO delays and
+     * scheduling clocks off ARM32's software 64-bit division path. This is
+     * the same unsigned nanosecond conversion, including counter wrap. */
+    if (tscFreq == 1000000ULL)
+        return ticks * 1000ULL;
+
     /* Split before multiplying: the ARM32 platform frequency is a 32-bit
      * value, so the fractional numerator fits even after long uptimes. */
     return (ticks / tscFreq) * NSEC_PER_SEC +

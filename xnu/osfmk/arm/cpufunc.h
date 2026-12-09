@@ -51,6 +51,7 @@ extern void	set_mmu_ttbcr(u_int);
 extern void	arm_set_context_id(u_int);
 extern void	arm_tlb_flushID_SE(u_int);
 extern void arm_tlb_flushID_ASID(u_int);
+extern void arm_tlb_flushID_ASID_local(u_int);
 extern void arm_tlb_flushID_RANGE(u_int, u_int);
 extern void arm_tlb_flushID(void);
 extern void	arm_drain_writebuf(void);

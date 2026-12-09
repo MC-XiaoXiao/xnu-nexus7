@@ -238,6 +238,7 @@ int main(int argc, char **argv)
     DECLARE("ASM_COMM_PAGE32_START_ADDRESS", _COMM_PAGE32_START_ADDRESS);
 
     DECLARE("CPU_THIS", offsetof(cpu_data_t *, cpu_this));
+    DECLARE("CPU_IDLE_LATENCY", offsetof(cpu_data_t *, cpu_idle_latency));
     DECLARE("CPU_ACTIVE_THREAD", offsetof(cpu_data_t *, cpu_active_thread));
     DECLARE("CPU_ACTIVE_STACK", offsetof(cpu_data_t *, cpu_active_stack));
     DECLARE("CPU_KERNEL_STACK", offsetof(cpu_data_t *, cpu_kernel_stack));

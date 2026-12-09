@@ -44,23 +44,33 @@
 /**********************************************************************
  * Routine:	grade_binary()
  *
- * Function:	Keep the API the same between PPC and X86; always say
- *		any CPU subtype is OK with us, but only OK CPU types
- *		for which we are actually capable of executing the
- *		binary, either directly or via an imputed interpreter.
+ * Function:	Rank compatible ARM executable subtypes for the fat loader.
+ *		Return zero when the host cannot execute the slice.
  **********************************************************************/
-int grade_binary(cpu_type_t exectype, __unused cpu_subtype_t execsubtype)
+int grade_binary(cpu_type_t exectype, cpu_subtype_t execsubtype)
 {
-    switch (exectype) {
-    case CPU_TYPE_ARM:
-        return 1;
-#ifdef __LP64__
-    case CPU_TYPE_ARM64:
-        return 1;
-#endif
-    default:                   /* all other binary types */
+    /* Apple ARM grades distinguish executable compatibility from preference.
+     * Rows are host V4T, V6, V5TEJ, XSCALE, V7, V7F, V7S and V7K;
+     * columns are the executable CPU_SUBTYPE_ARM values 0 through 12.
+     * A zero grade excludes a slice before the Mach-O loader selects it.
+     */
+    static const unsigned char grades[8][13] = {
+        {1,0,0,0,0,2,0,0,0,0,0,0,0},
+        {1,0,0,0,0,2,4,3,0,0,0,0,0},
+        {1,0,0,0,0,2,0,3,0,0,0,0,0},
+        {1,0,0,0,0,2,0,3,4,0,0,0,0},
+        {1,0,0,0,0,2,4,3,0,5,0,0,0},
+        {1,0,0,0,0,2,4,3,0,5,6,0,0},
+        {1,0,0,0,0,2,4,3,0,5,0,6,0},
+        {1,0,0,0,0,2,4,3,0,0,0,0,6},
+    };
+    cpu_subtype_t host = cpu_subtype();
+
+    if (exectype != CPU_TYPE_ARM || host < CPU_SUBTYPE_ARM_V4T ||
+        host > CPU_SUBTYPE_ARM_V7K || execsubtype < CPU_SUBTYPE_ARM_ALL ||
+        execsubtype > CPU_SUBTYPE_ARM_V7K)
         return 0;
-    }
+    return grades[host - CPU_SUBTYPE_ARM_V4T][execsubtype];
 }
 
 extern void md_prepare_for_shutdown(int, int, char *);

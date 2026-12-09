@@ -97,8 +97,11 @@ typedef struct cpu_data {
     int cpu_subtype;
     int cpu_threadtype;
     int cpu_running;
+    volatile uint32_t cpu_sleep_token; /* published after shutdown preparation */
+    int cpu_hibernate;          /* image-save path owns VM queue locks */
     struct processor *cpu_processor;
     uint64_t debugger_entry_time;
+    arm_debug_state_t *cpu_user_debug;
     arm_saved_state_t *cpu_fatal_trap_state;
     arm_saved_state_t *cpu_post_fatal_trap_state;
     caddr_t cpu_onfault;        /* for alignment faults */
@@ -141,8 +144,9 @@ typedef struct cpu_data {
     IOInterruptHandler handler;     /* for IOKit */
     void* nub;
     void* target;
-    uint64_t cpu_idle_latency;
     void* refCon;
+    /* Platform idle latency, converted to the kernel absolute-time unit. */
+    uint64_t cpu_idle_latency;
 } cpu_data_t;
 
 extern cpu_data_t *cpu_data_ptr[];
