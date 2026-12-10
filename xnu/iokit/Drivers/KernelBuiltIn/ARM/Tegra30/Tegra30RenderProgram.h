@@ -19,12 +19,12 @@ enum ProgramFlags { ProgramDither=1U,ProgramTriangleList=2U,ProgramTriangleFan=4
                     ProgramSeparateFilters=64U,ProgramCullFront=128U,ProgramCullBack=256U,
                     ProgramFrontClockwise=512U,ProgramDepthRange=1024U,
                     ProgramDepthStencil=2048U,ProgramPolygonOffset=4096U,
-                    ProgramPackedList=8192U,ProgramVertexCountMask=63U<<16,
-                    ProgramFlagMask=16383U|ProgramVertexCountMask };
+                    ProgramPackedList=8192U,ProgramMipmaps=16384U,ProgramVertexCountMask=63U<<16,
+                    ProgramFlagMask=32767U|ProgramVertexCountMask };
 enum { LegacyProgramFrameBytes=34792,RasterProgramFrameBytes=34824,
        DepthRangeProgramFrameBytes=34832,DepthStencilProgramFrameBytes=34920,
        ProgramDepthRangeOne=0x100000U };
-enum { ProgramRasterExtensionFlags=ProgramViewport|ProgramSamplerWrap|ProgramSeparateFilters,
+enum { ProgramRasterExtensionFlags=ProgramViewport|ProgramSamplerWrap|ProgramSeparateFilters|ProgramMipmaps,
        ProgramExtensionFlags=ProgramRasterExtensionFlags|ProgramDepthRange|ProgramDepthStencil|ProgramPolygonOffset };
 // Semantic F32 factor/units, not preencoded register words. Both signs and
 // all finite magnitudes are accepted; the kernel saturates the units encoding.
@@ -35,6 +35,12 @@ inline bool validProgramDepthRange(const uint32_t range[2]) {
     return range[0]<=ProgramDepthRangeOne && range[1]<=ProgramDepthRangeOne;
 }
 enum SamplerWrap { ClampToEdge=0,Repeat=1,MirroredRepeat=2 };
+// Low 16 bits enable mip selection. High 16 bits blend adjacent levels.
+inline bool validProgramMipmaps(uint32_t flags,uint32_t textures,uint32_t mips) {
+    const uint32_t enabled=mips&0xffffU;
+    return ((flags&ProgramMipmaps)!=0)==(enabled!=0) &&
+        !(enabled&~textures) && !((mips>>16)&~enabled);
+}
 inline bool validProgramViewport(const int32_t viewport[4]) {
     return viewport[0]>=-32768 && viewport[0]<=32768 &&
         viewport[1]>=-32768 && viewport[1]<=32768 &&
@@ -96,7 +102,7 @@ struct ProgramFrame {
     uint32_t samplerWrap[2];
     // linearMask selects minification. Without ProgramSeparateFilters it
     // also selects magnification, preserving the legacy sampler encoding.
-    uint32_t magLinearMask,rasterReserved;
+    uint32_t magLinearMask,samplerMips;
     // Clamped Q20 endpoints, independently ordered (reversed ranges allowed).
     // Present only with ProgramDepthRange. Default packets omit this tail.
     uint32_t depthRange[2];

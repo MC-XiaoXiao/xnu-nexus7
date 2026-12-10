@@ -125,7 +125,18 @@ template <bool Store> static void tail(const ProgramQuad &q,const ProgramCommand
         uint32_t magMask=(q.flags&TegraRender::ProgramSeparateFilters)?q.magLinearMask:q.linearMask;
         uint32_t filters=((q.linearMask&(1U<<unit))?0x10000000U:0U)|
                          ((magMask&(1U<<unit))?0x20000000U:0U);
-        Binding::emitTexture(w,slot,texture,wrap|filters);
+        if(q.samplerMips&(1U<<unit)) {
+            // Grate TGR3D_TEXTURE_DESC1/2: 0x08000000 interpolates
+            // between levels and bit7 of DESC2 disables mip selection.
+            TegraTexture::MipLayout layout={};
+            TegraTexture::mipLayout(texture.width,texture.height/2,layout);
+            if(q.samplerMips&(1U<<(16+unit)))filters|=0x08000000U;
+            w.reg(0x710+slot,texture.buffer.dma);
+            w.emit(0x10000002U|((0x720+2*slot)<<16));
+            w.emit((texture.format<<8)|wrap|filters);
+            w.emit((layout.widthLog2<<28)|(layout.heightLog2<<24)|(layout.maxLevel<<12));
+            w.reg(0x750+slot,0);
+        }else Binding::emitTexture(w,slot,texture,wrap|filters);
     }
     w.reg(0x122,0xc0000000U|(mode<<24));w.reg(0x123,(count-1U)<<20);
     w.emit(0x20000001);w.emit((SyncpointOpDone<<8)|syncpoint);
@@ -181,6 +192,7 @@ static ProgramResult inspect(const ProgramQuad &q,uint32_t syncpoint,ProgramComm
     if(!(q.flags&TegraRender::ProgramSamplerWrap) && (q.samplerWrap[0] || q.samplerWrap[1]))return InvalidBindings;
     if((q.magLinearMask&~q.textureMask) ||
        (!(q.flags&TegraRender::ProgramSeparateFilters) && q.magLinearMask))return InvalidBindings;
+    if(!TegraRender::validProgramMipmaps(q.flags,q.textureMask,q.samplerMips))return InvalidBindings;
     for(unsigned unit=0;unit<16;++unit) {
         uint32_t s=(q.samplerWrap[0]>>(2*unit))&3U,t=(q.samplerWrap[1]>>(2*unit))&3U;
         if(s>TegraRender::MirroredRepeat || t>TegraRender::MirroredRepeat ||
@@ -191,12 +203,20 @@ static ProgramResult inspect(const ProgramQuad &q,uint32_t syncpoint,ProgramComm
         unsigned unit=q.fragmentUniforms->samplerUnits[slot];
         if(!(q.textureMask&(1U<<unit)))return InvalidBindings;
         const Image &texture=q.textures[unit];
-        if(!Binding::image(texture,true) || !Binding::textureDimensions(texture) ||
+        if(!Binding::image(texture,true) ||
            Binding::overlaps(q.target.buffer,texture.buffer) ||
            (q.depthStencil.depthTest && Binding::overlaps(q.depth.buffer,texture.buffer)) ||
            (q.depthStencil.stencilTest && Binding::overlaps(q.stencil.buffer,texture.buffer)))return InvalidBindings;
-        uint32_t wrap=((q.samplerWrap[0]|q.samplerWrap[1])>>(2*unit))&3U;
-        if(wrap && ((texture.width&(texture.width-1)) || (texture.height&(texture.height-1))))return InvalidBindings;
+        if(q.samplerMips&(1U<<unit)) {
+            TegraTexture::MipLayout layout;
+            if(!(texture.height&1) || colorElement(texture.format)!=4 ||
+               !TegraTexture::mipLayout(texture.width,texture.height/2,layout) ||
+               !Binding::range(texture.buffer,layout.bytes))return InvalidBindings;
+        }else {
+            if(!Binding::textureDimensions(texture))return InvalidBindings;
+            uint32_t wrap=((q.samplerWrap[0]|q.samplerWrap[1])>>(2*unit))&3U;
+            if(wrap && ((texture.width&(texture.width-1)) || (texture.height&(texture.height-1))))return InvalidBindings;
+        }
         info.textureMask|=1U<<unit;
     }
     // Keep one command recipe, with a separate compile-time counting writer.
@@ -212,23 +232,36 @@ ProgramResult measureProgramQuad(const ProgramQuad &q,uint32_t syncpoint,Program
     if(inputOverlap(q,&output,sizeof(output)) || (prepared && overlaps(prepared,sizeof(*prepared),&output,sizeof(output))))return InvalidProgramStorage;
     output=info;return ProgramReady;
 }
-ProgramResult buildProgramQuad(const ProgramQuad &q,uint32_t *words,size_t capacity,uint32_t syncpoint,ProgramCommandInfo &output,
-                               const TegraGPUProgram::PreparedUpload *prepared) {
-    ProgramCommandInfo info;uint32_t prefix;ProgramResult result=inspect(q,syncpoint,info,prefix,prepared);
-    if(result!=ProgramReady)return result;
+ProgramResult ProgramQuadEncoding::prepare(const ProgramQuad &q,uint32_t ownedSyncpoint,
+                                           const TegraGPUProgram::PreparedUpload *prepared) {
+    quad=0;
+    ProgramResult result=inspect(q,ownedSyncpoint,info,prefix,prepared);
+    if(result==ProgramReady){quad=&q;upload=prepared;syncpoint=ownedSyncpoint;}
+    return result;
+}
+ProgramResult ProgramQuadEncoding::emit(uint32_t *words,size_t capacity,ProgramCommandInfo &output) const {
+    if(!quad)return InvalidProgramStorage;
     if(!words || capacity<info.wordCount)return ProgramNoSpace;
+    const ProgramQuad &q=*quad;
     const size_t bytes=4*info.wordCount;
     if((reinterpret_cast<uintptr_t>(words)&3) || inputOverlap(q,words,bytes) || inputOverlap(q,&output,sizeof(output)) ||
-       overlaps(words,bytes,&output,sizeof(output)) || (prepared &&
-       (overlaps(prepared,sizeof(*prepared),words,bytes) || overlaps(prepared,sizeof(*prepared),&output,sizeof(output)))))return InvalidProgramStorage;
+       overlaps(words,bytes,&output,sizeof(output)) ||
+       overlaps(this,sizeof(*this),words,bytes) || overlaps(this,sizeof(*this),&output,sizeof(output)) || (upload &&
+       (overlaps(upload,sizeof(*upload),words,bytes) || overlaps(upload,sizeof(*upload),&output,sizeof(output)))))return InvalidProgramStorage;
     // Upload is the last fallible operation and preserves output on failure.
     // Run it first, at its final offset, then write the infallible header/tail.
     TegraGPUProgram::Layout layout;
-    TegraGPUProgram::Status status=prepared?prepared->copy(words+prefix,info.program.wordCount,layout):
+    TegraGPUProgram::Status status=upload?upload->copy(words+prefix,info.program.wordCount,layout):
         TegraGPUProgram::upload(*q.vertex,*q.fragment,*q.vertexUniforms,*q.fragmentUniforms,
             words+prefix,info.program.wordCount,layout);
     if(status!=TegraGPUProgram::Valid)return InvalidShader;
     ProgramWriter<true> writer(words);header(q,info,writer);writer.count+=info.program.wordCount;tail(q,info,writer,syncpoint);
     output=info;return ProgramReady;
+}
+ProgramResult buildProgramQuad(const ProgramQuad &q,uint32_t *words,size_t capacity,uint32_t syncpoint,ProgramCommandInfo &output,
+                               const TegraGPUProgram::PreparedUpload *prepared) {
+    ProgramQuadEncoding encoding;
+    const ProgramResult result=encoding.prepare(q,syncpoint,prepared);
+    return result==ProgramReady?encoding.emit(words,capacity,output):result;
 }
 }

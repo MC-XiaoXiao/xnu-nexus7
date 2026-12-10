@@ -29,7 +29,7 @@ bool aliasesInputs(const ProgramBatchItem *items,uint32_t count,const void *out,
     return false;
 }
 ProgramResult inspectBatch(const ProgramBatchItem *items,uint32_t count,uint32_t completed,
-                           uint32_t syncpoint,ProgramBatchInfo &info) {
+                           uint32_t syncpoint,ProgramBatchInfo &info,ProgramQuadEncoding *encodings=0) {
     if(!programBatchCounterRange(completed,count) || (count>1 &&
        (completed>0xffffffU || count-1>0xffffffU-completed)) || !range(items,count*sizeof(*items)) ||
        (reinterpret_cast<uintptr_t>(items)&(__alignof__(ProgramBatchItem)-1)))return InvalidProgramStorage;
@@ -37,10 +37,11 @@ ProgramResult inspectBatch(const ProgramBatchItem *items,uint32_t count,uint32_t
     for(uint32_t i=0;i<count;++i) {
         if(!range(items[i].quad,sizeof(*items[i].quad)) ||
            (reinterpret_cast<uintptr_t>(items[i].quad)&(__alignof__(ProgramQuad)-1)))return InvalidProgramStorage;
-        ProgramCommandInfo draw;
-        ProgramResult result=measureProgramQuad(*items[i].quad,syncpoint,draw,items[i].compiled);
+        ProgramQuadEncoding local;
+        ProgramQuadEncoding &draw=encodings?encodings[i]:local;
+        ProgramResult result=draw.prepare(*items[i].quad,syncpoint,items[i].compiled);
         if(result!=ProgramReady)return result;
-        words+=draw.wordCount;
+        words+=draw.wordCount();
     }
     ProgramBatchInfo checked={count,words+(words&1U)};info=checked;return ProgramReady;
 }
@@ -60,8 +61,9 @@ ProgramResult measureProgramBatch(const ProgramBatchItem *items,uint32_t count,u
 }
 ProgramResult buildProgramBatch(const ProgramBatchItem *items,uint32_t count,uint32_t completed,
                                uint32_t syncpoint,uint32_t *words,size_t capacity,ProgramBatchInfo &output) {
+    ProgramQuadEncoding encodings[MaxProgramBatchDraws];
     ProgramBatchInfo checked;
-    ProgramResult result=inspectBatch(items,count,completed,syncpoint,checked);
+    ProgramResult result=inspectBatch(items,count,completed,syncpoint,checked,encodings);
     if(result!=ProgramReady)return result;
     if(!words || capacity<checked.wordCount)return ProgramNoSpace;
     const size_t bytes=checked.wordCount*4;
@@ -77,7 +79,7 @@ ProgramResult buildProgramBatch(const ProgramBatchItem *items,uint32_t count,uin
             words[at++]=(syncpoint<<24)|(completed+i);
         }
         ProgramCommandInfo draw;
-        result=buildProgramQuad(*items[i].quad,words+at,capacity-at,syncpoint,draw,items[i].compiled);
+        result=encodings[i].emit(words+at,capacity-at,draw);
         if(result!=ProgramReady)return result;
         at+=draw.wordCount;
     }

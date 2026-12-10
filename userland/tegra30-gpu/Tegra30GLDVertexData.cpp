@@ -108,7 +108,10 @@ bool samePackedDescriptor(const void *current,const void *snapshot,size_t bytes,
         uint32_t oldBinding=word(b+offset),newBinding=word(a+offset);
         uint32_t oldSource=word(b+offset+4),newSource=word(a+offset+4);
         if(oldSource==newSource) {
-            if(oldBinding!=newBinding)return false;
+            // The array setter may change the source alignment hint when it
+            // rebuilds the key after Begin. The semantic and output offset
+            // are supplied by the same compact format in both keys.
+            if((oldBinding^newBinding)&~0x1000000U)return false;
             continue;
         }
         // Original GLE substitutes current F32 vec4 values for disabled

@@ -158,7 +158,7 @@ Status compile(const Descriptor &descriptor,const Runtime &runtime,Program &outp
         }
     }
 #ifdef __APPLE__
-    if(result==UnsupportedPP && bytes<=0x10000 && getenv("NEXUS7_GL_TRACE")) {
+    if((result==UnsupportedPP || result==ResourceLimit) && bytes<=0x10000 && getenv("NEXUS7_GL_TRACE")) {
         static unsigned count;static uint32_t hashes[8];uint32_t hash=2166136261U;
         for(size_t i=0;i<bytes;++i)hash=(hash^((const uint8_t *)linear)[i])*16777619U;
         bool seen=false;for(unsigned i=0;i<count;++i)seen|=hashes[i]==hash;

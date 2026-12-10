@@ -101,6 +101,7 @@ uint32_t Queue::submitProgramChecked(uint32_t session,TegraSurfaceResources::Poo
     memcpy(q.viewport,request.viewport,sizeof(q.viewport));
     memcpy(q.samplerWrap,request.samplerWrap,sizeof(q.samplerWrap));
     q.magLinearMask=request.magLinearMask;
+    q.samplerMips=request.samplerMips;
     memcpy(q.depthRange,request.depthRange,sizeof(q.depthRange));
     q.depthStencil=request.depthStencil;
     memcpy(q.polygonOffset,request.polygonOffset,sizeof(q.polygonOffset));

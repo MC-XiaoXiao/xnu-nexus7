@@ -111,14 +111,16 @@ static bool source(uint32_t value,const F::Program &p,const uint8_t *defined) {
 static bool arithmetic(const uint32_t *words,const F::Program &p,uint8_t *defined,bool store,unsigned storeBase=2) {
     const uint64_t mask=(uint64_t(0x1fff)<<32)|(uint64_t(0x1fff)<<19)|(uint64_t(0x1fff)<<6)|
         (uint64_t(3)<<45)|(uint64_t(127)<<47)|(uint64_t(3)<<54)|(uint64_t(1)<<56)|(uint64_t(3)<<62);
-    bool packetPack=!store;
+    const unsigned packetBase=(words[0]>>15)&127U;
+    bool packetPack=!store && (packetBase==0 || packetBase==2);
     for(unsigned lane=0;lane<4 && packetPack;++lane) {
         const uint64_t inst=(uint64_t(words[2*lane])<<32)|words[2*lane+1];
-        if(((inst>>47)&127U)!=lane/2 || ((inst>>45)&3U)!=(1U<<(lane&1)) ||
-           !(inst&(uint64_t(1)<<56)) || (inst>>62) || ((inst>>54)&3U))packetPack=false;
+        if(((inst>>47)&127U)!=packetBase+lane/2 || ((inst>>45)&3U)!=(1U<<(lane&1)) ||
+           bool(inst&(uint64_t(1)<<56))!=(packetBase==0) || (inst>>62) || ((inst>>54)&3U))packetPack=false;
     }
     uint8_t before[32];memcpy(before,defined,sizeof(before));
-    if(store || packetPack)defined[store?storeBase:0]=defined[store?storeBase+1:1]=0;
+    const unsigned packBase=store?storeBase:packetBase;
+    if(store || packetPack)defined[packBase]=defined[packBase+1]=0;
     for(unsigned lane=0;lane<4;++lane) {
         const uint64_t inst=(uint64_t(words[2*lane])<<32)|words[2*lane+1];
         if(!store && words[2*lane]==0x000f87c8U && words[2*lane+1]==0x3e41f200U)continue;
@@ -153,8 +155,8 @@ static bool arithmetic(const uint32_t *words,const F::Program &p,uint8_t *define
             continue;
         }
         if(store || packetPack) {
-            const unsigned base=store?storeBase:0;
-            if(destination!=base+lane/2 || writeMask!=(1U<<(lane&1)) || !(inst&(uint64_t(1)<<56)))return false;
+            if(destination!=packBase+lane/2 || writeMask!=(1U<<(lane&1)) ||
+               ((store || packBase==0) && !(inst&(uint64_t(1)<<56))))return false;
             // Packing r0..r3 in place may preserve the other FX10 half, but
             // must never destroy an FP20 source needed by a later scalar.
             for(unsigned next=lane+1;next<4;++next) {
@@ -386,9 +388,10 @@ static Status fragment(const F::Program &p,const S::UniformBindings &u,Layout &l
         }
         if(b.texture) {
             const unsigned unit=b.texture&15;
-            if(b.texture!=(0x420U|unit) || unit>=p.samplerCount || defined[0]!=4 || defined[1]!=4 ||
+            const unsigned destination=(b.texture&0x20U)?2U:0U;
+            if((b.texture&~0x2fU)!=0x400U || unit>=p.samplerCount || defined[0]!=4 || defined[1]!=4 ||
                b.mfuSchedule || !b.aluSchedule || last)return InvalidProgram;
-            l.samplerMask|=1U<<unit;defined[2]=defined[3]=3;
+            l.samplerMask|=1U<<unit;defined[destination]=defined[destination+1]=3;
         }
         if(b.aluSchedule) {
             unsigned count=b.aluSchedule&3U;

@@ -27,7 +27,7 @@ static uint32_t validateState(const ProgramFrame &f) {
             if((f.depth && f.depth==f.textures[unit]) || (f.stencil && f.stencil==f.textures[unit]))return BadArgument;
     }else if(f.depth || f.stencil || !TegraAttachment::zero(f.depthStencil))return BadArgument;
     if(!(f.flags&ProgramSamplerWrap) && (f.samplerWrap[0] || f.samplerWrap[1]))return BadArgument;
-    if(f.rasterReserved || (f.magLinearMask&~f.textureMask) ||
+    if(!validProgramMipmaps(f.flags,f.textureMask,f.samplerMips) || (f.magLinearMask&~f.textureMask) ||
        (!(f.flags&ProgramSeparateFilters) && f.magLinearMask))return BadArgument;
     for(unsigned unit=0;unit<16;++unit) {
         uint32_t s=(f.samplerWrap[0]>>(2*unit))&3U,t=(f.samplerWrap[1]>>(2*unit))&3U;

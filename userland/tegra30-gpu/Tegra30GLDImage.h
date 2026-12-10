@@ -9,6 +9,7 @@ namespace TegraGLDImage {
 enum { MaxDimension=2048 };
 enum { DescriptorBytes=0xf8,FramebufferDescriptorBytes=0xcc,FramebufferStateBytes=0x30 };
 enum { CpuDescriptorBytes=0x110 };
+enum { CpuLevelBytes=CpuDescriptorBytes-DescriptorBytes, MaxMipLevels=12 };
 // Current GLE CPU level zero follows the common descriptor at +f8. Its
 // State3000 has tightly copied pixels; native CA's state3100 borrows caller
 // pixels with an input-element storage width. row/bytes bound that source,
@@ -21,6 +22,13 @@ bool decodeCpu(const void *descriptor,size_t bytes,CpuImage &);
 // Logical level geometry may exist before a CPU bitmap is allocated (NULL
 // TexImage data). This variant does not authorize reading pixel storage.
 bool decodeCpuLayout(const void *descriptor,size_t bytes,CpuImage &);
+struct CpuMipChain {
+    uint32_t count;
+    CpuImage levels[MaxMipLevels];
+};
+// Complete POT client/CPU-resident levels in the original GLE texture object.
+bool decodeMipChain(const void *descriptor,size_t bytes,CpuMipChain &);
+size_t mipDescriptorBytes(const void *descriptor,size_t commonBytes);
 // Native glRenderbufferStorage's geometry-only, single-sample RGBA8 class
 // (3002). Its generation changes on every storage replacement, including a
 // same-size allocation. It owns no CPU bitmap and cannot be a GL sampler.
@@ -99,6 +107,7 @@ bool prepare(const void *descriptor,size_t bytes,Binding &,Image &,
 // Never modify a previous backing that an accepted GPU job may still sample.
 bool prepareCpu(const void *descriptor,size_t bytes,Binding &,Image &);
 bool prepareCpuTarget(const void *descriptor,size_t bytes,Binding &,Image &);
+bool prepareMipChain(const CpuMipChain &,Binding &,Image &);
 // Geometry-only native RGBA8/RGB565/RGBA4/RGB5_A1 RBOs use real4/2-byte backing.
 // GPU-current storage must reuse its retained generation, never allocate here.
 bool prepareColorRenderbuffer(const void *descriptor,size_t bytes,Binding &,Image &);

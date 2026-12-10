@@ -159,10 +159,9 @@ bool matchesSurface(const void *descriptor,size_t bytes,const TegraDisplay::Geom
             (g.format!=TegraDisplay::RGBA && g.format!=TegraDisplay::BGRA))return false;
     return word(p,0x44)!=0x10 || g.format==TegraDisplay::BGRA;
 }
-static bool decodeCpuImage(const void *descriptor,size_t bytes,CpuImage &out,bool requirePixels) {
-    if(!descriptor || bytes<CpuDescriptorBytes)return false;
-    const uint8_t *p=(const uint8_t *)descriptor,*level=p+DescriptorBytes;
-    uint16_t type=half(p,0),format=half(level,0x10),storage=half(level,10),pixelType=half(level,0x12);
+static bool decodeCpuLevel(const uint8_t *p,const uint8_t *level,uint32_t width,uint32_t height,
+                           CpuImage &out,bool requirePixels) {
+    uint16_t format=half(level,0x10),storage=half(level,10),pixelType=half(level,0x12);
     // +0xb is native storage flags: 20 geometry, 10 CPU current, 40 GPU
     // current, 01 client storage. NULL TexImage starts at 2000; readback
     // allocates a CPU destination before changing 40 to 10. Layout decoding
@@ -181,14 +180,7 @@ static bool decodeCpuImage(const void *descriptor,size_t bytes,CpuImage &out,boo
         (pixelType==0x1401 && half(p,0xba)==0x1401 &&
          (format==0x1908 || format==0x80e1) && (half(p,0xb8)==0x1908 || half(p,0xb8)==0x80e1)) ||
         ((half(p,0xb8)==2 || half(p,0xb8)==4) && half(p,0xba)==1) || nativeTarget;
-    // Single GL_TEXTURE_2D, base level zero, depth one. CPU class1000 must
-    // never take the IOSurface/CF reference branch at descriptor+f4.
-    if((type&0x1c0f)!=0x1003 || (type&0x2000) || p[0xc0] ||
-       (word(p,0xd4)!=1 && !(nativeTarget && !word(p,0xd4))) ||
-       half(p,0xb6)!=1 || half(p,0xf0) || half(p,0xf2) ||
-       word(p,0xc) || word(p,0xf4) ||
-       half(level,8)!=1 || !storageValid ||
-       half(level,4)!=half(p,0xb2) || half(level,6)!=half(p,0xb4) ||
+    if(half(level,8)!=1 || !storageValid || half(level,4)!=width || half(level,6)!=height ||
        (half(level,14)!=half(level,6) && (requirePixels || word(level,0x14) || half(level,14))) ||
        !commonFormat)return false;
     CpuImage image={half(level,4),half(level,6),format,word(level,0x14),0,0,0,word(level,0),pixelType};
@@ -217,8 +209,47 @@ static bool decodeCpuImage(const void *descriptor,size_t bytes,CpuImage &out,boo
     if(image.address>0xffffffffU-image.bytes)return false;
     out=image;return true;
 }
+static bool cpuTextureHeader(const uint8_t *p) {
+    const uint16_t type=half(p,0);
+    // GL_TEXTURE_2D, base level zero, depth one and native CPU class1000.
+    return (type&0x1c0f)==0x1003 && !(type&0x2000) && !p[0xc0] &&
+        half(p,0xb6)==1 && !half(p,0xf0) && !half(p,0xf2) && !word(p,0xc) && !word(p,0xf4);
+}
+static bool decodeCpuImage(const void *descriptor,size_t bytes,CpuImage &out,bool requirePixels) {
+    if(!descriptor || bytes<CpuDescriptorBytes)return false;
+    const uint8_t *p=(const uint8_t *)descriptor;
+    const uint32_t levels=word(p,0xd4);
+    const bool nativeTarget=!requirePixels && half(p,0xb8)==5 && half(p,0xba)==1;
+    if(!cpuTextureHeader(p) || (levels&~((1U<<MaxMipLevels)-1)) ||
+       (!(levels&1U) && !(nativeTarget && !levels)))return false;
+    return decodeCpuLevel(p,p+DescriptorBytes,half(p,0xb2),half(p,0xb4),out,requirePixels);
+}
 bool decodeCpu(const void *descriptor,size_t bytes,CpuImage &out) {return decodeCpuImage(descriptor,bytes,out,true);}
 bool decodeCpuLayout(const void *descriptor,size_t bytes,CpuImage &out) {return decodeCpuImage(descriptor,bytes,out,false);}
+size_t mipDescriptorBytes(const void *descriptor,size_t bytes) {
+    if(!descriptor || bytes<DescriptorBytes)return 0;
+    const uint8_t *p=(const uint8_t *)descriptor;
+    TegraTexture::MipLayout layout;
+    if(!cpuTextureHeader(p) || !TegraTexture::mipLayout(half(p,0xb2),half(p,0xb4),layout))return 0;
+    const uint32_t required=(1U<<(layout.maxLevel+1))-1;
+    if((word(p,0xd4)&required)!=required || (word(p,0xd4)&~((1U<<MaxMipLevels)-1)))return 0;
+    return DescriptorBytes+(layout.maxLevel+1)*CpuLevelBytes;
+}
+bool decodeMipChain(const void *descriptor,size_t bytes,CpuMipChain &out) {
+    const size_t needed=mipDescriptorBytes(descriptor,bytes);
+    if(!needed || bytes<needed)return false;
+    const uint8_t *p=(const uint8_t *)descriptor;
+    uint32_t width=half(p,0xb2),height=half(p,0xb4);
+    CpuMipChain chain={};chain.count=(needed-DescriptorBytes)/CpuLevelBytes;
+    for(unsigned i=0;i<chain.count;++i) {
+        CpuImage &image=chain.levels[i];
+        if(!decodeCpuLevel(p,p+DescriptorBytes+i*CpuLevelBytes,width,height,image,true) ||
+           image.outputFormat!=chain.levels[0].outputFormat)return false;
+        if(width>1)width>>=1;
+        if(height>1)height>>=1;
+    }
+    out=chain;return true;
+}
 bool decodeColorRenderbuffer(const void *descriptor,size_t bytes,CpuImage &out) {
     if(!descriptor || bytes<CpuDescriptorBytes)return false;
     const uint8_t *p=(const uint8_t *)descriptor,*level=p+DescriptorBytes;
@@ -308,8 +339,8 @@ bool levelInfo(const void *descriptor,size_t bytes,LevelInfo &out) {
     }
     out=info;return true;
 }
-bool copyCpuPixels(const CpuImage &image,const void *source,size_t sourceBytes,
-                   void *destination,size_t destinationBytes,uint32_t row) {
+static bool copyPixels(const CpuImage &image,const void *source,size_t sourceBytes,
+                       void *destination,size_t destinationBytes,uint32_t row) {
     uint32_t element=cpuElement(image.format,image.type);
     if(!source || !destination || !image.width || !image.height ||
        image.width>MaxDimension || image.height>MaxDimension ||
@@ -317,7 +348,7 @@ bool copyCpuPixels(const CpuImage &image,const void *source,size_t sourceBytes,
        image.outputFormat!=(image.format==0x80e1?TegraDisplay::BGRA:TegraDisplay::RGBA) ||
        !image.row || image.row>16384 ||
        image.bytes!=(image.height-1)*image.row+image.width*element ||
-       sourceBytes<image.bytes || row!=TegraTexture::rgbaRow(image.width) ||
+       sourceBytes<image.bytes || row<image.width*4 ||
        destinationBytes<(size_t)row*image.height)return false;
     uintptr_t a=(uintptr_t)source,b=(uintptr_t)destination;
     size_t used=(size_t)row*image.height;
@@ -356,6 +387,11 @@ bool copyCpuPixels(const CpuImage &image,const void *source,size_t sourceBytes,
         }
     }
     return true;
+}
+bool copyCpuPixels(const CpuImage &image,const void *source,size_t sourceBytes,
+                   void *destination,size_t destinationBytes,uint32_t row) {
+    return row==TegraTexture::rgbaRow(image.width) &&
+        copyPixels(image,source,sourceBytes,destination,destinationBytes,row);
 }
 bool restoreCpu(const CpuImage &image,const Binding &binding) {
     uint32_t element=cpuElement(image.format,image.type);
@@ -450,22 +486,9 @@ static bool prepareCpuImage(const void *descriptor,size_t bytes,Binding &binding
     }
     return preparePixels(cpu,binding,output);
 }
-bool preparePixels(const CpuImage &cpu,Binding &binding,Image &output) {
-    uint32_t element=cpuElement(cpu.format,cpu.type);
-    // Packed target allocation is reserved for geometry-only native color
-    // renderbuffers. Ordinary CPU textures/uploads keep canonical RGBA data.
-    const bool packedTarget=TegraDisplay::colorElement(cpu.outputFormat)==2;
-    const uint32_t packedType=cpu.outputFormat==TegraDisplay::RGB565?0x8363U:
-        cpu.outputFormat==TegraDisplay::RGBA4444?0x8033U:cpu.outputFormat==TegraDisplay::RGBA5551?0x8034U:0U;
-    if(packedTarget && (cpu.address || !packedType || cpu.type!=packedType ||
-       cpu.format!=(cpu.outputFormat==TegraDisplay::RGB565?0x1907U:0x1908U)))return false;
-    if(!element || !cpu.width || !cpu.height || cpu.width>MaxDimension || cpu.height>MaxDimension ||
-       !cpu.row || cpu.row>16384 ||
-       cpu.bytes!=(cpu.height-1)*cpu.row+cpu.width*element || cpu.address>0xffffffffU-cpu.bytes ||
-       (!packedTarget && cpu.outputFormat!=(cpu.format==0x80e1?TegraDisplay::BGRA:TegraDisplay::RGBA)))return false;
-    const uint32_t targetElement=packedTarget?2U:4U;
-    uint32_t row=TegraTexture::colorRow(cpu.width,targetElement),allocation=(row*cpu.height+4095)&~4095U;
-    int values[6]={(int)cpu.width,(int)cpu.height,(int)targetElement,(int)row,(int)allocation,(int)cpu.outputFormat};
+static bool allocatePixels(uint32_t width,uint32_t height,uint32_t element,uint32_t format,Binding &pending) {
+    uint32_t row=TegraTexture::colorRow(width,element),allocation=(row*height+4095)&~4095U;
+    int values[6]={(int)width,(int)height,(int)element,(int)row,(int)allocation,(int)format};
     const void *keys[6]={kIOSurfaceWidth,kIOSurfaceHeight,kIOSurfaceBytesPerElement,
         kIOSurfaceBytesPerRow,kIOSurfaceAllocSize,kIOSurfacePixelFormat};
     const void *numbers[6]={};unsigned count=0;
@@ -479,13 +502,32 @@ bool preparePixels(const CpuImage &cpu,Binding &binding,Image &output) {
     if(!properties)return false;
     void *surface=IOSurfaceCreate(properties);CFRelease(properties);
     if(!surface)return false;
-    Binding pending={};pending.runtime=nativeRuntime;pending.surface=(uintptr_t)surface;
-    pending.image.id=IOSurfaceGetID(surface);pending.image.kind=packedTarget?2U:3U;
+    pending.runtime=nativeRuntime;pending.surface=(uintptr_t)surface;
+    pending.image.id=IOSurfaceGetID(surface);pending.image.kind=element==2?2U:3U;
     TegraDisplay::Geometry &g=pending.image.geometry;
-    if(!nativeDescribe(pending.surface,pending.image.id,g) || g.width!=cpu.width ||
-       g.height!=cpu.height || g.row!=row || g.format!=cpu.outputFormat) {
+    if(!nativeDescribe(pending.surface,pending.image.id,g) || g.width!=width ||
+       g.height!=height || g.row!=row || g.format!=format) {
         release(pending);return false;
     }
+    return true;
+}
+bool preparePixels(const CpuImage &cpu,Binding &binding,Image &output) {
+    uint32_t element=cpuElement(cpu.format,cpu.type);
+    // Packed target allocation is reserved for geometry-only native color
+    // renderbuffers. Ordinary CPU textures/uploads keep canonical RGBA data.
+    const bool packedTarget=TegraDisplay::colorElement(cpu.outputFormat)==2;
+    const uint32_t packedType=cpu.outputFormat==TegraDisplay::RGB565?0x8363U:
+        cpu.outputFormat==TegraDisplay::RGBA4444?0x8033U:cpu.outputFormat==TegraDisplay::RGBA5551?0x8034U:0U;
+    if(packedTarget && (cpu.address || !packedType || cpu.type!=packedType ||
+       cpu.format!=(cpu.outputFormat==TegraDisplay::RGB565?0x1907U:0x1908U)))return false;
+    if(!element || !cpu.width || !cpu.height || cpu.width>MaxDimension || cpu.height>MaxDimension ||
+       !cpu.row || cpu.row>16384 ||
+       cpu.bytes!=(cpu.height-1)*cpu.row+cpu.width*element || cpu.address>0xffffffffU-cpu.bytes ||
+       (!packedTarget && cpu.outputFormat!=(cpu.format==0x80e1?TegraDisplay::BGRA:TegraDisplay::RGBA)))return false;
+    Binding pending={};
+    if(!allocatePixels(cpu.width,cpu.height,packedTarget?2:4,cpu.outputFormat,pending))return false;
+    void *surface=(void *)pending.surface;
+    const TegraDisplay::Geometry &g=pending.image.geometry;
     uint32_t seed=0;
     if(IOSurfaceLock(surface,0,&seed)) {release(pending);return false;}
     void *base=IOSurfaceGetBaseAddress(surface);
@@ -500,6 +542,35 @@ bool preparePixels(const CpuImage &cpu,Binding &binding,Image &output) {
                 ((uint8_t *)base)[y*g.row+x*4+3]=255;
     }
     int unlocked=IOSurfaceUnlock(surface,0,&seed);
+    if(!copied || unlocked) {release(pending);return false;}
+    release(binding);binding=pending;output=pending.image;return true;
+}
+bool prepareMipChain(const CpuMipChain &chain,Binding &binding,Image &output) {
+    const CpuImage &first=chain.levels[0];
+    TegraTexture::MipLayout layout;
+    if(!TegraTexture::mipLayout(first.width,first.height,layout) || chain.count!=layout.maxLevel+1)return false;
+    Binding pending={};
+    if(!allocatePixels(first.width,TegraTexture::mipSurfaceHeight(first.height),4,first.outputFormat,pending))return false;
+    void *surface=(void *)pending.surface;
+    const size_t bytes=pending.image.geometry.bytes;
+    uint32_t seed=0;
+    if(layout.bytes>bytes || IOSurfaceLock(surface,0,&seed)) {release(pending);return false;}
+    uint8_t *base=(uint8_t *)IOSurfaceGetBaseAddress(surface);
+    bool copied=base!=0;
+    if(copied)memset(base,0,bytes);
+    size_t offset=0;
+    uint32_t width=first.width,height=first.height;
+    for(unsigned i=0;copied && i<chain.count;++i) {
+        const CpuImage &level=chain.levels[i];
+        const uint32_t row=TegraTexture::mipRow(width);
+        copied=level.width==width && level.height==height && level.outputFormat==first.outputFormat &&
+            level.address && level.address<=0xffffffffU-level.bytes &&
+            copyPixels(level,(const void *)(uintptr_t)level.address,level.bytes,base+offset,bytes-offset,row);
+        offset+=row*height;
+        if(width>1)width>>=1;
+        if(height>1)height>>=1;
+    }
+    const int unlocked=IOSurfaceUnlock(surface,0,&seed);
     if(!copied || unlocked) {release(pending);return false;}
     release(binding);binding=pending;output=pending.image;return true;
 }

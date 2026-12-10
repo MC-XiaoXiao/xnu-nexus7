@@ -182,6 +182,7 @@ uint32_t Queue::submitProgramBatchChecked(uint32_t session,TegraSurfaceResources
         }
         q.vertices.dma=vertexIOVA+work.vertexOffset(i);q.vertices.bytes=ProgramVertexBytes;
         q.flags=f.flags;q.linearMask=f.linearMask&q.textureMask;q.magLinearMask=f.magLinearMask;
+        q.samplerMips=f.samplerMips;
         q.clip.x=f.x;q.clip.y=f.y;q.clip.width=f.width;q.clip.height=f.height;
         q.vertex=&f.vertex;q.fragment=&f.fragment;q.vertexUniforms=&f.vertexUniforms;q.fragmentUniforms=&f.fragmentUniforms;
         memcpy(q.viewport,f.viewport,sizeof(q.viewport));memcpy(q.samplerWrap,f.samplerWrap,sizeof(q.samplerWrap));

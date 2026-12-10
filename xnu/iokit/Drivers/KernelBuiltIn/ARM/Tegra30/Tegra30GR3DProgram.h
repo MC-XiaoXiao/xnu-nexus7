@@ -25,15 +25,30 @@ struct ProgramQuad {
     Image depth,stencil;
     TegraAttachment::State depthStencil;
     uint32_t polygonOffset[2];
+    uint32_t samplerMips;
 };
 struct ProgramCommandInfo {TegraGPUProgram::Layout program;uint32_t textureMask,wordCount;};
 typedef char ProgramCommandInfoBytes[sizeof(ProgramCommandInfo)==32?1:-1];
 #ifdef __arm__
-typedef char ProgramQuadARMBytes[sizeof(ProgramQuad)==624?1:-1];
+typedef char ProgramQuadARMBytes[sizeof(ProgramQuad)==628?1:-1];
 typedef char ProgramQuadARMVertexOffset[__builtin_offsetof(ProgramQuad,vertex)==444?1:-1];
 #endif
 ProgramResult measureProgramQuad(const ProgramQuad &,uint32_t ownedSyncpoint,ProgramCommandInfo &,
                                 const TegraGPUProgram::PreparedUpload *prepared=0);
+// Retain the checked command shape for one immutable draw. This is CPU-only
+// scratch for the current build; the quad and compiled upload must stay valid
+// and unchanged until emission.
+class ProgramQuadEncoding {
+    const ProgramQuad *quad;
+    const TegraGPUProgram::PreparedUpload *upload;
+    ProgramCommandInfo info;
+    uint32_t prefix,syncpoint;
+public:
+    ProgramQuadEncoding():quad(0),upload(0),prefix(0),syncpoint(0){}
+    ProgramResult prepare(const ProgramQuad &,uint32_t ownedSyncpoint,const TegraGPUProgram::PreparedUpload *);
+    uint32_t wordCount() const {return quad?info.wordCount:0;}
+    ProgramResult emit(uint32_t *scratch,size_t capacityWords,ProgramCommandInfo &) const;
+};
 // No arbitrary commands enter. Both outputs are preserved on failure. Scratch
 // must be caller-owned and separate from all immutable inputs and info. Class,
 // Tegra30 reset, viewport/scissor, owned RT1/texture/attribute bindings, validated

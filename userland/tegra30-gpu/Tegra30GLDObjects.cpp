@@ -32,6 +32,12 @@ struct ProgramCode {
     TegraGLDShader::Program vertex,fragment;
     uint64_t id;ProgramCode *next;
 };
+struct MipBacking {
+    TegraGLDImage::Binding image;
+    TegraGLDImage::CpuMipChain snapshot;
+    TegraRender::ImageResource resource;
+    bool current;
+};
 struct Object {
     Object *next,*parent,*hashNext,*descriptorNext,*fenceNext,*cpuTextureNext;
     struct TextureBinding {Object *texture,*sampler;uint32_t address;};
@@ -46,7 +52,8 @@ struct Object {
     TegraGLDPixelFormat::Format format;
     TegraGLDImage::Binding image;
     TegraGLDImage::CpuImage cpuSnapshot;
-    bool cpuImage,colorRenderbuffer,auxiliaryImage,gpuWritten,cpuTextureTracked;
+    MipBacking *mips;
+    bool cpuImage,cpuDirty,colorRenderbuffer,auxiliaryImage,gpuWritten,cpuTextureTracked;
     TegraGLDImage::Attachment attachmentSnapshot;
     TegraRender::ImageResource resource;
     uint32_t resourceRoles;
@@ -67,6 +74,7 @@ struct Object {
     size_t compiledSourceBytes;
     TegraGLDShader::Descriptor compiledDescriptor;
     TegraGLDShader::Runtime compiledRuntime;
+    int compiledResult;
     bool compiledNativeRuntime;
     ProgramCode *programCodes;
     struct ProgramCodeHint {uint64_t generation,id;} programCodeHints[4];
@@ -220,17 +228,18 @@ uint64_t nativeProgramCode(Object *o,const TegraRender::ProgramFrame &frame,unsi
     entry->next=o->programCodes;o->programCodes=entry;++o->programCodeCount;
     return rememberProgramCode(o,slot,generation,entry->id);
 }
-uint32_t collectNativeProgram(Object *o,const TegraRender::ProgramFrame &frame,unsigned slot,uint64_t generation) {
+uint32_t collectNativeProgram(Object *o,TegraRender::ProgramFrame &frame,unsigned slot,uint64_t generation,
+                              uint32_t attributeMask,bool premultipliedSourceOver=false) {
     using namespace TegraRender;
     if(library.nativeBatch.count && library.batchContext!=o) {
         uint32_t result=flushNativeBatch();if(result)return result;
     }
     if(o->quadUncertain)return Error;
     const uint64_t code=nativeProgramCode(o,frame,slot,generation);
-    uint32_t result=library.nativeBatch.append(frame,code);
+    uint32_t result=library.nativeBatch.appendNative(frame,code,attributeMask,premultipliedSourceOver);
     if(result==Busy) {
         result=flushNativeBatch();if(result)return result;
-        result=library.nativeBatch.append(frame,code);
+        result=library.nativeBatch.appendNative(frame,code,attributeMask,premultipliedSourceOver);
     }
     // A dense dynamic record can exceed the compact wire bound. Its complete
     // legacy snapshot remains valid; flush a prior catalog group before it.
@@ -240,6 +249,8 @@ uint32_t collectNativeProgram(Object *o,const TegraRender::ProgramFrame &frame,u
     }
     if(result)return result;
     library.batchContext=o;o->quadPending=true;
+    // The wire limit counts encoded records. An appended draw that extends
+    // the existing record does not consume a slot or require an early IPC.
     return library.nativeBatch.count==ProgramBatchDrawLimit?flushNativeBatch():Success;
 }
 unsigned contextFenceBindings(Object *context) {
@@ -266,9 +277,17 @@ void finishTermination() {
 }
 void invalidateStage(Object *o) {
     free(o->compiledStage);free(o->compiledSource);
-    o->compiledStage=0;o->compiledSource=0;o->compiledSourceBytes=0;
+    o->compiledStage=0;o->compiledSource=0;o->compiledSourceBytes=0;o->compiledResult=Success;
     memset(&o->compiledDescriptor,0,sizeof(o->compiledDescriptor));
     memset(&o->compiledRuntime,0,sizeof(o->compiledRuntime));o->compiledNativeRuntime=false;
+}
+void releaseMipBacking(Object *o) {
+    if(!o->mips)return;
+    if(o->mips->resource.resource && !o->parent->resourcesUncertain &&
+       TegraGLDTransport::releaseImage(o->parent->connection,o->mips->resource.resource))
+        o->parent->resourcesUncertain=true;
+    TegraGLDImage::release(o->mips->image);
+    free(o->mips);o->mips=0;
 }
 void dispose(Object *o) {
     Object **link=&library.objects;
@@ -294,6 +313,7 @@ void dispose(Object *o) {
         if(*link==o)*link=o->cpuTextureNext;
     }
     if(o->parent)--o->parent->children;
+    releaseMipBacking(o);
     if(o->resource.resource && o->parent && !o->parent->resourcesUncertain &&
        TegraGLDTransport::releaseImage(o->parent->connection,o->resource.resource))
         o->parent->resourcesUncertain=true; // share close owns final cleanup
@@ -365,6 +385,8 @@ void reclaimImageLocked(Kind kind,Object *parent,Object *o) {
     // Mercury reclaim entries for them are void no-ops. Never free GLE data.
     if(kind==BufferKind || kind==VertexArrayKind)return;
     if((kind!=TextureKind && kind!=FramebufferKind) || !o->state)return;
+    releaseMipBacking(o);
+    if(parent->resourcesUncertain)return;
     if(o->gpuWritten)return; // retain the only current pixels until readback
     if(o->auxiliaryImage) {
         uint16_t storage;memcpy(&storage,(const uint8_t *)o->descriptor+TegraGLDImage::DescriptorBytes+10,2);
@@ -386,7 +408,7 @@ void reclaimImageLocked(Kind kind,Object *parent,Object *o) {
         }
     }
     memset(&o->resource,0,sizeof(o->resource));o->resourceRoles=0;
-    o->cpuImage=false;o->colorRenderbuffer=false;o->auxiliaryImage=false;o->gpuWritten=false;
+    o->cpuImage=false;o->cpuDirty=false;o->colorRenderbuffer=false;o->auxiliaryImage=false;o->gpuWritten=false;
     memset(&o->cpuSnapshot,0,sizeof(o->cpuSnapshot));memset(&o->attachmentSnapshot,0,sizeof(o->attachmentSnapshot));
     TegraGLDImage::release(o->image);
     if(kind==TextureKind)((uint8_t *)o->state)[0x10]|=0xf;
@@ -446,7 +468,7 @@ bool resident(Object *parent,Object *o) {
         if(o->gpuWritten) {
             if(cpu.width!=o->cpuSnapshot.width || cpu.height!=o->cpuSnapshot.height ||
                cpu.format!=o->cpuSnapshot.format || cpu.type!=o->cpuSnapshot.type)return false;
-        }else if(((const uint8_t *)o->state)[0x10] || memcmp(&cpu,&o->cpuSnapshot,sizeof(cpu)))return false;
+        }else if(o->cpuDirty || ((const uint8_t *)o->state)[0x10] || memcmp(&cpu,&o->cpuSnapshot,sizeof(cpu)))return false;
     }
     return parent && o && o->parent==parent && !parent->resourcesUncertain &&
         o->resource.resource && candidate(o,c) &&
@@ -551,6 +573,7 @@ bool loadTexture(Object *parent,Object *o) {
     TegraGLDImage::Candidate c;
     if(!accepting() || !parent || !o || o->parent!=parent || parent->resourcesUncertain ||
        !o->state || !candidate(o,c))return false;
+    if(o->mips && ((const uint8_t *)o->state)[0x10])o->mips->current=false;
     uint16_t type;memcpy(&type,o->descriptor,2);
     TegraGLDImage::CpuImage renderbuffer;
     if(TegraGLDImage::decodeColorRenderbuffer(o->descriptor,TegraGLDImage::CpuDescriptorBytes,renderbuffer)) {
@@ -580,14 +603,10 @@ bool loadTexture(Object *parent,Object *o) {
         o->cpuTextureNext=library.cpuTextures;library.cpuTextures=o;o->cpuTextureTracked=true;
     }
     uint8_t *state=(uint8_t *)o->state;
-    memset(state+4,0,12);state[0x10]=0;return true;
+    memset(state+4,0,12);state[0x10]=0;o->cpuDirty=false;return true;
 }
-bool framebufferAttachments(Object *parent,Object *framebuffer,const TegraGLDImage::Candidate &color,
-                            Object *&depth,Object *&stencil) {
-    if(!parent || !framebuffer || framebuffer->parent!=parent)return false;
-    TegraGLDImage::Attachments handles;
-    if(!TegraGLDImage::decodeFramebuffer(framebuffer->descriptor,TegraGLDImage::FramebufferDescriptorBytes,
-        framebuffer->state,TegraGLDImage::FramebufferStateBytes,handles))return false;
+bool resolveFramebufferAttachments(Object *parent,const TegraGLDImage::Attachments &handles,
+                                   const TegraGLDImage::Candidate &color,Object *&depth,Object *&stencil) {
     Object *objects[2]={};const uint32_t ids[2]={handles.depth,handles.stencil};
     for(unsigned i=0;i<2;++i)if(ids[i]) {
         objects[i]=lookupWire(ids[i],TextureKind);TegraGLDImage::Attachment attachment;
@@ -598,13 +617,21 @@ bool framebufferAttachments(Object *parent,Object *framebuffer,const TegraGLDIma
     }
     depth=objects[0];stencil=objects[1];return true;
 }
+bool framebufferAttachments(Object *parent,Object *framebuffer,const TegraGLDImage::Candidate &color,
+                            Object *&depth,Object *&stencil) {
+    if(!parent || !framebuffer || framebuffer->parent!=parent)return false;
+    TegraGLDImage::Attachments handles;
+    return TegraGLDImage::decodeFramebuffer(framebuffer->descriptor,TegraGLDImage::FramebufferDescriptorBytes,
+        framebuffer->state,TegraGLDImage::FramebufferStateBytes,handles) &&
+        resolveFramebufferAttachments(parent,handles,color,depth,stencil);
+}
 Object *framebufferTexture(Object *parent,Object *o,TegraGLDImage::Candidate *geometry=0,
                            Object **depthOut=0,Object **stencilOut=0) {
     if(!parent || !o || o->parent!=parent || !o->descriptor || !o->state)return 0;
-    uint32_t handle;
+    TegraGLDImage::Attachments handles;
     if(!TegraGLDImage::decodeFramebuffer(o->descriptor,TegraGLDImage::FramebufferDescriptorBytes,
-                                       o->state,TegraGLDImage::FramebufferStateBytes,handle))return 0;
-    Object *texture=lookupWire(handle,TextureKind);
+                                       o->state,TegraGLDImage::FramebufferStateBytes,handles))return 0;
+    Object *texture=lookupWire(handles.color,TextureKind);
     TegraGLDImage::Candidate c;uint16_t kind;memcpy(&kind,o->descriptor,2);
     if(!texture || texture->parent!=parent || !candidate(texture,c) || kind!=(c.kind==3?3:0x2000))return 0;
     uint16_t storage;memcpy(&storage,texture->descriptor,2);
@@ -616,7 +643,7 @@ Object *framebufferTexture(Object *parent,Object *o,TegraGLDImage::Candidate *ge
                  !TegraGLDImage::renderable(cpu))return 0;
     }
     Object *depth=0,*stencil=0;
-    if(!framebufferAttachments(parent,o,c,depth,stencil))return 0;
+    if(!resolveFramebufferAttachments(parent,handles,c,depth,stencil))return 0;
     if(geometry)*geometry=c;if(depthOut)*depthOut=depth;if(stencilOut)*stencilOut=stencil;
     return texture;
 }
@@ -697,9 +724,10 @@ int compile(Object *o,TegraGLDShader::Program &output,const TegraGLDShader::Runt
     const bool matchingRuntime=runtime?!o->compiledNativeRuntime &&
         runtime->linearize==o->compiledRuntime.linearize && runtime->release==o->compiledRuntime.release:
         o->compiledNativeRuntime;
-    if(status==TegraGLDShader::Compiled && o->compiledStage && o->compiledSource && matchingRuntime &&
+    if(status==TegraGLDShader::Compiled && o->compiledSource && matchingRuntime &&
        bytes==o->compiledSourceBytes && !memcmp(&descriptor,&o->compiledDescriptor,sizeof(descriptor)) &&
        tegraBytesEqual(descriptor.rawPP,o->compiledSource,bytes)) {
+        if(o->compiledResult!=Success)return o->compiledResult;
         if(activeOnly)return TegraGLDShader::copyActiveProgram(*o->compiledStage,output)?Success:BadValue;
         output=*o->compiledStage;return Success;
     }
@@ -710,29 +738,39 @@ int compile(Object *o,TegraGLDShader::Program &output,const TegraGLDShader::Runt
     if(snapshot)memcpy(snapshot,descriptor.rawPP,bytes);
     if(status==TegraGLDShader::Compiled)status=runtime?TegraGLDShader::compile(descriptor,*runtime,output):
         TegraGLDShader::compileNative(descriptor,output);
-    if(status==TegraGLDShader::Compiled) {
+    int result;
+    switch(status) {
+    case TegraGLDShader::Compiled:result=Success;break;
+    case TegraGLDShader::NoMemory:
+    case TegraGLDShader::ResourceLimit:result=BadAlloc;break;
+    case TegraGLDShader::InvalidDescriptor:
+    case TegraGLDShader::InvalidPP:result=BadValue;break;
+    default:result=BadCodeModule;break;
+    }
+    if(status==TegraGLDShader::Compiled || status==TegraGLDShader::UnsupportedPP || status==TegraGLDShader::ResourceLimit) {
         // A native linearizer may change its input. Cache only a proven stable
         // envelope. Future raw edits or descriptor/runtime changes miss even
         // when GLE reuses the same pointer; modification also invalidates it.
+        // Backend rejections are deterministic. Linearizer allocation failures
+        // still retry because the same shader can succeed when memory returns.
         size_t after=0;
         if(snapshot && TegraGLDShader::sourceSize(descriptor,after)==TegraGLDShader::Compiled && after==bytes &&
            tegraBytesEqual(snapshot,descriptor.rawPP,bytes)) {
-            TegraGLDShader::Program *stage=(TegraGLDShader::Program *)malloc(sizeof(*stage));
-            if(stage) {
-                *stage=output;invalidateStage(o);o->compiledStage=stage;o->compiledSource=snapshot;
+            TegraGLDShader::Program *stage=result==Success?
+                (TegraGLDShader::Program *)malloc(sizeof(*stage)):0;
+            if(stage || result!=Success) {
+                if(stage)*stage=output;
+                invalidateStage(o);o->compiledStage=stage;o->compiledSource=snapshot;o->compiledResult=result;
                 o->compiledSourceBytes=bytes;o->compiledDescriptor=descriptor;
                 o->compiledNativeRuntime=!runtime;
                 if(runtime)o->compiledRuntime=*runtime;
                 snapshot=0;
             }
         }
-        free(snapshot);return Success;
     }
     free(snapshot);
-    traceFailure("shader compile",status,descriptor.type,descriptor.stage,(uint32_t)bytes);
-    if(status==TegraGLDShader::NoMemory || status==TegraGLDShader::ResourceLimit)return BadAlloc;
-    if(status==TegraGLDShader::InvalidDescriptor || status==TegraGLDShader::InvalidPP)return BadValue;
-    return BadCodeModule;
+    if(result!=Success)traceFailure("shader compile",status,descriptor.type,descriptor.stage,(uint32_t)bytes);
+    return result;
 }
 struct OwnedProgramFrame {
     TegraRender::ProgramFrame *frame;
@@ -756,7 +794,8 @@ static bool samplerWrap(uint16_t mode,uint32_t &output) {
     default:return false;
     }
 }
-Object *currentTexture(Object *context,unsigned unit,bool &linear,uint32_t *wrap=0,bool *magLinear=0) {
+Object *currentTexture(Object *context,unsigned unit,bool &linear,uint32_t *wrap=0,bool *magLinear=0,
+                       uint32_t *mip=0) {
     if(unit>=16)return 0;
     uint32_t address=wireWord(context->common,0x470c+unit*0x2c);
     if(!address || (address&3) || address>0xffffffffU-0x420U) {
@@ -793,12 +832,17 @@ Object *currentTexture(Object *context,unsigned unit,bool &linear,uint32_t *wrap
     const void *s=sampler->descriptor;uint16_t filter=wireHalf(s,0),mag=wireHalf(s,2);
     if(filter>=0x2700 && filter<=0x2703) {
         TegraGLDImage::Candidate image;
-        // GLES2 section3.7.7: q=floor(log2(max(width,height))). A decoded
-        // 1x1 level0 image has q=0, so all mip selections use that one image.
-        // Preserve nearest/linear filtering within the level and independent
-        // magnification. Larger textures still require a real mip chain.
-        if(!candidate(texture,image) || image.kind!=3 || image.width!=1 || image.height!=1) {
+        // A complete 1x1 texture has only level zero. Other mip filters
+        // require an independently validated chain of native CPU pixels.
+        if(!candidate(texture,image) || image.kind!=3) {
             traceFailure("texture mip filter",TegraRender::BadArgument,unit,filter,wireWord(texture->descriptor,0xb0),wireWord(texture->descriptor,0xd4));return 0;
+        }
+        if(image.width!=1 || image.height!=1) {
+            if(!mip || !TegraGLDImage::mipDescriptorBytes(texture->descriptor,TegraGLDImage::DescriptorBytes)) {
+                traceFailure("texture mip filter",TegraRender::BadArgument,unit,filter,
+                    wireWord(texture->descriptor,0xb0),wireWord(texture->descriptor,0xd4));return 0;
+            }
+            *mip=1U|(filter&2U);
         }
         filter=(filter&1U)?0x2601:0x2600;
     }
@@ -1056,6 +1100,7 @@ int modifyTexture(void *shared,void *texture,uint32_t flags) {
     // backing before use. Keep the previous owned resource until replacement
     // is validated; pending kernel jobs retain their independent leases.
     (void)flags;
+    if(o->mips)o->mips->current=false;
     // GLE geometry changes increment level+0; GPU data dirtiness does not.
     // CPU destination allocation can change address/row without replacing
     // pixels, so it must preserve GPU authority until the restore callback.
@@ -1094,11 +1139,19 @@ int modifyTextureSubImage(void *context,void *texture,uint32_t level,uint32_t fa
     uint16_t type;memcpy(&type,o->descriptor,2);
     if((type&0x1c00)!=0x1000)return 0;
     TegraGLDImage::CpuImage cpu;
-    if(level || face || z || depth!=1 || x<0 || y<0 || width<=0 || height<=0 ||
-       !TegraGLDImage::decodeCpuLayout(o->descriptor,TegraGLDImage::CpuDescriptorBytes,cpu) ||
-       (uint32_t)x>cpu.width || (uint32_t)y>cpu.height ||
+    if(face || z || depth!=1 || x<0 || y<0 || width<=0 || height<=0)return 0;
+    if(level) {
+        // These levels are always kept in GLE's CPU storage. Its fallback
+        // updates them in place without changing the native geometry counter.
+        TegraGLDImage::CpuMipChain chain;
+        const size_t bytes=TegraGLDImage::mipDescriptorBytes(o->descriptor,TegraGLDImage::DescriptorBytes);
+        if(!bytes || !TegraGLDImage::decodeMipChain(o->descriptor,bytes,chain) || level>=chain.count)return 0;
+        cpu=chain.levels[level];
+    }else if(!TegraGLDImage::decodeCpuLayout(o->descriptor,TegraGLDImage::CpuDescriptorBytes,cpu))return 0;
+    if((uint32_t)x>cpu.width || (uint32_t)y>cpu.height ||
        (uint32_t)width>cpu.width-(uint32_t)x || (uint32_t)height>cpu.height-(uint32_t)y)return 0;
-    if(o->gpuWritten) {
+    if(o->mips)o->mips->current=false;
+    if(!level && o->gpuWritten) {
         bool complete=x==0 && y==0 && (uint32_t)width==cpu.width && (uint32_t)height==cpu.height;
         if(!complete) {
             TegraGLDImage::CpuImage destination;
@@ -1133,6 +1186,7 @@ int generateTextureMipmaps(void *context,void *texture,uint32_t face,uint32_t fl
     Lock lock;Object *caller=lookup(context,ContextKind),*o=lookup(texture,TextureKind);
     if(!accepting() || !caller || !o || o->parent!=caller->parent ||
        !o->descriptor || !o->state || face || flags)return 0;
+    if(o->mips)o->mips->current=false;
     TegraGLDImage::Candidate image;
     if(!caller->finishing && !caller->quadUncertain && !caller->parent->resourcesUncertain &&
        candidate(o,image) && image.kind==3 && image.width==1 && image.height==1 &&
@@ -1607,6 +1661,42 @@ static void releaseAlias(Object *parent,TegraRender::ImageResource &resource) {
        TegraGLDTransport::releaseImage(parent->connection,resource.resource))parent->resourcesUncertain=true;
     memset(&resource,0,sizeof(resource));
 }
+static uint32_t loadMipTexture(Object *parent,Object *texture,uint64_t &resource) {
+    using namespace TegraRender;
+    const void *descriptor=texture->descriptor;
+    TegraGLDImage::CpuMipChain chain;
+    const size_t bytes=TegraGLDImage::mipDescriptorBytes(descriptor,TegraGLDImage::DescriptorBytes);
+    if(!accepting() || !texture->state || texture->gpuWritten || parent->resourcesUncertain ||
+       !bytes || !TegraGLDImage::decodeMipChain(descriptor,bytes,chain))return BadArgument;
+    uint8_t *state=(uint8_t *)texture->state;
+    if(texture->mips && texture->mips->current && !state[0x10] &&
+       !memcmp(&chain,&texture->mips->snapshot,sizeof(chain))) {
+        resource=texture->mips->resource.resource;return Success;
+    }
+    uint32_t status=flushNativeBatch();
+    if(status)return status;
+    MipBacking *pending=(MipBacking *)calloc(1,sizeof(MipBacking));
+    if(!pending)return NoMemory;
+    TegraGLDImage::Image image;
+    if(!TegraGLDImage::prepareMipChain(chain,pending->image,image))status=NoMemory;
+    else status=imageAlias(parent,image,ImageTexture,pending->resource);
+    if(!status) {
+        // The old texture resource may still be leased by accepted draws.
+        // Publish a fresh immutable chain and retire only its import token.
+        releaseMipBacking(texture);
+        if(parent->resourcesUncertain)status=Error;
+    }
+    if(status) {
+        releaseAlias(parent,pending->resource);TegraGLDImage::release(pending->image);free(pending);
+        return status;
+    }
+    pending->snapshot=chain;pending->current=true;texture->mips=pending;
+    // GLE has one dirty byte for both paths. Keep an existing base-only
+    // backing dirty independently when this upload consumes that notification.
+    texture->cpuDirty|=state[0x10]!=0;
+    memset(state+4,0,12);state[0x10]=0;
+    resource=pending->resource.resource;return Success;
+}
 static uint32_t floatWord(float value) {uint32_t bits;memcpy(&bits,&value,4);return bits;}
 static void copyRegion(TegraRender::ImageQuad &q,uint32_t targetWidth,uint32_t targetHeight,
     uint32_t x,uint32_t y,uint32_t width,uint32_t height,uint32_t sourceWidth,uint32_t sourceHeight,
@@ -1707,6 +1797,7 @@ int uploadTextureSubImage(void *context,void *image,uint32_t face,uint32_t level
     if(sourceBuffer && (!buffer || buffer->parent!=caller->parent))return 0;
     TegraGLDImage::CpuImage initial;
     if(!TegraGLDImage::decodeCpuLayout(destination->descriptor,TegraGLDImage::CpuDescriptorBytes,initial) ||
+       (wireWord(destination->descriptor,0xd4)&~1U) ||
        (uint32_t)x>initial.width || (uint32_t)y>initial.height ||
        (uint32_t)width>initial.width-(uint32_t)x || (uint32_t)height>initial.height-(uint32_t)y ||
        type!=initial.type)return 0;
@@ -2143,8 +2234,10 @@ static uint32_t submitProgramDraw(Object *o,const ProgramQuad &q,TegraRender::Re
     if(TegraGLDFragment::colorMask(f.fragment.code.fragment,colorMask)!=TegraGLDFragment::Compiled)
         return traceFailure("program color mask",BadArgument,colorMask);
     const uint32_t targetHandle=wireWord(o->privateState,0x1c0);
-    Object *drawAttachment=framebufferTexture(o->parent,lookupWire(targetHandle,FramebufferKind));
-    const bool opaqueTarget=opaqueTexture(drawAttachment);
+    Object *target=lookupWire(targetHandle,FramebufferKind),*depth=0,*stencil=0;
+    TegraGLDImage::Candidate targetCandidate;
+    Object *attachment=framebufferTexture(o->parent,target,&targetCandidate,&depth,&stencil);
+    const bool opaqueTarget=opaqueTexture(attachment);
     if(opaqueTarget) {
         if(TegraGLDFragment::opaqueAlpha(f.fragment.code.fragment)!=TegraGLDFragment::Compiled)return BadArgument;
         dither=false;
@@ -2183,13 +2276,15 @@ static uint32_t submitProgramDraw(Object *o,const ProgramQuad &q,TegraRender::Re
     Object *textures[16]={};f.linearMask=q.linearMask;
     for(unsigned slot=0;slot<16;++slot)if(program.samplerMask&(1U<<slot)) {
         unsigned unit=f.fragmentUniforms.samplerUnits[slot];if(unit>=16)return BadArgument;
-        bool linear=false,magLinear=false;uint32_t wrap[2]={};
-        textures[unit]=nativeTextures?currentTexture(o,unit,linear,wrap,&magLinear):lookup(q.textures[unit],TextureKind);
+        bool linear=false,magLinear=false;uint32_t wrap[2]={},mip=0;
+        textures[unit]=nativeTextures?currentTexture(o,unit,linear,wrap,&magLinear,&mip):lookup(q.textures[unit],TextureKind);
         if(!textures[unit] || textures[unit]->parent!=o->parent)
             return traceFailure("program sampler binding",BadArgument,slot,unit,program.samplerMask);
         if(nativeTextures && linear)f.linearMask|=1U<<unit;
         if(nativeTextures?magLinear:((q.linearMask&(1U<<unit))!=0))f.magLinearMask|=1U<<unit;
         f.samplerWrap[0]|=wrap[0]<<(2*unit);f.samplerWrap[1]|=wrap[1]<<(2*unit);
+        if(mip&1U)f.samplerMips|=1U<<unit;
+        if(mip&2U)f.samplerMips|=1U<<(16+unit);
         f.textureMask|=1U<<unit;f.textures[unit]=0x8000000100000002ULL+unit;
     }
     f.version=Version;f.flags=primitive|(dither?ProgramDither:0);f.target=0x8000000100000001ULL;
@@ -2197,13 +2292,12 @@ static uint32_t submitProgramDraw(Object *o,const ProgramQuad &q,TegraRender::Re
     if(facing&TegraGLDRaster::CullBack)f.flags|=ProgramCullBack;
     if(facing&TegraGLDRaster::FrontClockwise)f.flags|=ProgramFrontClockwise;
     if(f.samplerWrap[0] || f.samplerWrap[1])f.flags|=ProgramSamplerWrap;
+    if(f.samplerMips)f.flags|=ProgramMipmaps;
     if(f.magLinearMask!=f.linearMask)f.flags|=ProgramSeparateFilters;
     else f.magLinearMask=0;
     f.x=q.scissor[0];f.y=q.scissor[1];f.width=q.scissor[2];f.height=q.scissor[3];
-    uint32_t handle;memcpy(&handle,(const uint8_t *)o->privateState+0x1c0,4);
-    Object *target=lookupWire(handle,FramebufferKind),*depth=0,*stencil=0;
-    TegraGLDImage::Candidate targetCandidate;
-    Object *attachment=framebufferTexture(o->parent,target,&targetCandidate,&depth,&stencil);
+    // Uniform binding and vertex packing operate on this draw's owned
+    // state while holding the registry lock. Reuse the attachment resolution.
     if(!attachment || f.x>targetCandidate.width || f.y>targetCandidate.height ||
        f.width>targetCandidate.width-f.x || f.height>targetCandidate.height-f.y)
         return traceFailure("program target bounds",BadArgument,f.x,f.y,f.width,f.height);
@@ -2275,8 +2369,14 @@ static uint32_t submitProgramDraw(Object *o,const ProgramQuad &q,TegraRender::Re
     }
     profile.mark(); // Vertices, raster and current resource associations.
     for(unsigned unit=0;unit<16;++unit)if(textures[unit]) {
-        if(!loadTexture(o->parent,textures[unit]))return NotReady;
-        f.textures[unit]=textures[unit]->resource.resource;
+        if(f.samplerMips&(1U<<unit)) {
+            uint32_t result=loadMipTexture(o->parent,textures[unit],f.textures[unit]);
+            if(result)return traceFailure("texture mip load",result,unit,
+                wireWord(textures[unit]->descriptor,0xb0),wireWord(textures[unit]->descriptor,0xd4));
+        }else {
+            if(!loadTexture(o->parent,textures[unit]))return NotReady;
+            f.textures[unit]=textures[unit]->resource.resource;
+        }
     }
     if(!loadFramebufferResolved(o->parent,target,attachment,depth,stencil))return NotReady;
     f.target=target->resource.resource;
@@ -2284,7 +2384,8 @@ static uint32_t submitProgramDraw(Object *o,const ProgramQuad &q,TegraRender::Re
     if(f.depthStencil.stencilTest)f.stencil=stencil->resource.resource;
     profile.mark(); // Image import/residency.
     TegraGLDTransport::Session session={o->parent->connection,o->connection,0};Receipt pending={};
-    uint32_t result=completion?collectNativeProgram(o,f,programSlot,programGeneration):
+    const bool mergeSourceOver=blend==TegraGLDRaster::PremultipliedSourceOver && colorMask==15 && !opaqueTarget;
+    uint32_t result=completion?collectNativeProgram(o,f,programSlot,programGeneration,program.attributeMask,mergeSourceOver):
         TegraGLDTransport::submitCheckedProgram(&session,f,program,&pending);
     profile.mark(); // Transport, including the kernel round trip.
     if(result)traceFailure("program transport",result,f.flags,f.textureMask,f.width,f.height);
@@ -2337,11 +2438,10 @@ static uint32_t submitRasterDraw(Object *o,const ProgramQuad &q,TegraRender::Rec
     if(!accepting() || o->quadUncertain || o->parent->resourcesUncertain)return traceFailure("raster uncertain",TegraRender::NotReady);
     if((o->quadPending && !completion) || o->finishing)return traceFailure("raster pending",TegraRender::Busy);
     uint32_t handle=wireWord(o->privateState,0x1c0);
-    Object *attachment=framebufferTexture(o->parent,lookupWire(handle,FramebufferKind));
     TegraGLDImage::Candidate target;
-    if(!attachment || !candidate(attachment,target))return traceFailure("raster target",TegraRender::BadArgument,handle);
     Object *depth=0,*stencil=0;
-    if(!framebufferAttachments(o->parent,lookupWire(handle,FramebufferKind),target,depth,stencil))return traceFailure("raster attachments",TegraRender::BadArgument);
+    if(!framebufferTexture(o->parent,lookupWire(handle,FramebufferKind),&target,&depth,&stencil))
+        return traceFailure("raster target",TegraRender::BadArgument,handle);
     ProgramQuad resolved=q;
     if(!currentProgram(o,resolved))return traceFailure("raster current program",TegraRender::BadArgument);
     TegraGLDRaster::State raster;

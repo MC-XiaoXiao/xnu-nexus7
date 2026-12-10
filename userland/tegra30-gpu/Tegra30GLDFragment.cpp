@@ -52,12 +52,14 @@ public:
         for(unsigned lane=0;lane<4;++lane) {words[2*lane]=0x000f87c8U;words[2*lane+1]=0x3e41f200U;}
         return true;
     }
-    bool interpolate(unsigned attribute,unsigned components) {
+    bool interpolate(unsigned attribute,unsigned components,bool packed=false) {
         Batch *b;if(!batch(b) || p.mfuCount==MaxBatches)return false;
         b->mfuSchedule=(p.mfuCount<<2)|1;
         uint64_t instruction=(uint64_t(4)<<58)|(uint64_t(1)<<54)|
             (uint64_t(0x1ca)<<43)|(uint64_t(0x1ba)<<32);
-        for(unsigned lane=0;lane<components;++lane)instruction|=uint64_t((attribute<<3)|2)<<(7*lane);
+        if(packed)p.attributes[attribute].tram|=InterpolationFX10ZW;
+        for(unsigned lane=packed?2U:0U;lane<components;++lane)
+            instruction|=uint64_t((attribute<<3)|(packed?4U:2U))<<(7*lane);
         p.mfu[p.mfuCount][0]=uint32_t(instruction>>32);
         p.mfu[p.mfuCount++][1]=uint32_t(instruction);return true;
     }
@@ -611,6 +613,105 @@ static bool identity(const PP::Operand &s) {
 static Source packedScalar(unsigned base,unsigned component) {
     Source s={base+component/2,1,component&1U,0,0};return s;
 }
+static bool temporarySource(const PP::Operand &source,const PP::Operation &producer) {
+    return source.bank==PP::Temporary && source.index==producer.destination.index;
+}
+static bool scalarTemporarySource(const PP::Operand &source,const PP::Operation &producer,unsigned component) {
+    return temporarySource(source,producer) && !source.negate && !source.absolute &&
+        source.swizzle[0]==component && source.swizzle[1]==component &&
+        source.swizzle[2]==component && source.swizzle[3]==component;
+}
+static bool maskedColorProgram(const PP::Program &pp,const uint16_t *samplers,Builder &build) {
+    const bool invertMask=pp.operationCount==7;
+    if(pp.operationCount!=6 && !invertMask)return false;
+    // The native compositor loads both textures first. The compiler can also
+    // tint the color before loading the mask when the samples are inlined,
+    // or compute the mask complement before tinting when both samples lead.
+    const bool tintFirst=pp.operations[1].opcode==PP::Multiply;
+    const bool invertBeforeTint=invertMask && pp.operations[2].opcode==PP::Subtract;
+    const PP::Operation &color=pp.operations[0],&mask=pp.operations[tintFirst?2:1];
+    const PP::Operation &tint=pp.operations[tintFirst?1:invertBeforeTint?3:2];
+    const PP::Operation &invert=pp.operations[invertBeforeTint?2:3];
+    const unsigned publishIndex=pp.operationCount-2;
+    const PP::Operation &apply=pp.operations[publishIndex-1];
+    const PP::Operation &publish=pp.operations[publishIndex],&end=pp.operations[publishIndex+1];
+    if(color.opcode!=PP::Texture || mask.opcode!=PP::Texture || tint.opcode!=PP::Multiply ||
+       (invertMask && invert.opcode!=PP::Subtract) ||
+       apply.opcode!=PP::Multiply || (publish.opcode!=PP::Convert && publish.opcode!=PP::Move) ||
+       end.opcode!=PP::Return || end.precision || end.raw[1])return false;
+    unsigned previous=0;
+    for(unsigned i=0;i<pp.operationCount;++i) {
+        const PP::Operation &o=pp.operations[i];
+        const uint32_t known=7U|0x38U|0x3fc0U|0x4000U|(7U<<19);
+        if(((o.raw[0]>>3)&7)!=previous || bool(o.raw[0]&0x4000U)!=(i==0) ||
+           (o.raw[0]&~known)!=(o.opcode==PP::Texture?0x28000U:0))return false;
+        previous=o.raw[0]&7;
+        if(i>publishIndex)break;
+        const PP::Operand &d=o.destination;
+        const unsigned components=invertMask && &o==&invert?1U:4U;
+        if(o.type!=PP::Float || o.precision!=(i<publishIndex?3U:2U) || o.components!=components ||
+           o.raw[1]!=(1U|((components-1)<<4)) || !PP::operationTypes(pp,o) ||
+           d.components!=components || !identity(d) || d.writeMask!=((1U<<components)-1) ||
+           d.bank!=(i<publishIndex?PP::Temporary:PP::Output) ||
+           (i<publishIndex && pp.temporaries[d.index].components!=components))return false;
+    }
+    const PP::Operation *textures[2]={&color,&mask};
+    for(unsigned i=0;i<2;++i) {
+        const PP::Operation &tex=*textures[i];
+        const PP::Operand &uv=tex.source[0],&sampler=tex.source[1];
+        if(!interpolatedCoordinates(uv) || pp.attributes[uv.index].components!=2 ||
+           sampler.bank!=PP::Parameter || samplers[sampler.index]==0xffffU ||
+           sampler.components!=1 || sampler.negate || sampler.absolute || sampler.swizzle[0] ||
+           tex.textureConfig[0]!=(3U|(uint32_t(pp.parameters[sampler.index].index)<<8)) ||
+           tex.textureConfig[1])return false;
+    }
+    const PP::Operand &varying=tint.source[0],&alpha=apply.source[1];
+    if(varying.bank!=PP::Attribute || !identity(varying) || pp.attributes[varying.index].components!=4 ||
+       pp.attributes[varying.index].precision!=3 || !temporarySource(tint.source[1],color) ||
+       !identity(tint.source[1]) || !temporarySource(apply.source[0],tint) ||
+       !identity(apply.source[0]) || !scalarTemporarySource(alpha,invertMask?invert:mask,invertMask?0U:3U) ||
+       !temporarySource(publish.source[0],apply) || !identity(publish.source[0]) ||
+       (!tintFirst && mask.destination.index==color.destination.index) ||
+       mask.destination.index==tint.destination.index)
+        return false;
+    if(invertMask) {
+        const PP::Operand &one=invert.source[0];
+        if(one.bank!=PP::Parameter || one.negate || one.absolute || !scalarTemporarySource(invert.source[1],mask,3))
+            return false;
+        const PP::Binding &constant=pp.parameters[one.index];
+        if(!constant.constant || pp.constants[constant.index][one.swizzle[0]]!=0x3f800000U)return false;
+    }
+
+    // Interpolate the lowp tint into r2/r3. Both TEX stages replace only
+    // their own UV pair (r0/r1), leaving the tint or tinted color intact.
+    // Preserve the signed tint product until applying the mask. The mask's
+    // alpha stays in r1.h until the last lane consumes it.
+    (void)build.interpolate(varying.index,4,true);
+    Batch *stage;uint32_t *words;
+    for(unsigned i=0;i<2;++i) {
+        const PP::Operation &tex=*textures[i];
+        (void)build.interpolate(tex.source[0].index,2);
+        (void)build.batch(stage);(void)build.arithmetic(*stage,words);
+        stage->texture=0x400U|samplers[tex.source[1].index];
+        if(i && invertMask) {
+            // Use a complete packed row update, with only alpha live after
+            // this packet. Preserve tinted color in the other two rows.
+            for(unsigned lane=0;lane<3;++lane)
+                alu(words+2*lane,lane/2,1U<<(lane&1),literal(false),literal(true),literal(false),true);
+            Source alpha=packedScalar(0,3);alpha.negate=1;
+            alu(words+6,1,2,alpha,literal(true),literal(true),true);
+            (void)build.batch(stage);(void)build.arithmetic(*stage,words);
+        }
+        for(unsigned lane=0;lane<4;++lane)
+            alu(words+2*lane,(i?0U:2U)+lane/2,1U<<(lane&1),packedScalar(2,lane),
+                packedScalar(0,i?3U:lane),literal(false),i!=0);
+    }
+    (void)build.batch(stage);(void)build.arithmetic(*stage,words);
+    for(unsigned lane=0;lane<4;++lane)
+        alu(words+2*lane,2+lane/2,1U<<(lane&1),packedScalar(0,lane),literal(true),literal(false),true);
+    stage->dw=0x28005U;build.p.pseqToDW=build.p.batchCount-1;
+    build.p.temporaryScalars=4;return true;
+}
 static bool uniformSource(const PP::Program &pp,const Program &p,const PP::Operand &s,unsigned lane,Source &value) {
     const PP::Binding &b=pp.parameters[s.index];unsigned index=0;
     while(index<p.uniformCount && (p.uniforms[index].index!=b.index ||
@@ -718,14 +819,7 @@ static bool packedColorProgram(const PP::Program &pp,const Program &checked,Prog
             }
             alu(words+2*lane,lane/2,1U<<(lane&1),value,literal(true),literal(false),true);
         }
-        if(color && color->bank==PP::Attribute) {
-            p.attributes[color->index].tram|=InterpolationFX10ZW;
-            (void)build.batch(stage);stage->mfuSchedule=(p.mfuCount<<2)|1;
-            uint64_t instruction=(uint64_t(4)<<58)|(uint64_t(1)<<54)|
-                (uint64_t(0x1ca)<<43)|(uint64_t(0x1ba)<<32);
-            for(unsigned lane=2;lane<4;++lane)instruction|=uint64_t((color->index<<3)|4)<<(7*lane);
-            p.mfu[p.mfuCount][0]=uint32_t(instruction>>32);p.mfu[p.mfuCount++][1]=uint32_t(instruction);
-        }
+        if(color && color->bank==PP::Attribute)(void)build.interpolate(color->index,4,true);
     }
     (void)build.batch(stage);(void)build.arithmetic(*stage,words);
     for(unsigned lane=0;lane<4;++lane)
@@ -747,15 +841,11 @@ Status compileGLES2(const void *bytes,size_t length,Program &output) {
     Builder build;Program &p=build.p;p.attributeCount=pp.attributeCount;
     uint16_t temporaries[PP::MaxBindings][4],parameters[PP::MaxBindings][4],samplers[PP::MaxBindings],scratch[PP::MaxOperations];
     memset(parameters,0xff,sizeof(parameters));memset(samplers,0xff,sizeof(samplers));
-    unsigned allocated=4;uint8_t defined[PP::MaxBindings]={0};
     for(unsigned i=0;i<pp.temporaryCount;++i) {
         const PP::Binding &b=pp.temporaries[i];
         if(!floating(b,0) && !booleanBinding(b,0))return UnsupportedPP;
     }
     const unsigned color=0;
-    const Status allocation=allocateTemporaries(pp,temporaries,scratch,allocated);
-    if(allocation!=Compiled)return allocation;
-    p.temporaryScalars=allocated;
     for(unsigned i=0;i<pp.attributeCount;++i) {
         // QuartzCore declares its texture coordinates F32. Interpolation uses
         // the Tegra FP20 row; this does not enable F32 fragment arithmetic.
@@ -809,6 +899,11 @@ Status compileGLES2(const void *bytes,size_t length,Program &output) {
             }
         }
     }
+    if(maskedColorProgram(pp,samplers,build)) {output=p;return Compiled;}
+    unsigned allocated=4;uint8_t defined[PP::MaxBindings]={0};
+    const Status allocation=allocateTemporaries(pp,temporaries,scratch,allocated);
+    if(allocation!=Compiled)return allocation;
+    p.temporaryScalars=allocated;
     unsigned previous=0;uint8_t written=0;bool unconditionalKill=false,partialTexture=false;
     for(unsigned i=0;i<pp.operationCount;++i) {
         const PP::Operation &o=pp.operations[i];
